@@ -10,12 +10,13 @@ frame_id: map
 
 # 有名字的地點。座標是 map frame（公尺），yaw 是朝向（度，0 = +x，逆時針為正）。
 # 填法：在 Foxglove 上用 Publish pose 點出位置，或讀 /goal_pose 的數值，抄到這裡。
+# desc 會給 LLM 看，用來對應口語說法（「充電站」→ dock）。寫清楚一點，避免它亂配。
 # TODO: 下面是佔位值，換成實際地圖（目前啟動腳本用的地圖）上的點。
 places:
-  dock:      {x: 0.0, y: 0.0, yaw: 0}
-  shelf_a:   {x: 4.0, y: 1.5, yaw: 90}
-  shelf_b:   {x: 4.0, y: -1.5, yaw: -90}
-  workbench: {x: 1.0, y: 3.0, yaw: 180}
+  dock:      {x: 0.0, y: 0.0, yaw: 0,   desc: "充電站 / charging dock, the robot's home"}
+  shelf_a:   {x: 4.0, y: 1.5, yaw: 90,  desc: "A 貨架 / shelf A"}
+  shelf_b:   {x: 4.0, y: -1.5, yaw: -90, desc: "B 貨架 / shelf B"}
+  workbench: {x: 1.0, y: 3.0, yaw: 180, desc: "工作台 / workbench"}
 
 # 任意座標目標（navigate_pose）只接受這個範圍內的點，相當於 geofence。
 # TODO: 依地圖大小設定。
