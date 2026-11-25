@@ -1389,10 +1389,16 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "nooa", extra = ["cli", "viewer"] },
+    { name = "pyyaml" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "nooa", extras = ["cli", "viewer"], specifier = ">=0.0.12" }]
+requires-dist = [
+    { name = "nooa", extras = ["cli", "viewer"], specifier = ">=0.0.12" },
+    { name = "pyyaml", specifier = ">=6.0.4" },
+    { name = "websockets", specifier = ">=17.4" },
+]
 
 [[package]]
 name = "openai"

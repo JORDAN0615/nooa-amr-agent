@@ -15,7 +15,7 @@ from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.strategies import CodeActStrategy
 
-from robot.backend import ARM_POSES, PLACES, MockBackend
+from robot.backend import ARM_POSES
 
 
 class MissionReport(BaseModel):
@@ -31,16 +31,19 @@ class RobotOperator(Agent):
     You plan and sequence actions; you never control wheels or joints directly.
     Check perception before moving. If a method raises an error, read the message,
     fix the precondition, and retry. If a request is impossible or unsafe, stop and
-    explain why in the report instead of guessing."""
+    explain why in the report instead of guessing.
+    If navigation ends ABORTED (path blocked or goal in an obstacle), retry the same goal
+    at most once. Never probe the area by driving to intermediate or nearby points the
+    operator did not ask for; stop and report instead."""
 
-    def __init__(self, backend: MockBackend, **kwargs):
+    def __init__(self, backend, **kwargs):   # MockBackend 或 Ros2Backend
         super().__init__(**kwargs)
         self._robot = backend   # 隱藏：模型碰不到後端本身
 
     # ── 狀態 / 感知 ──────────────────────────────────────────────
-    def known_places(self) -> list[str]:
-        """Return the named places the robot is allowed to drive to."""
-        return list(PLACES)
+    def known_places(self) -> dict[str, dict]:
+        """Return the named places the robot may drive to, with map-frame x, y (m) and yaw (deg)."""
+        return dict(self._robot.places)
 
     def known_arm_poses(self) -> list[str]:
         """Return the named arm poses the arm is allowed to move to."""
@@ -77,6 +80,12 @@ class RobotOperator(Agent):
         """Drive the base to a named place (see known_places). The arm must be stowed first."""
         await self._robot.navigate(place)
         return f"arrived at {place}"
+
+    async def navigate_to_pose(self, x: float, y: float, yaw_deg: float) -> str:
+        """Drive the base to a map-frame pose (meters, yaw in degrees, 0 = +x, counter-clockwise).
+        Prefer navigate_to with a named place; use this only when the operator gives coordinates."""
+        await self._robot.navigate_pose(x, y, yaw_deg)
+        return f"arrived at ({x}, {y}, {yaw_deg} deg)"
 
     async def move_arm(self, pose: str) -> str:
         """Move the arm to a named pose (see known_arm_poses). Use 'stow' before driving;

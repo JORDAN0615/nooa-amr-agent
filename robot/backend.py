@@ -30,6 +30,7 @@ WORK_SURFACES = ("shelf_a", "shelf_b", "workbench")
 
 class MockBackend:
     def __init__(self) -> None:
+        self.places = {n: {"x": x, "y": y, "yaw": 0} for n, (x, y) in PLACES.items()}
         self.place = "dock"
         self.xy = PLACES["dock"]
         self.cuvslam = False
@@ -77,6 +78,17 @@ class MockBackend:
         await asyncio.sleep(min(0.5, 0.05 * dist))
         self.place, self.xy = place, PLACES[place]
         self.log.append(f"navigate -> {place} ({dist:.1f} m)")
+
+    async def navigate_pose(self, x: float, y: float, yaw_deg: float) -> None:
+        """ROS 2: Nav2 NavigateToPose to an arbitrary map pose (Ros2Backend checks bounds)."""
+        if not (self.cuvslam and self.nvblox):
+            raise RobotError("Start cuVSLAM and nvblox before navigating.")
+        if self.arm not in ("stow", "home"):
+            raise RobotError(f"Arm is at '{self.arm}'. Move the arm to 'stow' before driving.")
+        await asyncio.sleep(0.1)
+        self.xy = (x, y)
+        self.place = next((n for n, p in PLACES.items() if math.dist(p, (x, y)) < 0.6), "between places")
+        self.log.append(f"navigate -> ({x:.2f}, {y:.2f}, {yaw_deg:.0f} deg)")
 
     # ── 手臂 / 夾爪 ──────────────────────────────────────────────
     async def arm_to(self, pose: str) -> None:

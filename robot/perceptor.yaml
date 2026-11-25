@@ -1,0 +1,52 @@
+# Ros2Backend 設定：NOOA 透過 rosbridge 連到 Perceptor。
+# 標 TODO 的值還沒在 MIC-732 上核對過，第一次連線前要確認。
+
+# MIC-732 上的 rosbridge_server（預設 port 9090）。
+# 需要在 Perceptor container 裡以 admin 身分、ROS_DOMAIN_ID=99 啟動，
+# 否則 DDS 看不到 Perceptor 的 topic。
+rosbridge_url: ws://172.17.8.198:9090
+
+frame_id: map
+
+# 有名字的地點。座標是 map frame（公尺），yaw 是朝向（度，0 = +x，逆時針為正）。
+# 填法：在 Foxglove 上用 Publish pose 點出位置，或讀 /goal_pose 的數值，抄到這裡。
+# TODO: 下面是佔位值，換成實際地圖（目前啟動腳本用的地圖）上的點。
+places:
+  dock:      {x: 0.0, y: 0.0, yaw: 0}
+  shelf_a:   {x: 4.0, y: 1.5, yaw: 90}
+  shelf_b:   {x: 4.0, y: -1.5, yaw: -90}
+  workbench: {x: 1.0, y: 3.0, yaw: 180}
+
+# 任意座標目標（navigate_pose）只接受這個範圍內的點，相當於 geofence。
+# TODO: 依地圖大小設定。
+bounds: {x_min: -5.0, x_max: 20.0, y_min: -10.0, y_max: 10.0}
+
+# 判定「現在在哪個地點」的距離容許值（公尺）。
+place_tolerance_m: 0.6
+
+# 導航逾時 = base + 距離 / 速度；超過就取消並回報失敗。
+nav_timeout_base_s: 30
+nav_assumed_speed_mps: 0.3
+
+# 安全上限：LLM 遇到失敗時可能會自己「一段一段試探」，在真機上很危險。
+# 每個 Ros2Backend（= 每次任務）最多送幾個導航目標；同一個目標失敗幾次後就拒絕再送。
+max_goals_per_mission: 6
+max_attempts_per_goal: 2
+
+topics:
+  # Nav2 bt_navigator 訂閱這個 topic；跟 Foxglove 拉點送的是同一個。
+  goal_pose: /goal_pose
+  # Nav2 action 的狀態，用來追蹤這次目標是否到達 / 失敗。
+  nav_status: /navigate_to_pose/_action/status
+  nav_cancel_service: /navigate_to_pose/_action/cancel_goal
+  # cuVSLAM 狀態（vo_state == 1 代表正常追蹤）。
+  vslam_status: /visual_slam/status
+  # 機器人目前位置。TODO: 確認哪個 topic 是 map frame 的位姿；
+  # /visual_slam/tracking/odometry 在 odom frame，開啟 wheel-odom 時可能跟 map 有偏移。
+  robot_pose: /visual_slam/tracking/odometry
+
+# 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。
+# TODO: 在 MIC 上用 `ros2 node list` 確認實際名稱。
+required_nodes:
+  nvblox: /nvblox_node
+  nav2: /bt_navigator

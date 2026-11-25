@@ -1,0 +1,122 @@
+"""Ros2Backend 對假 rosbridge 的測試（不用 LLM、不用真機）。
+
+執行：uv run python -m robot.test_ros2_backend
+"""
+import asyncio
+import math
+
+from robot.backend import RobotError
+from robot.fake_rosbridge import serve
+from robot.ros2_backend import Ros2Backend
+
+PORT = 9191
+URL = f"ws://127.0.0.1:{PORT}"
+
+
+async def expect_error(coro, contains: str) -> str:
+    try:
+        await coro
+    except RobotError as e:
+        assert contains in str(e), f"錯誤訊息不對：{e}"
+        return str(e)
+    raise AssertionError(f"應該要丟 RobotError（{contains}）")
+
+
+async def check(name, fn):
+    await fn()
+    print(f"  ✅ {name}")
+
+
+async def main():
+    fake, server, task = await serve(PORT)
+    try:
+        async with Ros2Backend(url=URL) as be:
+            await asyncio.sleep(0.3)   # 等第一批 topic
+
+            async def nav_before_perception():
+                await expect_error(be.navigate("shelf_a"), "cuVSLAM")
+
+            async def perception():
+                await be.start_cuvslam()
+                await be.start_nvblox()
+                assert be.cuvslam and be.nvblox
+
+            async def nav_named():
+                await be.navigate("shelf_a")
+                loc = be.localization()
+                assert loc["place"] == "shelf_a" and be.place == "shelf_a", loc
+                assert abs(loc["yaw_deg"] - 90) < 1, loc
+                topic, goal = fake.received[-1]
+                assert topic == "/goal_pose" and goal["header"]["frame_id"] == "map"
+
+            async def unknown_place():
+                await expect_error(be.navigate("loading_bay"), "Unknown place")
+
+            async def pose_outside_bounds():
+                await expect_error(be.navigate_pose(100, 0, 0), "outside the allowed area")
+
+            async def nav_pose():
+                await be.navigate_pose(2.0, -1.0, 45)
+                loc = be.localization()
+                assert math.dist((loc["x"], loc["y"]), (2.0, -1.0)) < 0.1 and be.place == "between places", loc
+
+            async def aborted():
+                msg = await expect_error(be.navigate_pose(16.0, 0.0, 0), "ABORTED")
+                assert "blocked" in msg
+
+            async def retry_limit():
+                await expect_error(be.navigate_pose(16.0, 0.0, 0), "ABORTED")   # 第 2 次失敗
+                await expect_error(be.navigate_pose(16.0, 0.0, 0), "already failed 2 times")
+
+            async def cancel_mid_way():
+                fake.speed = 0.5
+                nav = asyncio.create_task(be.navigate("workbench"))
+                await asyncio.sleep(0.6)
+                await be.cancel()
+                await expect_error(nav, "CANCELED")
+                fake.speed = 5.0
+
+            async def no_arm():
+                await expect_error(be.arm_to("pick"), "no arm")
+
+            be.cfg["max_goals_per_mission"] = 99   # 這組測試會送很多目標；上限另外測
+            for name, fn in [("感知未確認前拒絕導航", nav_before_perception),
+                             ("確認 cuVSLAM / nvblox", perception),
+                             ("導航到有名字的地點 + 朝向正確", nav_named),
+                             ("拒絕未知地點", unknown_place),
+                             ("拒絕範圍外座標", pose_outside_bounds),
+                             ("導航到任意座標", nav_pose),
+                             ("Nav2 ABORTED 轉成清楚的錯誤", aborted),
+                             ("同一目標失敗 2 次後拒絕再送", retry_limit),
+                             ("中途取消", cancel_mid_way),
+                             ("沒有手臂時拒絕手臂指令", no_arm)]:
+                await check(name, fn)
+            print("後端紀錄：", be.log)
+
+        async with Ros2Backend(url=URL) as be:
+            be.cfg["max_goals_per_mission"] = 1
+            await be.start_cuvslam(); await be.start_nvblox()
+            await be.navigate("shelf_a")
+            await expect_error(be.navigate("dock"), "Goal limit reached")
+            print("  ✅ 超過每次任務的目標上限時拒絕")
+
+        # cuVSLAM 沒在追蹤 / nvblox 沒啟動
+        fake.tracking = False
+        async with Ros2Backend(url=URL) as be:
+            await expect_error(be.start_cuvslam(), "not tracking")
+            print("  ✅ cuVSLAM 沒在追蹤時拒絕")
+        fake.tracking, fake.nodes = True, ["/bt_navigator"]
+        async with Ros2Backend(url=URL) as be:
+            await be.start_cuvslam()
+            await expect_error(be.start_nvblox(), "/nvblox_node is not running")
+            print("  ✅ nvblox 沒在跑時拒絕")
+
+        await expect_error(Ros2Backend(url="ws://127.0.0.1:9").connect(), "Cannot reach rosbridge")
+        print("  ✅ 連不到 rosbridge 時給清楚訊息")
+        print("全部通過")
+    finally:
+        task.cancel()
+        server.close()
+
+
+asyncio.run(main())

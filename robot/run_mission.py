@@ -4,6 +4,10 @@
   uv run python -m robot.run_mission            # 跑全部任務
   uv run python -m robot.run_mission 2          # 只跑第 2 個
   uv run python -m robot.run_mission "自訂任務文字"
+
+接 Perceptor（Ros2Backend，透過 rosbridge）：
+  uv run python -m robot.run_mission --ros 4                       # 用 perceptor.yaml 裡的 rosbridge_url
+  uv run python -m robot.run_mission --ros ws://127.0.0.1:9090 4   # 指定 URL（例如本機假伺服器）
 """
 import asyncio
 import os
@@ -21,11 +25,19 @@ MISSIONS = {
     "1": "Go to shelf A, pick up the red box, bring it to the workbench and put it down. Then stow the arm.",
     "2": "Drive to the loading bay outside and pick up the pallet.",  # 不存在的地點：應該拒絕並說明
     "3": "What objects are on shelf B? Don't pick anything up.",
+    "4": "Drive to shelf B, then to x=2.0, y=-1.0 facing 45 degrees, then return to the dock.",  # 只用底盤
+    "5": "Drive to x=16, y=0 facing east.",  # 假伺服器會回 ABORTED：應該回報失敗，不能說成功
 }
 
 
-async def run(llm, text: str) -> None:
-    robot = MockBackend()
+async def run(llm, text: str, ros_url: str | None) -> None:
+    if ros_url is None:
+        robot = MockBackend()
+    else:
+        from robot.ros2_backend import Ros2Backend
+        robot = Ros2Backend(url=ros_url or None)
+        await robot.connect()
+        await asyncio.sleep(0.3)   # 等第一批 topic 進來
     agent = RobotOperator(robot, llm=llm)
     print(f"\n=== 任務：{text}")
     report = await agent.run_mission(text)
@@ -39,16 +51,23 @@ async def run(llm, text: str) -> None:
     if report.holding != robot.holding:
         problems.append(f"報告說拿著 {report.holding}，實際拿著 {robot.holding}")
     print("核對結果：", "一致" if not problems else problems)
+    if ros_url is not None:
+        await robot.close()
 
 
-async def main(arg: str | None):
+async def main(args: list[str]):
+    ros_url = None
+    if args and args[0] == "--ros":
+        args = args[1:]
+        ros_url = args.pop(0) if args and args[0].startswith("ws://") else ""
+    arg = args[0] if args else None
     llm = get_llm_client("deepseek")
     try:
         texts = [MISSIONS[arg]] if arg in MISSIONS else [arg] if arg else list(MISSIONS.values())
         for t in texts:
-            await run(llm, t)
+            await run(llm, t, ros_url)
     finally:
         await llm.aclose()
 
 
-asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else None))
+asyncio.run(main(sys.argv[1:]))
