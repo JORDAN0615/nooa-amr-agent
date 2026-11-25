@@ -1,0 +1,10 @@
+# NOOA model aliases for this project (auto-discovered as <project-root>/.nooa/llm_config.yaml)
+models:
+  deepseek:
+    model_name: openai/deepseek-v4.1-flash   # "openai/" = OpenAI-compatible Chat Completions; prefix is not sent
+    client_type: completion
+    api_base: http://172.17.5.206:8080/v1
+    api_key_env: DEEPSEEK_KEY                # local server needs no key; litellm still requires one, so set a dummy value
+    max_tokens: 8192
+    context_window: 262144                   # from the server's /v1/models (n_ctx)
+    media_inputs: []                         # server lists image input; enable [image] after we test it
