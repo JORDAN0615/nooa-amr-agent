@@ -60,6 +60,8 @@ class FakePerceptor:
         self.spin_rate_dps = 180.0          # 測試用，轉快一點
         self.spin_blocked_if = lambda target_yaw_deg: False   # 轉到這個朝向會撞 → 中止（不轉）
         self.spins: list[float] = []        # 收到的 /spin 角度（度）
+        self.shift_blocked_if = lambda distance_m: False      # Nav2 /drive_on_heading、/backup 會撞 → 中止
+        self.shifts: list[float] = []       # 收到的直線移動（m，正值前進）
         self.image_jpeg = b"\xff\xd8\xff\xe0fakejpeg\xff\xd9"
 
     async def broadcast(self, topic: str, msg: dict) -> None:
@@ -212,6 +214,26 @@ class FakePerceptor:
                                   "values": {"total_elapsed_time": {"sec": 1, "nanosec": 0}},
                                   "status": status, "result": status == 4}))
 
+    async def run_shift(self, ws, m: dict) -> None:
+        """Nav2 /drive_on_heading（前進）、/backup（後退）：沿車頭方向直線移動。"""
+        d = abs(m["args"]["target"]["x"]) * (1 if m["action"] == "/drive_on_heading" else -1)
+        self.shifts.append(round(d, 6))
+        status = 4
+        if self.shift_blocked_if(d):
+            await asyncio.sleep(0.2)
+            status = 6
+        else:
+            steps = 5
+            h = math.radians(self.yaw)
+            self.v = d / (steps * 0.05)
+            for _ in range(steps):
+                self.x += math.cos(h) * d / steps
+                self.y += math.sin(h) * d / steps
+                await asyncio.sleep(0.05)
+            self.v = 0.0
+        await ws.send(json.dumps({"op": "action_result", "id": m["id"], "action": m["action"],
+                                  "values": {}, "status": status, "result": status == 4}))
+
     async def handler(self, ws) -> None:
         self.clients[ws] = set()
         try:
@@ -236,6 +258,8 @@ class FakePerceptor:
                     self.clients[ws].discard(m["topic"])
                 elif op == "send_action_goal" and m["action"] == "/spin":
                     asyncio.create_task(self.run_spin(ws, m))
+                elif op == "send_action_goal" and m["action"] in ("/drive_on_heading", "/backup"):
+                    asyncio.create_task(self.run_shift(ws, m))
                 elif op == "call_service":
                     if m["service"] == "/rosapi/nodes":
                         values = {"nodes": self.nodes}

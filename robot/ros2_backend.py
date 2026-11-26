@@ -252,6 +252,8 @@ class Ros2Backend:
         self._first_bad: float | None = None
         self._last_sample = 0.0
         self.tf = TfBuffer()
+        # 重新定位期間凍結「可信錨點」：cuVGL 配錯時 guard 可能照樣回報 ok，不能把錯的位置記成可信
+        self.freeze_anchors = False
         # cuVGL 背景搜尋：它只有「開始找」沒有「停止」，找到才停（見 vgl_guard 設定的說明）
         self.vgl_guard = self.health_cfg.get("vgl_guard", {"enabled": False})
         self._vgl_searching: bool | None = None     # 最近一則 cuVGL diagnostics 的 trigger_next_localization
@@ -414,7 +416,7 @@ class Ros2Backend:
             return
         self._anchors.append((now, ax, ay, ayaw))
         self._wheel.append((now, wx, wy))
-        if self.localization_health().get("ok"):
+        if self.localization_health().get("ok") and not self.freeze_anchors:
             self._good.append((now, ax, ay, ayaw))
             self._first_bad = None
         elif self._first_bad is None:
@@ -679,6 +681,30 @@ class Ros2Backend:
         if r["status"] != 4:
             raise RobotError(f"Spin {angle_deg:+.0f}° did not complete (status {r['status']}): "
                              "Nav2 stops a spin that would collide, so this direction is blocked.")
+
+    async def shift(self, distance_m: float) -> None:
+        """直線前進（正）或後退（負）distance_m 公尺。走 Nav2 的 /drive_on_heading 與 /backup，
+        它們用 local costmap 和車身做碰撞檢查，會撞就中止。給重新定位「換個視角」用。"""
+        ag = self.cfg.get("relocalization", {}).get("agent", {})
+        lim = ag.get("max_shift_m", 0.3)
+        if abs(distance_m) > lim + 1e-6:
+            raise RobotError(f"Shift of {distance_m:.2f} m refused: limit is ±{lim} m per shift.")
+        st = self.ros.latest(self.t["nav_status"], max_age_s=1e9)
+        if st and any(g["status"] in (1, 2, 3) for g in st["status_list"]):
+            raise RobotError("Shift refused: a navigation goal is active.")
+        speed = ag.get("shift_speed_mps", 0.1)
+        allow = int(abs(distance_m) / speed + 5)
+        fwd = distance_m > 0
+        r = await self.ros.send_action_goal(
+            self.t["drive_on_heading_action"] if fwd else self.t["backup_action"],
+            "nav2_msgs/action/DriveOnHeading" if fwd else "nav2_msgs/action/BackUp",
+            {"target": {"x": abs(distance_m), "y": 0.0, "z": 0.0}, "speed": speed,
+             "time_allowance": {"sec": allow, "nanosec": 0}},
+            timeout=allow + 5)
+        self.log.append(f"shift {distance_m:+.2f} m -> status {r['status']}")
+        if r["status"] != 4:
+            raise RobotError(f"Shift {distance_m:+.2f} m did not complete (status {r['status']}): "
+                             "Nav2 stops a move that would collide, so this direction is blocked.")
 
     async def snapshot(self, path: str | Path, timeout: float = 5.0) -> Path:
         """存一張前鏡頭彩色畫面（compressed，WiFi 上比較輕），給 VLM 看。"""

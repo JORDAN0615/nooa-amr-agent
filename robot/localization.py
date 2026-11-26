@@ -287,9 +287,11 @@ async def recover_localization(backend, svc: LocalizationService, policy: Reloca
     backend.expect_vgl(True)
     backend.clear_unexpected_vgl()
     svc.dropped_vgl.clear()
+    backend.freeze_anchors = True
     try:
         return await _recover(backend, svc, policy, log, still, scan, shadow)
     finally:
+        backend.freeze_anchors = False
         backend.expect_vgl(False)
         # 重新定位期間收到的 cuVGL 結果都已經處理（採用或還原）；之後再來的才算「非預期」
         backend.clear_unexpected_vgl()

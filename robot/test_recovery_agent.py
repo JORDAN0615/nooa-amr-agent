@@ -1,0 +1,198 @@
+"""Agent 接手重新定位的測試（假 Perceptor；模型換成照劇本回答的假決策者，不用真的 LLM、不用真車）。
+
+執行：uv run python -m robot.test_recovery_agent
+"""
+import asyncio
+import math
+
+from robot.fake_rosbridge import serve
+from robot.localization import LocalizationService, RelocalizationPolicy
+from robot.recovery_agent import RecoveryAction, agentic_recover, validate, RecoverySession
+from robot.ros2_backend import Ros2Backend
+
+PORT = 9194
+URL = f"ws://127.0.0.1:{PORT}"
+X0, Y0_, H0 = 1.02, -0.31, -113.0
+
+
+def rel(fake) -> float:
+    return (fake.yaw - H0 + 180) % 360 - 180
+
+
+def heading_is(deg, tol=10.0):
+    return lambda f: abs((f.yaw - H0 - deg + 180) % 360 - 180) <= tol
+
+
+class Script:
+    """照劇本回答；記下每一輪看到的狀況，讓測試檢查 agent 有沒有拿到正確的資訊。"""
+
+    def __init__(self, *actions, fail=False):
+        self.actions = list(actions)
+        self.seen = []
+        self.fail = fail
+
+    async def decide(self, obs, image_path):
+        self.seen.append(obs)
+        assert image_path.exists()
+        if self.fail:
+            raise RuntimeError("model endpoint down")
+        return self.actions.pop(0) if self.actions else RecoveryAction(skill="ask_human", reason="script done")
+
+
+def A(skill, **kw):
+    return RecoveryAction(skill=skill, reason=kw.pop("reason", "test"), **kw)
+
+
+async def reset(fake, be):
+    fake.x, fake.y, fake.yaw = X0, Y0_, H0
+    fake.vgl_match_if = lambda f: True
+    fake.vgl_offsets, fake.vgl_count = [(0.0, 0.0, 0.0)], 0
+    fake.spin_blocked_if = lambda t: False
+    fake.shift_blocked_if = lambda d: False
+    await asyncio.sleep(0.8)
+    fake.set_reported(*fake.true_pose())
+    fake.spins.clear()
+    fake.shifts.clear()
+    be.reset_drift_history()
+    be.clear_unexpected_vgl()
+    await asyncio.sleep(1.5)
+    assert be.localization_health()["ok"], be.localization_health()
+
+
+async def main():
+    fake, server, task = await serve(PORT)
+    fake.x, fake.y, fake.yaw = X0, Y0_, H0
+    fake.vgl_delay_s = 0.3
+    try:
+        async with Ros2Backend(url=URL) as be:
+            cfg = be.cfg["relocalization"]
+            cfg.update(verify_watch_s=1, vgl_timeout_s=1.5, max_auto_per_window=99)
+            cfg["scan"].update(settle_s=0.3, vgl_timeout_s=1.5)
+            cfg["agent"].update(image_dir="runs/test_recovery_images", time_budget_s=120)
+            svc = LocalizationService(be)
+            await svc.start()
+            policy = RelocalizationPolicy(cfg)
+            log = lambda *a: None
+            await asyncio.sleep(2.0)
+
+            async def run(decider):
+                return await agentic_recover(be, svc, policy, decider, log, problem="test")
+
+            # 1. 原地再試一次就好了 → 不用問模型
+            d = Script()
+            r = await run(d)
+            assert r.accepted and d.seen == [] and fake.spins == [], (r, d.seen)
+            print("  ✅ 第 0 步原地再試就成功：不呼叫模型、車子不動")
+            await reset(fake, be)
+
+            # 2. 原地不行 → agent 看畫面決定左轉 45° → 配對到
+            fake.vgl_match_if = heading_is(45)
+            d = Script(A("turn_and_try", direction="left", angle_deg=45, reason="shelves on the left"))
+            r = await run(d)
+            assert r.accepted and fake.spins == [45.0], (r, fake.spins)
+            o = d.seen[0]
+            assert o.history[0].skill == "relocalize_here" and "no cuVGL match" in o.history[0].outcome, o.history
+            print("  ✅ 原地不行 → agent 選左轉 45° → 配對到、套用；agent 看得到第 0 步的失敗原因")
+            await reset(fake, be)
+
+            # 3. 一個方法沒用就換：左轉 45° 沒用 → 再左轉 45°（朝向 +90）→ 配對到
+            fake.vgl_match_if = heading_is(90)
+            d = Script(A("turn_and_try", direction="left", angle_deg=45),
+                       A("turn_and_try", direction="left", angle_deg=45))
+            r = await run(d)
+            assert r.accepted and fake.spins == [45.0, 45.0], (r, fake.spins)
+            o = d.seen[1]
+            assert abs(o.heading_deg - 45) < 2 and any(abs(t - 45) < 2 for t in o.tried_headings_deg), o
+            assert abs(o.turn_budget_left_deg - (360 - 45)) < 2, o.turn_budget_left_deg
+            print("  ✅ 第一個方法沒用 → agent 拿到更新後的狀況（朝向、試過的方向、剩餘預算）→ 換方法 → 成功")
+            await reset(fake, be)
+
+            # 4. 轉了配對到但被檢查擋下（誤配對 2 m）→ agent 改成後退 0.3 m → 成功
+            fake.vgl_offsets = [(2.0, 0.0, 0.0)]
+            fake.vgl_match_if = lambda f: True
+            async def fix_after_shift():
+                while not fake.shifts:
+                    await asyncio.sleep(0.05)
+                fake.vgl_offsets, fake.vgl_count = [(0.0, 0.0, 0.0)], 0
+            fixer = asyncio.create_task(fix_after_shift())
+            d = Script(A("shift_and_try", direction="backward", distance_m=0.3, reason="too close to boxes"))
+            r = await run(d)
+            fixer.cancel()
+            assert r.accepted and fake.shifts == [-0.3], (r, fake.shifts)
+            assert "plausible" in d.seen[0].history[0].outcome, d.seen[0].history[0]
+            p = be._pose()
+            assert math.hypot(p["x"] - fake.x, p["y"] - fake.y) < 0.05, (p, fake.x, fake.y)
+            print("  ✅ 誤配對被檢查擋下 → agent 看到原因、改成後退 0.3 m 換視角 → 成功，位置正確")
+            await reset(fake, be)
+
+            # 5. 不合格的決定會被擋下並告訴 agent 原因，agent 下一輪修正
+            fake.vgl_match_if = heading_is(-30)
+            d = Script(A("turn_and_try", direction="left", angle_deg=60),
+                       A("turn_and_try", direction="right", angle_deg=30))
+            r = await run(d)
+            assert r.accepted and fake.spins == [-30.0], (r, fake.spins)
+            last = d.seen[1].history[-1]
+            assert "REJECTED" in last.outcome and "angle_deg must be one of" in last.outcome, last
+            print("  ✅ agent 給 60°（不在清單）→ 執行前就擋下、把原因告訴 agent → 下一輪改成右 30° → 成功")
+            await reset(fake, be)
+
+            # 6. 轉向被擋（會撞）→ agent 看到 blocked、改別的方法
+            fake.spin_blocked_if = lambda target: (target - H0 + 180) % 360 - 180 > 10
+            fake.vgl_match_if = heading_is(-45)
+            d = Script(A("turn_and_try", direction="left", angle_deg=45),
+                       A("turn_and_try", direction="right", angle_deg=45))
+            r = await run(d)
+            assert r.accepted and fake.spins == [45.0, -45.0], (r, fake.spins)
+            assert d.seen[1].blocked and "blocked" in d.seen[1].history[-1].outcome, d.seen[1]
+            print("  ✅ 左轉會撞（Nav2 中止）→ agent 看到 blocked → 改右轉 → 成功")
+            await reset(fake, be)
+
+            # 7. agent 判斷沒辦法了 → 交給人：還原、停著
+            fake.vgl_match_if = lambda f: False
+            d = Script(A("ask_human", reason="blank walls in every direction"))
+            r = await run(d)
+            assert not r.accepted and "handed over" in r.reason and fake.spins == [], r
+            assert not be.localization_health()["ok"]       # cuVGL 還在找 → 不准開車
+            print("  ✅ agent 判斷沒辦法 → 交給人：還原、停車；cuVGL 還在找，不准開車")
+            await reset(fake, be)
+
+            # 8. 模型掛掉 → 改用固定流程（左 45、右 90）
+            fake.vgl_match_if = heading_is(-45)
+            d = Script(fail=True)
+            r = await run(d)
+            assert r.accepted and fake.spins == [45.0, -90.0], (r, fake.spins)
+            assert "[fallback]" in r.scan[1]["reason"], r.scan[1]
+            print("  ✅ 模型掛掉 → 改用固定流程擺頭 → 成功")
+            await reset(fake, be)
+
+            # 9. 預算用完 → 強制交給人
+            fake.vgl_match_if = lambda f: False
+            cfg["agent"]["max_steps"] = 3
+            d = Script(A("turn_and_try", direction="left", angle_deg=90),
+                       A("turn_and_try", direction="left", angle_deg=90),
+                       A("turn_and_try", direction="left", angle_deg=90),
+                       A("turn_and_try", direction="left", angle_deg=90))
+            r = await run(d)
+            cfg["agent"]["max_steps"] = 6
+            assert not r.accepted and "used all 3 steps" in r.reason and len(fake.spins) == 3, (r, fake.spins)
+            print("  ✅ 用完 3 步還是不行 → 強制交給人，不會無限嘗試")
+            await reset(fake, be)
+
+            # 10. validate 的其他規則
+            s = RecoverySession(be, svc, policy, log)
+            s.tried = [0.0, 0.0]
+            assert "already tried twice" in validate(A("relocalize_here"), s)
+            assert "not searching" in validate(A("wait_for_vgl", wait_s=10), s)
+            s.shifted = 0.4
+            assert "shift budget" in validate(A("shift_and_try", direction="forward", distance_m=0.3), s)
+            s.fixed_used = True
+            assert "already used" in validate(A("scan_fixed"), s)
+            assert "turn_and_try needs" in validate(A("turn_and_try", direction="forward", angle_deg=45), s)
+            print("  ✅ 規則：同一處最多原地試兩次、沒在找不能等、移動有累計上限、固定流程只用一次、參數要對")
+        print("全部通過")
+    finally:
+        task.cancel()
+        server.close()
+
+
+asyncio.run(main())

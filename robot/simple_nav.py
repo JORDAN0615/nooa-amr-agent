@@ -28,6 +28,7 @@ from nooa.unifiedllm import get_llm_client
 from robot.backend import RobotError
 from robot.localization import LocalizationService, RelocalizationPolicy, recover_localization
 from robot.ros2_backend import Ros2Backend
+from robot.recovery_agent import LlmDecider, agentic_recover
 from robot.scan import make_scan_strategy
 
 
@@ -98,15 +99,21 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
                 """定位不健康時：自動重新定位。成功回 True；失敗時已還原並停著，回 False。"""
                 if svc is None:
                     return False
-                print("定位不健康，開始自動重新定位…")
+                problem = robot.localization_health().get("why", "")
+                use_agent = reloc_cfg.get("agent", {}).get("enabled", False)
+                print("定位不健康，開始自動重新定位（" + ("agent 接手" if use_agent else "固定流程") + "）…")
                 try:
-                    r = await recover_localization(robot, svc, policy, scan=scan, shadow=shadow)
+                    if use_agent:
+                        # System 2：agent 一步一步選技能（原地再試、擺頭、前後移、等 cuVGL…），沒用就換方法
+                        r = await agentic_recover(robot, svc, policy, LlmDecider(llm), problem=problem)
+                    else:
+                        r = await recover_localization(robot, svc, policy, scan=scan, shadow=shadow)
                 except RobotError as e:
                     print("無法自動重新定位：", e)
                     return False
                 print(("✅ 已重新定位：" if r.accepted else "❌ 沒有自動套用：") + r.reason)
                 for st in r.scan:
-                    print("  擺頭：", st)
+                    print("  步驟：", st)
                 if not r.accepted:
                     print("候選位置：", {k: str(v) for k, v in r.candidates.items()})
                     print("請在現場確認車子實際位置後，再手動重新定位。")

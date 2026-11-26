@@ -46,6 +46,8 @@ topics:
   nav_status: /navigate_to_pose/_action/status           # ✔
   nav_cancel_service: /navigate_to_pose/_action/cancel_goal
   spin_action: /spin                                     # Nav2 behavior_server，原地轉向（有碰撞檢查）
+  drive_on_heading_action: /drive_on_heading            # Nav2，直線前進（有碰撞檢查）
+  backup_action: /backup                                 # Nav2，直線後退（有碰撞檢查）
   # cuVSLAM 狀態（vo_state == 1 代表正常追蹤）。
   vslam_status: /visual_slam/status                      # ✔ vo_state=1
 
@@ -112,6 +114,21 @@ relocalization:
     settle_s: 1.0
     vgl_timeout_s: 10            # 每個新朝向等 cuVGL 多久
     image_dir: runs/scan_images  # vlm 用的前鏡頭畫面存這裡
+  # Agent 接手重新定位（robot/recovery_agent.py）：System 2 每一輪看狀況選一個技能，System 1 技能負責安全執行。
+  #   模型只能選技能和參數；位置能不能套用永遠由上面的檢查決定；預算用完就交給人。
+  agent:
+    enabled: true                # false：用固定流程 recover_localization
+    max_steps: 6                 # 第一次原地重試之後，agent 最多再決定幾步
+    time_budget_s: 180
+    max_total_turn_deg: 360
+    turn_angles_deg: [30, 45, 90]
+    max_total_shift_m: 0.5       # 累計前後移動上限
+    shift_distances_m: [0.2, 0.3]
+    max_shift_m: 0.3             # 單次上限（Ros2Backend.shift 也會檢查）
+    shift_speed_mps: 0.1
+    max_wait_s: 60               # wait_for_vgl 最多等多久
+    max_invalid: 2               # 模型連續給出不合格的決定幾次，就改用固定流程
+    image_dir: runs/recovery_images
   repeat_tol_m: 0.2           # 幾次結果之間的最大差
   repeat_tol_deg: 5.0
   vgl_vs_slam_tol_m: 0.3      # cuVGL 與 cuVSLAM「Successfully localized」的最大差
