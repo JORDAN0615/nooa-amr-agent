@@ -62,8 +62,13 @@ tf:
 localization_health:
   enabled: true
   topic: /planar_map_odom/status   # std_msgs/String，約 1 Hz
-  ok_reasons: [ok]                 # 看到 tilt / jump 等其他 reason 代表 SLAM 跑掉了
-  max_tilt_deg: 5.0
+  # planar_guard_core.py 的判定：
+  #   ok / localized / settled = 採用 SLAM，健康
+  #   settling = SLAM 跟輪速推算差 0.3–1.5 m，觀察 3 s 穩定才採用；行進中常見，實測 0.1–5 s 就恢復
+  #   jump / tilt / unlocalized = 不健康
+  ok_reasons: [ok, localized, settled]
+  transient_reasons: {settling: 8.0}   # 這些 reason 連續超過幾秒才算不健康
+  max_tilt_deg: 10.0                   # 跟 guard 自己的 max_tilt_deg 一樣（原本設 5，行進中會誤判）
   max_age_s: 3.0
 
 # 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。

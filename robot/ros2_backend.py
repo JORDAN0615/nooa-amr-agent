@@ -215,6 +215,7 @@ class Ros2Backend:
         self._failures: dict[tuple, int] = {}   # (x, y) -> 失敗次數
         self.tf_cfg = cfg["tf"]
         self.health_cfg = cfg.get("localization_health", {"enabled": False})
+        self._reason_since: tuple[str, float] | None = None   # (reason, 第一次看到的時間)
         self.tf = TfBuffer()
 
     # ── 連線 ────────────────────────────────────────────────────
@@ -227,6 +228,7 @@ class Ros2Backend:
         await self.ros.subscribe(self.tf_cfg["topic"], "tf2_msgs/msg/TFMessage")
         await self.ros.subscribe(self.t["nav_status"], "action_msgs/msg/GoalStatusArray")
         if self.health_cfg.get("enabled", True):
+            self.ros.on_message(self.health_cfg["topic"], self._on_health)
             await self.ros.subscribe(self.health_cfg["topic"], "std_msgs/msg/String")
 
     async def close(self) -> None:
@@ -329,6 +331,12 @@ class Ros2Backend:
     # cuVSLAM 在跑、TF 有更新，不代表位置是對的：2026-11-26 SLAM 跳了 94 m 後，
     # planar_map_odom 只靠輪子推算，位置偏了 0.35 m，但 TF 照樣更新。
     # 所以送目標前、行進中都要看 /planar_map_odom/status 的 reason / tilt。
+    def _on_health(self, msg: dict) -> None:
+        """記住目前這個 reason 從什麼時候開始連續出現（用來判斷短暫狀態持續多久）。"""
+        reason = parse_status(msg.get("data", "")).get("reason")
+        if self._reason_since is None or self._reason_since[0] != reason:
+            self._reason_since = (reason, time.monotonic())
+
     def localization_health(self) -> dict:
         """回傳 {"ok": bool, "why": str, 以及 status 裡的欄位}。"""
         hc = self.health_cfg
@@ -341,16 +349,42 @@ class Ros2Backend:
         problems = []
         if f.get("localized") != "True":
             problems.append(f"localized={f.get('localized')}")
-        if f.get("reason") not in hc["ok_reasons"]:
-            problems.append(f"reason={f.get('reason')}")
+        reason = f.get("reason")
+        grace = hc.get("transient_reasons", {}).get(reason)
+        if reason in hc["ok_reasons"]:
+            pass
+        elif grace is not None:
+            since = self._reason_since[1] if self._reason_since and self._reason_since[0] == reason else time.monotonic()
+            f["transient_s"] = round(time.monotonic() - since, 1)
+            if f["transient_s"] > grace:
+                problems.append(f"reason={reason} for {f['transient_s']} s (> {grace} s)")
+        else:
+            problems.append(f"reason={reason}")
         try:
             if abs(float(f.get("tilt", "nan"))) > hc["max_tilt_deg"]:
                 problems.append(f"tilt={f.get('tilt')}°")
         except ValueError:
             problems.append(f"tilt={f.get('tilt')}")
         f["ok"] = not problems
-        f["why"] = ", ".join(problems) if problems else "ok"
+        f["why"] = (", ".join(problems) if problems
+                    else f"{reason} ({f['transient_s']} s, waiting)" if "transient_s" in f else "ok")
         return f
+
+    async def wait_localization_settled(self, timeout: float | None = None) -> dict:
+        """出發前：短暫狀態（settling）就等它恢復；超過寬限或其他不健康狀態就丟 RobotError。"""
+        timeout = timeout if timeout is not None else max(self.health_cfg.get("transient_reasons", {}).values(), default=0)
+        deadline = time.monotonic() + timeout
+        while True:
+            h = self.localization_health()
+            if not h["ok"]:
+                break
+            if "transient_s" not in h:
+                return h
+            if time.monotonic() > deadline:
+                break
+            await asyncio.sleep(0.25)
+        raise RobotError(f"Localization is not healthy ({h['why']}). Do not drive; "
+                         "stop and ask a person to re-localize the robot.")
 
     def check_localization(self) -> None:
         h = self.localization_health()
@@ -370,7 +404,7 @@ class Ros2Backend:
         if self._goals_sent >= self.cfg["max_goals_per_mission"]:
             raise RobotError(f"Goal limit reached ({self.cfg['max_goals_per_mission']} per mission). "
                              "Stop and report to the operator.")
-        self.check_localization()
+        await self.wait_localization_settled()
         if self._pose() is None:
             raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}). Do not drive; "
                              "ask a person to check localization.")

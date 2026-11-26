@@ -84,11 +84,12 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
             await robot.start_cuvslam()
             await robot.start_nvblox()
             await asyncio.sleep(1.2)                      # 定位狀態約 1 Hz，等至少一則
-            health = robot.localization_health()
-            print("定位健康：", health.get("why"), f"(reason={health.get('reason')}, tilt={health.get('tilt')})")
-            if not health["ok"]:
-                print("定位不健康，不出發。請先重新定位。")
+            try:
+                health = await robot.wait_localization_settled()
+            except RobotError as e:
+                print("定位不健康，不出發：", e)
                 return
+            print("定位健康：", health.get("why"), f"(reason={health.get('reason')}, tilt={health.get('tilt')})")
 
             # 2. LLM 規劃：地點表當參數給它
             plan = await NavPlanner(llm=llm).plan(request, robot.places)

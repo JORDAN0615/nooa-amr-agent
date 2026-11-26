@@ -129,6 +129,44 @@ async def main():
                 fake.health_alive = True
                 await asyncio.sleep(0.3)
 
+            async def settling_short():
+                # settling 幾秒後恢復：不能停車，要照常到達
+                fake.speed = 0.5
+                nav = asyncio.create_task(be.navigate("shelf_b"))
+                await asyncio.sleep(0.8)
+                fake.health = {"reason": "settling", "tilt": 5.0, "localized": "True"}
+                await asyncio.sleep(2.5)
+                fake.health = {"reason": "settled", "tilt": 0.8, "localized": "True"}
+                await nav
+                assert be.place == "shelf_b", be.localization()
+                fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+                fake.speed = 5.0
+
+            async def settling_too_long():
+                be.health_cfg["transient_reasons"] = {"settling": 2.0}
+                fake.speed = 0.3
+                nav = asyncio.create_task(be.navigate("workbench"))
+                await asyncio.sleep(0.8)
+                fake.health = {"reason": "settling", "tilt": 1.0, "localized": "True"}
+                await expect_error(nav, "settling for")
+                fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+                be.health_cfg["transient_reasons"] = {"settling": 8.0}
+                fake.speed = 5.0
+                await asyncio.sleep(0.5)
+
+            async def settling_at_start():
+                # 出發時正在 settling：先等，恢復後才送目標
+                fake.health = {"reason": "settling", "tilt": 1.0, "localized": "True"}
+                await asyncio.sleep(0.3)
+                async def recover():
+                    await asyncio.sleep(1.5)
+                    fake.health = {"reason": "settled", "tilt": 0.5, "localized": "True"}
+                asyncio.create_task(recover())
+                t0 = time.monotonic()
+                await be.navigate("dock")
+                assert time.monotonic() - t0 > 1.2, "應該先等 settling 結束再出發"
+                fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+
             async def health_mid_drive():
                 fake.speed = 0.5
                 nav = asyncio.create_task(be.navigate("shelf_a"))
@@ -159,6 +197,9 @@ async def main():
                              ("定位傾斜 23° 時不出發", health_tilt),
                              ("定位狀態訊息斷掉時不出發", health_stale),
                              ("行進中定位變壞：取消目標停車", health_mid_drive),
+                             ("行進中短暫 settling：不停車、照常到達", settling_short),
+                             ("settling 持續太久：取消目標停車", settling_too_long),
+                             ("出發時 settling：等恢復後才送目標", settling_at_start),
                              ("沒有手臂時拒絕手臂指令", no_arm)]:
                 await check(name, fn)
             print("後端紀錄：", be.log)
