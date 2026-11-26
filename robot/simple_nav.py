@@ -26,6 +26,7 @@ from nooa.strategies import PredictStrategy
 from nooa.unifiedllm import get_llm_client
 
 from robot.backend import RobotError
+from robot.localization import LocalizationService, RelocalizationPolicy, recover_localization
 from robot.ros2_backend import Ros2Backend
 
 
@@ -83,12 +84,37 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
             # 1. 確認感知正常、定位健康（固定步驟，不交給 LLM）
             await robot.start_cuvslam()
             await robot.start_nvblox()
+            reloc_cfg = robot.cfg.get("relocalization", {})
+            svc = policy = None
+            if reloc_cfg.get("enabled") and not dry_run:
+                svc = LocalizationService(robot)
+                await svc.start()
+                policy = RelocalizationPolicy(reloc_cfg)
             await asyncio.sleep(1.2)                      # 定位狀態約 1 Hz，等至少一則
+
+            async def relocalize() -> bool:
+                """定位不健康時：自動重新定位。成功回 True；失敗時已還原並停著，回 False。"""
+                if svc is None:
+                    return False
+                print("定位不健康，開始自動重新定位…")
+                try:
+                    r = await recover_localization(robot, svc, policy)
+                except RobotError as e:
+                    print("無法自動重新定位：", e)
+                    return False
+                print(("✅ 已重新定位：" if r.accepted else "❌ 沒有自動套用：") + r.reason)
+                if not r.accepted:
+                    print("候選位置：", {k: str(v) for k, v in r.candidates.items()})
+                    print("請在現場確認車子實際位置後，再手動重新定位。")
+                return r.accepted
+
             try:
                 health = await robot.wait_localization_settled()
             except RobotError as e:
-                print("定位不健康，不出發：", e)
-                return
+                print("定位不健康：", e)
+                if not await relocalize():
+                    return
+                health = await robot.wait_localization_settled()
             print("定位健康：", health.get("why"), f"(reason={health.get('reason')}, tilt={health.get('tilt')})")
 
             # 2. LLM 規劃：地點表當參數給它
@@ -113,18 +139,31 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
                         break
                 return
 
-            # 3. 逐步發給 Perceptor；任何一步失敗就停，不讓 LLM 臨場發揮
+            # 3. 逐步發給 Perceptor；任何一步失敗就停，不讓 LLM 臨場發揮。
+            #    唯一例外：因為定位不健康而停車時，自動重新定位成功後重試同一步（每步最多一次）。
+            async def run_step(s) -> None:
+                if s.place:
+                    await robot.navigate(s.place)
+                elif s.x is not None and s.y is not None:
+                    await robot.navigate_pose(s.x, s.y, s.yaw_deg or 0.0)
+                else:
+                    raise RobotError(f"Step has neither a place nor x/y: {s}")
+
             for i, s in enumerate(plan.steps, 1):
                 try:
-                    if s.place:
-                        await robot.navigate(s.place)
-                    elif s.x is not None and s.y is not None:
-                        await robot.navigate_pose(s.x, s.y, s.yaw_deg or 0.0)
-                    else:
-                        raise RobotError(f"Step {i} has neither a place nor x/y: {s}")
+                    await run_step(s)
                 except RobotError as e:
-                    print(f"第 {i} 步失敗，停止：{e}")
-                    break
+                    if "ocalization" not in str(e) or robot.localization_health()["ok"]:
+                        print(f"第 {i} 步失敗，停止：{e}")
+                        break
+                    print(f"第 {i} 步因定位停下：{e}")
+                    if not await relocalize():
+                        break
+                    try:
+                        await run_step(s)
+                    except RobotError as e2:
+                        print(f"第 {i} 步重試仍失敗，停止：{e2}")
+                        break
                 print(f"第 {i} 步完成：{robot.localization()}")
 
             print("後端紀錄：", robot.log)

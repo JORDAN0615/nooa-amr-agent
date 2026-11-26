@@ -54,6 +54,7 @@ topics:
 tf:
   topic: /tf
   map_frame: map
+  odom_frame: odom
   base_frame: base_link
   max_age_s: 1.0           # 任何一段超過這麼久沒更新，就當作定位失效
 
@@ -69,7 +70,34 @@ localization_health:
   ok_reasons: [ok, localized, settled]
   transient_reasons: {settling: 8.0}   # 這些 reason 連續超過幾秒才算不健康
   max_tilt_deg: 10.0                   # 跟 guard 自己的 max_tilt_deg 一樣（原本設 5，行進中會誤判）
+  # 累積偏移：--wheel-odom 時 map->odom 應該幾乎不動。2026-11-26 原地快轉時 VO 少算 49°，
+  # guard 每次只看到 < 1° 的差就一點一點接受，reason 一直是 ok；這段時間 map->odom 在 4 s 內轉了 46°。
+  # 門檻用車上紀錄器回放校正（2026-11-26）：VO -49° 事件 → 第 7.7 s 觸發；
+  # 03:04 後可信的正常行駛最大 0.14 m / 9.3°（10° 太貼近）→ 不觸發。只有三段資料，之後要再累積。
+  drift: {window_s: 5.0, max_m: 0.7, max_deg: 15.0}
   max_age_s: 3.0
+
+# 自動重新定位（robot/localization.py）。檢查都過才接受，否則還原到推算位置並交給人。
+relocalization:
+  enabled: true
+  vgl_repeats: 2              # 連續觸發 cuVGL 幾次
+  vgl_timeout_s: 20
+  repeat_tol_m: 0.2           # 幾次結果之間的最大差
+  repeat_tol_deg: 5.0
+  vgl_vs_slam_tol_m: 0.3      # cuVGL 與 cuVSLAM「Successfully localized」的最大差
+  plausible_base_m: 1.0       # 跟推算位置的容許差 = base + per_m × 不健康後輪子走過的距離
+  plausible_per_m: 0.05
+  plausible_base_deg: 20.0
+  plausible_deg_per_m: 2.0
+  verify_watch_s: 10          # 套用後觀察幾秒
+  verify_tol_m: 0.15
+  max_auto_per_window: 2      # 一小時內最多自動重新定位幾次
+  budget_window_s: 3600
+  topics:
+    vgl_trigger: /visual_localization/trigger_localization
+    vgl_pose: /visual_localization/pose
+    initial_pose: /initialpose
+    wheel_odom: /odom
 
 # 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。
 required_nodes:

@@ -7,6 +7,11 @@
     x > 15 的目標模擬「路徑被擋」→ ABORTED
   - /navigate_to_pose/_action/cancel_goal：取消執行中的 goal
   - /rosapi/nodes：回傳 node 清單
+  - 定位誤差：真實位置（x, y, yaw）跟「報出去的 map 位置」可以不同（self.err），用來模擬定位跑掉
+  - /visual_localization/trigger_localization：模擬 cuVGL，回 /visual_localization/pose、
+    /rosout「Successfully localized」，並像 guard 一樣直接把 map 位置改成 VGL 的結果
+  - /initialpose：把 map 位置設成收到的值（guard 的 Pose estimate）
+  - /odom：輪子里程（含速度，給「是否靜止」用）
 
 執行：uv run python -m robot.fake_rosbridge   （ws://localhost:9090）
 """
@@ -36,6 +41,13 @@ class FakePerceptor:
         self.tf_alive = True
         self.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}   # /planar_map_odom/status
         self.health_alive = True
+        self.err = (0.0, 0.0, 0.0)          # 報出去的 map 位置 = err ∘ 真實位置（yaw 單位：弧度）
+        self.v = 0.0                        # 目前線速度（/odom twist）
+        self.vgl_offsets = [(0.0, 0.0, 0.0)]   # 每次觸發 VGL 回答的位置 = 真實位置 + offset（m, m, 度），依序循環
+        self.vgl_count = 0
+        self.vgl_respond = True
+        self.vgl_slam_log = True
+        self.cuvslam_offset = (0.03, 0.0)   # cuVSLAM 重新定位結果跟 VGL 的差
 
     async def broadcast(self, topic: str, msg: dict) -> None:
         for ws, topics in list(self.clients.items()):
@@ -51,6 +63,41 @@ class FakePerceptor:
         dx, dy = self.x - ox, self.y - oy
         c, s = math.cos(-oyaw), math.sin(-oyaw)
         return c * dx - s * dy, s * dx + c * dy, math.radians(self.yaw) - oyaw
+
+    # ── 定位誤差模型 ──
+    def true_pose(self) -> tuple[float, float, float]:
+        return self.x, self.y, math.radians(self.yaw)
+
+    def reported_pose(self) -> tuple[float, float, float]:
+        return _compose(self.err, self.true_pose())
+
+    def set_reported(self, x: float, y: float, yaw_rad: float) -> None:
+        self.err = _compose((x, y, yaw_rad), _inverse(self.true_pose()))
+
+    async def start_drift(self, total_deg: float, seconds: float) -> None:
+        """模擬 VO 少算轉角：報出去的朝向慢慢偏掉，位置不跳（guard 每次只看到很小的差）。"""
+        steps = int(seconds / 0.1)
+        for _ in range(steps):
+            x, y, h = self.reported_pose()
+            self.set_reported(x, y, h + math.radians(total_deg) / steps)
+            await asyncio.sleep(0.1)
+
+    async def answer_vgl(self) -> None:
+        if not self.vgl_respond:
+            return
+        await asyncio.sleep(0.5)
+        dx, dy, dyaw = self.vgl_offsets[self.vgl_count % len(self.vgl_offsets)]
+        self.vgl_count += 1
+        x, y, h = self.x + dx, self.y + dy, math.radians(self.yaw + dyaw)
+        await self.broadcast("/visual_localization/pose", {"header": {"frame_id": "map"}, "pose": {"pose": {
+            "position": {"x": x, "y": y, "z": 0.0},
+            "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(h / 2), "w": math.cos(h / 2)}}}})
+        await asyncio.sleep(0.3)
+        if self.vgl_slam_log:
+            cx, cy = x + self.cuvslam_offset[0], y + self.cuvslam_offset[1]
+            await self.broadcast("/rosout", {"name": "visual_slam_node",
+                                             "msg": f"Successfully localized at {{{cx:.6f}, {cy:.6f}, 0.000000}}"})
+        self.set_reported(x, y, h)          # guard 在 rebase 視窗內直接接受 → 位置被改掉
 
     async def publish_status(self) -> None:
         await self.broadcast("/navigate_to_pose/_action/status", {"status_list": [
@@ -69,9 +116,13 @@ class FakePerceptor:
                     f"counts={{'published': 1, 'tilt': 7, 'jump': 3}} map_odom=(1.0, 0.5, 0.52) "
                     f"tilt={h['tilt']} reason={h['reason']}")})
             if self.tf_alive:
+                ob = self.odom_to_base()
                 await self.broadcast("/tf", {"transforms": [
-                    _tf("map", "odom", *self.map_to_odom),
-                    _tf("odom", "base_link", *self.odom_to_base())]})
+                    _tf("map", "odom", *_compose(self.err, self.map_to_odom)),
+                    _tf("odom", "base_link", *ob)]})
+                await self.broadcast("/odom", {"pose": {"pose": {"position": {"x": ob[0], "y": ob[1], "z": 0.0}}},
+                                               "twist": {"twist": {"linear": {"x": self.v, "y": 0.0, "z": 0.0},
+                                                                   "angular": {"x": 0.0, "y": 0.0, "z": 0.0}}}})
             await asyncio.sleep(0.1)
 
     async def run_goal(self, key: tuple, msg: dict) -> None:
@@ -95,10 +146,12 @@ class FakePerceptor:
                 self.goals[key] = 4
                 break
             step = min(d, self.speed * 0.1)
+            self.v = step / 0.1
             self.x += (p["x"] - self.x) / d * step
             self.y += (p["y"] - self.y) / d * step
             await asyncio.sleep(0.1)
             await self.publish_status()
+        self.v = 0.0
         await self.publish_status()
 
     async def handler(self, ws) -> None:
@@ -114,6 +167,13 @@ class FakePerceptor:
                     if m["topic"] == "/goal_pose":
                         key = tuple(uuidlib.uuid4().bytes)
                         asyncio.create_task(self.run_goal(key, m["msg"]))
+                    elif m["topic"] == "/visual_localization/trigger_localization":
+                        asyncio.create_task(self.answer_vgl())
+                    elif m["topic"] == "/initialpose":
+                        pp = m["msg"]["pose"]["pose"]
+                        q = pp["orientation"]
+                        self.set_reported(pp["position"]["x"], pp["position"]["y"], 2 * math.atan2(q["z"], q["w"]))
+                        self.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
                 elif op == "call_service":
                     if m["service"] == "/rosapi/nodes":
                         values = {"nodes": self.nodes}
@@ -132,6 +192,16 @@ class FakePerceptor:
                                               "service": m["service"], "result": True, "values": values}))
         finally:
             self.clients.pop(ws, None)
+
+
+def _compose(a, b):
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return a[0] + c * b[0] - s * b[1], a[1] + s * b[0] + c * b[1], a[2] + b[2]
+
+
+def _inverse(a):
+    c, s = math.cos(a[2]), math.sin(a[2])
+    return -c * a[0] - s * a[1], s * a[0] - c * a[1], -a[2]
 
 
 def _tf(parent: str, child: str, x: float, y: float, yaw: float) -> dict:

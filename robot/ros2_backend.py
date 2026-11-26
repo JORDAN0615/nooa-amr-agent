@@ -18,6 +18,7 @@ Foxglove 也是用類似方式連線。
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import itertools
 import json
 import math
@@ -91,7 +92,12 @@ class RosbridgeClient:
                 for q in self._waiters.get(topic, []):
                     q.put_nowait(msg["msg"])
                 for fn in self._callbacks.get(topic, []):
-                    fn(msg["msg"])
+                    try:
+                        fn(msg["msg"])
+                    except Exception as e:          # 一個 callback 出錯不能讓整條連線停掉
+                        import traceback
+                        traceback.print_exc()
+                        self.callback_errors = getattr(self, "callback_errors", 0) + 1
             elif op == "service_response":
                 fut = self._pending.pop(msg.get("id"), None)
                 if fut and not fut.done():
@@ -166,8 +172,8 @@ class TfBuffer:
     def __init__(self):
         self._links: dict[str, tuple[str, float, float, float, float]] = {}   # child -> (parent, x, y, yaw_rad, t)
 
-    def update(self, msg: dict) -> None:
-        now = time.monotonic()
+    def update(self, msg: dict, static: bool = False) -> None:
+        now = float("inf") if static else time.monotonic()   # /tf_static 永遠不算過期
         for tf in msg.get("transforms", []):
             t, r = tf["transform"]["translation"], tf["transform"]["rotation"]
             child = tf["child_frame_id"].lstrip("/")
@@ -216,6 +222,12 @@ class Ros2Backend:
         self.tf_cfg = cfg["tf"]
         self.health_cfg = cfg.get("localization_health", {"enabled": False})
         self._reason_since: tuple[str, float] | None = None   # (reason, 第一次看到的時間)
+        # 累積偏移偵測與「最後健康錨點」
+        self._anchors: deque = deque(maxlen=3000)   # (t, x, y, yaw_rad) map->odom 取樣
+        self._good: deque = deque(maxlen=600)       # (t, x, y, yaw_rad) 健康時的 map->odom
+        self._wheel: deque = deque(maxlen=6000)     # (t, x, y) odom->base_link 取樣
+        self._first_bad: float | None = None
+        self._last_sample = 0.0
         self.tf = TfBuffer()
 
     # ── 連線 ────────────────────────────────────────────────────
@@ -224,8 +236,10 @@ class Ros2Backend:
         await self.ros.subscribe(self.t["vslam_status"],
                                  "isaac_ros_visual_slam_interfaces/msg/VisualSlamStatus", throttle_ms=500)
         # 車子在 map 的位置用 TF 組（跟 Nav2 看到的一致）；/tf 每則訊息都要處理，所以不 throttle
-        self.ros.on_message(self.tf_cfg["topic"], self.tf.update)
+        self.ros.on_message(self.tf_cfg["topic"], self._on_tf)
         await self.ros.subscribe(self.tf_cfg["topic"], "tf2_msgs/msg/TFMessage")
+        self.ros.on_message("/tf_static", lambda m: self.tf.update(m, static=True))
+        await self.ros.subscribe("/tf_static", "tf2_msgs/msg/TFMessage")
         await self.ros.subscribe(self.t["nav_status"], "action_msgs/msg/GoalStatusArray")
         if self.health_cfg.get("enabled", True):
             self.ros.on_message(self.health_cfg["topic"], self._on_health)
@@ -327,6 +341,80 @@ class Ros2Backend:
             raise RobotError(f"Pose ({x}, {y}) is outside the allowed area {b}.")
         await self._go(x, y, yaw_deg, label=f"({x:.2f}, {y:.2f}, {yaw_deg:.0f}°)")
 
+    # ── TF 取樣：累積偏移與最後健康錨點 ─────────────────────────────
+    def _on_tf(self, msg: dict) -> None:
+        self.tf.update(msg)
+        now = time.monotonic()
+        if now - self._last_sample < 0.1:               # 10 Hz 取樣就夠
+            return
+        self._last_sample = now
+        try:
+            ax, ay, ayaw = self.tf.lookup(self.tf_cfg["map_frame"], self.tf_cfg["odom_frame"], self.tf_cfg["max_age_s"])
+            wx, wy, _ = self.tf.lookup(self.tf_cfg["odom_frame"], self.tf_cfg["base_frame"], self.tf_cfg["max_age_s"])
+        except LookupError:
+            return
+        self._anchors.append((now, ax, ay, ayaw))
+        self._wheel.append((now, wx, wy))
+        if self.localization_health().get("ok"):
+            self._good.append((now, ax, ay, ayaw))
+            self._first_bad = None
+        elif self._first_bad is None:
+            self._first_bad = now
+
+    def drift(self) -> tuple[float, float]:
+        """最近 window 秒內，map->odom 的變動讓「車子在地圖上的位置」被移動了多少（m、度）。
+
+        --wheel-odom 時 map->odom 應該幾乎不動；大幅變動代表 SLAM 跟輪子在打架，
+        而且 guard 可能是一點一點接受的（每次 < 0.3 m / 15°，reason 一直是 ok）。
+        用「同一個輪子位置套上新舊錨點」來比，不直接比 map->odom 的平移：
+        odom 原點可能離車子很遠，錨點轉幾度，平移就被放大好幾倍。"""
+        d = self.health_cfg.get("drift", {})
+        win = d.get("window_s", 5.0)
+        now = time.monotonic()
+        pts = [a for a in self._anchors if now - a[0] <= win]
+        if len(pts) < 2:
+            return 0.0, 0.0
+        try:
+            wx, wy, wyaw = self.tf.lookup(self.tf_cfg["odom_frame"], self.tf_cfg["base_frame"], 1e9)
+        except LookupError:
+            return 0.0, 0.0
+
+        def place(ax, ay, ah):
+            c, s_ = math.cos(ah), math.sin(ah)
+            return ax + c * wx - s_ * wy, ay + s_ * wx + c * wy
+
+        x0, y0 = place(*pts[0][1:])
+        h0 = pts[0][3]
+        dm = max(math.dist(place(*a[1:]), (x0, y0)) for a in pts)
+        dy = max(abs(math.degrees(math.atan2(math.sin(a[3] - h0), math.cos(a[3] - h0)))) for a in pts)
+        return dm, dy
+
+    def reset_drift_history(self) -> None:
+        """自己套用位置後呼叫：那次 map->odom 的跳動是故意的。"""
+        self._anchors.clear()
+        self._good.clear()
+        self._first_bad = None
+
+    def dead_reckoned_pose(self) -> dict | None:
+        """最後一次可信的 map->odom 錨點 ∘ 現在的輪子里程 → 推算的 map 位置。
+        錨點取「開始不健康之前再往前 drift 視窗」那一筆，避開已經被慢慢帶偏的部分。"""
+        if not self._good:
+            return None
+        win = self.health_cfg.get("drift", {}).get("window_s", 5.0)
+        cutoff = (self._first_bad or time.monotonic()) - win
+        older = [g for g in self._good if g[0] <= cutoff]
+        t, ax, ay, ayaw = older[-1] if older else self._good[0]
+        try:
+            wx, wy, wyaw = self.tf.lookup(self.tf_cfg["odom_frame"], self.tf_cfg["base_frame"], 1e9)
+        except LookupError:
+            return None
+        c, s = math.cos(ayaw), math.sin(ayaw)
+        x, y = ax + c * wx - s * wy, ay + s * wx + c * wy
+        path = [w for w in self._wheel if w[0] >= t]
+        dist = sum(math.hypot(b[1] - a[1], b[2] - a[2]) for a, b in zip(path, path[1:]))
+        yaw = math.degrees(math.atan2(math.sin(ayaw + wyaw), math.cos(ayaw + wyaw)))
+        return {"pose": {"x": x, "y": y, "yaw_deg": yaw}, "wheel_dist_m": dist, "anchor_age_s": time.monotonic() - t}
+
     # ── 定位健康 ────────────────────────────────────────────────
     # cuVSLAM 在跑、TF 有更新，不代表位置是對的：2026-11-26 SLAM 跳了 94 m 後，
     # planar_map_odom 只靠輪子推算，位置偏了 0.35 m，但 TF 照樣更新。
@@ -365,6 +453,13 @@ class Ros2Backend:
                 problems.append(f"tilt={f.get('tilt')}°")
         except ValueError:
             problems.append(f"tilt={f.get('tilt')}")
+        dcfg = hc.get("drift")
+        if dcfg:
+            dm, dy = self.drift()
+            f["drift_m"], f["drift_deg"] = round(dm, 2), round(dy, 1)
+            if dm > dcfg["max_m"] or dy > dcfg["max_deg"]:
+                problems.append(f"map->odom moved {dm:.2f} m / {dy:.0f}° in {dcfg['window_s']:.0f} s "
+                                "(SLAM and wheels disagree)")
         f["ok"] = not problems
         f["why"] = (", ".join(problems) if problems
                     else f"{reason} ({f['transient_s']} s, waiting)" if "transient_s" in f else "ok")
