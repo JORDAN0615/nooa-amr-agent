@@ -4,7 +4,7 @@
 # MIC-732 上的 rosbridge_server（預設 port 9090）。
 # 需要在 Perceptor container 裡以 admin 身分、ROS_DOMAIN_ID=99 啟動，
 # 否則 DDS 看不到 Perceptor 的 topic。
-rosbridge_url: ws://172.17.8.198:9090
+rosbridge_url: ws://172.17.16.49:9090   # 2026-11-26: MIC-732 on WiFi (DHCP, may change); 8765 is foxglove_bridge, not rosbridge
 
 frame_id: map
 
