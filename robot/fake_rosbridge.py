@@ -28,6 +28,8 @@ class FakePerceptor:
         self.tracking = tracking
         self.nodes = nodes if nodes is not None else ["/nvblox_node", "/bt_navigator", "/visual_slam_node"]
         self.goals: dict[tuple, int] = {}   # uuid -> status
+        self.stamps: dict[tuple, int] = {}  # uuid -> 接受時間（秒，遞增）
+        self._clock = 1000
         self.clients: dict = {}             # ws -> set(subscribed topics)
         self.received: list[tuple[str, dict]] = []
         self.map_to_odom = (1.0, 0.5, math.radians(30))   # 故意不是 0：只看 odom 會算錯位置
@@ -50,8 +52,10 @@ class FakePerceptor:
 
     async def publish_status(self) -> None:
         await self.broadcast("/navigate_to_pose/_action/status", {"status_list": [
-            {"goal_info": {"goal_id": {"uuid": list(k)}, "stamp": {"sec": 0, "nanosec": 0}}, "status": s}
-            for k, s in self.goals.items()]})
+            {"goal_info": {"goal_id": {"uuid": list(k)}, "stamp": {"sec": self.stamps.get(k, 0), "nanosec": 0}},
+             "status": s}
+            # 跟真的 Nav2 一樣不保證順序：故意把最新的放最前面
+            for k, s in reversed(list(self.goals.items()))]})
 
     async def periodic(self) -> None:
         while True:
@@ -64,6 +68,8 @@ class FakePerceptor:
 
     async def run_goal(self, key: tuple, msg: dict) -> None:
         p, q = msg["pose"]["position"], msg["pose"]["orientation"]
+        self._clock += 1
+        self.stamps[key] = self._clock
         self.goals[key] = 1
         await self.publish_status()
         await asyncio.sleep(0.1)

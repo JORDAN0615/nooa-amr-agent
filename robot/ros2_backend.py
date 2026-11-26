@@ -370,9 +370,11 @@ class Ros2Backend:
                     msg = await asyncio.wait_for(updates.get(), remaining)
                 except asyncio.TimeoutError:
                     continue
+                # Nav2 的 status 列表會保留之前完成的 goal（我們連線前沒看過的也在裡面），
+                # 而且順序不保證。我們的 goal 一定是最新送出的，所以挑時間戳記最新的那個。
                 new = [s for s in msg["status_list"] if _goal_key(s) not in known]
                 if new:
-                    my_goal = _goal_key(new[-1])
+                    my_goal = _goal_key(max(new, key=_goal_stamp))
 
             # 2. 等結果
             deadline = time.monotonic() + timeout
@@ -422,6 +424,11 @@ class Ros2Backend:
 
     async def release(self) -> None:
         raise RobotError("This robot has no arm connected. Only navigation is available.")
+
+
+def _goal_stamp(status: dict) -> tuple[int, int]:
+    st = status["goal_info"].get("stamp", {})
+    return st.get("sec", 0), st.get("nanosec", 0)
 
 
 def _goal_key(status: dict) -> tuple:

@@ -4,6 +4,7 @@
 """
 import asyncio
 import math
+import time
 
 from robot.backend import RobotError
 from robot.fake_rosbridge import serve
@@ -123,6 +124,18 @@ async def main():
                              ("沒有手臂時拒絕手臂指令", no_arm)]:
                 await check(name, fn)
             print("後端紀錄：", be.log)
+
+        # 新連線的 backend 沒看過之前的 goal（status 只在變化時發送），列表裡有一堆舊的已完成 goal，
+        # 而且最新的排在最前面：要能認出自己的 goal，不能把舊的 SUCCEEDED 當成「到了」
+        async with Ros2Backend(url=URL) as be:
+            await be.start_cuvslam(); await be.start_nvblox()
+            fake.speed = 0.5
+            t0 = time.monotonic()
+            await be.navigate("shelf_b")
+            assert time.monotonic() - t0 > 1.0, "太快回報到達：可能認錯成舊的 goal"
+            assert be.place == "shelf_b", be.localization()
+            fake.speed = 5.0
+            print("  ✅ 列表裡有沒看過的舊 goal 時，仍然認得出自己的 goal")
 
         async with Ros2Backend(url=URL) as be:
             be.cfg["max_goals_per_mission"] = 1
