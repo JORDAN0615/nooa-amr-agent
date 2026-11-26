@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import time
 import os
 import uuid as uuidlib
 
@@ -48,6 +49,10 @@ class FakePerceptor:
         self.vgl_respond = True
         self.vgl_slam_log = True
         self.cuvslam_offset = (0.03, 0.0)   # cuVSLAM 重新定位結果跟 VGL 的差
+        # 跟真的 cuVGL 一樣：觸發後一直找，找到才停，沒有停止的方法；找的時候在 /diagnostics 發 Yes
+        self.vgl_delay_s = 0.5              # 觸發後幾秒配對成功（vgl_respond=False 時永遠找不到）
+        self.vgl_searching = False
+        self._vgl_t0 = 0.0
 
     async def broadcast(self, topic: str, msg: dict) -> None:
         for ws, topics in list(self.clients.items()):
@@ -82,10 +87,29 @@ class FakePerceptor:
             self.set_reported(x, y, h + math.radians(total_deg) / steps)
             await asyncio.sleep(0.1)
 
+    async def vgl_diag(self, searching: bool) -> None:
+        await self.broadcast("/diagnostics", {"status": [{
+            "name": "Visual Global Localization Diagnostics", "level": 0 if not searching else 1,
+            "values": [{"key": "trigger_next_localization", "value": "Yes" if searching else "No"},
+                       {"key": "localization_execution_time", "value": "0.1"}]}]})
+
+    def trigger_vgl(self) -> None:
+        self._vgl_t0 = time.monotonic()     # 真的 cuVGL 每次觸發只是把旗標設成 true；這裡用最後一次觸發的時間
+        if not self.vgl_searching:
+            self.vgl_searching = True
+            asyncio.create_task(self._vgl_search())
+
+    async def _vgl_search(self) -> None:
+        while True:
+            await asyncio.sleep(0.25)
+            if self.vgl_respond and time.monotonic() - self._vgl_t0 >= self.vgl_delay_s:
+                break
+            await self.vgl_diag(True)
+        self.vgl_searching = False
+        await self.answer_vgl()
+        await self.vgl_diag(False)
+
     async def answer_vgl(self) -> None:
-        if not self.vgl_respond:
-            return
-        await asyncio.sleep(0.5)
         dx, dy, dyaw = self.vgl_offsets[self.vgl_count % len(self.vgl_offsets)]
         self.vgl_count += 1
         x, y, h = self.x + dx, self.y + dy, math.radians(self.yaw + dyaw)
@@ -168,7 +192,7 @@ class FakePerceptor:
                         key = tuple(uuidlib.uuid4().bytes)
                         asyncio.create_task(self.run_goal(key, m["msg"]))
                     elif m["topic"] == "/visual_localization/trigger_localization":
-                        asyncio.create_task(self.answer_vgl())
+                        self.trigger_vgl()
                     elif m["topic"] == "/initialpose":
                         pp = m["msg"]["pose"]["pose"]
                         q = pp["orientation"]

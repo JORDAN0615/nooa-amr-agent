@@ -117,16 +117,21 @@ class LocalizationService:
         raise RobotError("Robot did not come to a stop (or a goal is still active); not relocalizing.")
 
     # ── cuVGL ──
-    async def trigger_vgl(self, timeout: float | None = None) -> VglResult:
+    async def trigger_vgl(self, timeout: float | None = None, publish: bool = True) -> VglResult:
+        """觸發 cuVGL 並等結果。publish=False 時不再觸發，只等之前那次還在背景找的結果。"""
         timeout = timeout or self.cfg["vgl_timeout_s"]
         t0 = time.monotonic()
         self._vgl.clear()
-        await self.ros.publish(self.t["vgl_trigger"], "geometry_msgs/msg/PoseWithCovarianceStamped", {
-            "header": {"frame_id": "map", "stamp": {"sec": 0, "nanosec": 0}},
-            "pose": {"pose": {"position": {"x": 0.0, "y": 0.0, "z": 0.0},
-                              "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}},
-                     "covariance": [0.0] * 36}})
+        self.be.expect_vgl(True)
+        if publish:
+            await self.ros.publish(self.t["vgl_trigger"], "geometry_msgs/msg/PoseWithCovarianceStamped", {
+                "header": {"frame_id": "map", "stamp": {"sec": 0, "nanosec": 0}},
+                "pose": {"pose": {"position": {"x": 0.0, "y": 0.0, "z": 0.0},
+                                  "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}},
+                         "covariance": [0.0] * 36}})
         while time.monotonic() - t0 < timeout and not self._vgl:
+            if not publish and self.moving():
+                break                         # 等背景結果時車子被開走：不再等
             await asyncio.sleep(0.05)
         if not self._vgl:
             return VglResult(pose=None, cuvslam_xy=None, seconds=None)
@@ -239,6 +244,9 @@ async def recover_localization(backend, svc: LocalizationService, policy: Reloca
     if svc.goal_active():
         await backend.cancel()
     await svc.wait_still()
+    # 從這裡開始由我們處理：之前收到的非預期 cuVGL 結果，會被這次的檢查採用或還原掉
+    backend.expect_vgl(True)
+    backend.clear_unexpected_vgl()
 
     dead = backend.dead_reckoned_pose()
     dead_pose = Pose(**dead["pose"]) if dead else None
@@ -248,15 +256,34 @@ async def recover_localization(backend, svc: LocalizationService, policy: Reloca
         cands["dead_reckoned"] = dead_pose
     log(f"[reloc] 推算位置（最後健康錨點＋輪子）：{dead_pose}，之後輪子走了 {wheel_dist:.1f} m")
 
+    try:
+        return await _recover(backend, svc, policy, log, dead_pose, wheel_dist, cands)
+    finally:
+        backend.expect_vgl(False)
+        # 重新定位期間收到的 cuVGL 結果都已經處理（採用或還原）；之後再來的才算「非預期」
+        backend.clear_unexpected_vgl()
+
+
+async def _recover(backend, svc, policy, log, dead_pose, wheel_dist, cands) -> RelocResult:
     vgls: list[VglResult] = []
-    for i in range(policy.cfg["vgl_repeats"]):
+    waited = False
+    i = 0
+    while sum(1 for v in vgls if v.pose) < policy.cfg["vgl_repeats"]:
         if svc.moving():
             break                                   # 觸發中車子動了：結果不可信
+        i += 1
         v = await svc.trigger_vgl()
+        if not v.pose and backend.vgl_searching() and not waited:
+            # cuVGL 不能被叫停。放棄等待的話，它之後可能在行駛中配對成功、直接移動 SLAM。
+            # 所以車子停著，再等它找完一次；等到了就照常檢查。
+            waited = True
+            wait_s = policy.cfg.get("vgl_search_wait_s", 60)
+            log(f"[reloc] cuVGL {policy.cfg['vgl_timeout_s']} s 沒配對到，仍在背景搜尋；車子停著再等最多 {wait_s} s")
+            v = await svc.trigger_vgl(timeout=wait_s, publish=False)
         vgls.append(v)
-        log(f"[reloc] cuVGL #{i + 1}: {v.pose} cuVSLAM={v.cuvslam_xy} ({v.seconds} s)")
+        log(f"[reloc] cuVGL #{i}: {v.pose} cuVSLAM={v.cuvslam_xy} ({v.seconds} s)")
         if v.pose:
-            cands[f"vgl_{i + 1}"] = v.pose
+            cands[f"vgl_{i}"] = v.pose
         else:
             break
         await asyncio.sleep(1.0)
@@ -282,5 +309,9 @@ async def recover_localization(backend, svc: LocalizationService, policy: Reloca
         await svc.apply(dead_pose)
         log(f"[reloc] 檢查未通過，已還原到推算位置 {dead_pose}")
     failed = ", ".join(g.name for g in gates if not g.passed)
-    return RelocResult(accepted=False, applied=dead_pose, candidates=cands, gates=gates,
-                       reason=f"checks failed: {failed}; restored dead-reckoned pose, a person must confirm")
+    reason = f"checks failed: {failed}; restored dead-reckoned pose, a person must confirm"
+    if backend.vgl_searching():
+        reason += ("; cuVGL is STILL searching in the background and cannot be stopped: keep the robot "
+                   "still (driving is refused until it finishes), or restart Perceptor")
+        log("[reloc] ⚠️ cuVGL 仍在背景搜尋，無法叫停。找完之前不准開車；要立刻開車只能重啟 Perceptor。")
+    return RelocResult(accepted=False, applied=dead_pose, candidates=cands, gates=gates, reason=reason)

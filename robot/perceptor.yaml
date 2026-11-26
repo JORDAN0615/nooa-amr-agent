@@ -76,12 +76,25 @@ localization_health:
   # 03:04 後可信的正常行駛最大 0.14 m / 9.3°（10° 太貼近）→ 不觸發。只有三段資料，之後要再累積。
   drift: {window_s: 5.0, max_m: 0.7, max_deg: 15.0}
   max_age_s: 3.0
+  # cuVGL 背景搜尋（2026-11-26 查 visual_global_localization_node.cpp）：
+  #   topic 和 service 觸發都只會把 trigger_localization_ 設成 true，只有配對成功才設回 false，沒有停止的方法。
+  #   cuVSLAM 定位失敗時也會自己再觸發（"Requesting another localization hint"）。
+  #   它每處理一張影像就在 /diagnostics 發 trigger_next_localization: Yes/No，可以看出是否還在找。
+  # 當天 13:44 和 13:49 我們放棄等待後，cuVGL 在車子行駛中配對成功、直接移動 SLAM，沒經過任何檢查。
+  # 所以：還在找就算不健康（不准出發、行進中停車）；收到不是我們要求的結果，也算不健康，要走一次重新定位。
+  vgl_guard:
+    enabled: true
+    diagnostics_topic: /diagnostics
+    diagnostics_name: Visual Global Localization Diagnostics
+    pose_topic: /visual_localization/pose
+    listen_s: 3.0             # 剛連上時先聽幾秒，才判斷 cuVGL 有沒有在找
 
 # 自動重新定位（robot/localization.py）。檢查都過才接受，否則還原到推算位置並交給人。
 relocalization:
   enabled: true
   vgl_repeats: 2              # 連續觸發 cuVGL 幾次
   vgl_timeout_s: 20
+  vgl_search_wait_s: 60       # 第一次逾時後，車子停著再等 cuVGL 找完多久（它不能被叫停）
   repeat_tol_m: 0.2           # 幾次結果之間的最大差
   repeat_tol_deg: 5.0
   vgl_vs_slam_tol_m: 0.3      # cuVGL 與 cuVSLAM「Successfully localized」的最大差

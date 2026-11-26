@@ -229,10 +229,17 @@ class Ros2Backend:
         self._first_bad: float | None = None
         self._last_sample = 0.0
         self.tf = TfBuffer()
+        # cuVGL 背景搜尋：它只有「開始找」沒有「停止」，找到才停（見 vgl_guard 設定的說明）
+        self.vgl_guard = self.health_cfg.get("vgl_guard", {"enabled": False})
+        self._vgl_searching: bool | None = None     # 最近一則 cuVGL diagnostics 的 trigger_next_localization
+        self._vgl_diag_at: float | None = None
+        self._vgl_expected = False                  # LocalizationService 觸發時設成 True
+        self._vgl_unexpected: tuple[float, dict] | None = None   # 不是我們要求的 cuVGL 結果
 
     # ── 連線 ────────────────────────────────────────────────────
     async def connect(self) -> None:
         await self.ros.connect()
+        self._connected_at = time.monotonic()
         await self.ros.subscribe(self.t["vslam_status"],
                                  "isaac_ros_visual_slam_interfaces/msg/VisualSlamStatus", throttle_ms=500)
         # 車子在 map 的位置用 TF 組（跟 Nav2 看到的一致）；/tf 每則訊息都要處理，所以不 throttle
@@ -244,6 +251,35 @@ class Ros2Backend:
         if self.health_cfg.get("enabled", True):
             self.ros.on_message(self.health_cfg["topic"], self._on_health)
             await self.ros.subscribe(self.health_cfg["topic"], "std_msgs/msg/String")
+        if self.health_cfg.get("enabled", True) and self.vgl_guard.get("enabled"):
+            self.ros.on_message(self.vgl_guard["diagnostics_topic"], self._on_diagnostics)
+            await self.ros.subscribe(self.vgl_guard["diagnostics_topic"], "diagnostic_msgs/msg/DiagnosticArray")
+            self.ros.on_message(self.vgl_guard["pose_topic"], self._on_vgl_pose)
+            await self.ros.subscribe(self.vgl_guard["pose_topic"], "geometry_msgs/msg/PoseWithCovarianceStamped")
+
+    # ── cuVGL 背景搜尋 ──────────────────────────────────────────
+    def _on_diagnostics(self, msg: dict) -> None:
+        for st in msg.get("status", []):
+            if st.get("name") == self.vgl_guard["diagnostics_name"]:
+                kv = {v["key"]: v["value"] for v in st.get("values", [])}
+                if "trigger_next_localization" in kv:
+                    self._vgl_searching = kv["trigger_next_localization"] == "Yes"
+                    self._vgl_diag_at = time.monotonic()
+
+    def _on_vgl_pose(self, msg: dict) -> None:
+        if not self._vgl_expected:
+            self._vgl_unexpected = (time.monotonic(), msg)
+            self.log.append("cuVGL published a pose nobody here asked for")
+
+    def vgl_searching(self) -> bool:
+        """cuVGL 還在找嗎？（任何人觸發的都算，包括 cuVSLAM 定位失敗後自己要的提示）"""
+        return bool(self._vgl_searching)
+
+    def expect_vgl(self, on: bool) -> None:
+        self._vgl_expected = on
+
+    def clear_unexpected_vgl(self) -> None:
+        self._vgl_unexpected = None
 
     async def close(self) -> None:
         await self.ros.close()
@@ -390,10 +426,17 @@ class Ros2Backend:
         return dm, dy
 
     def reset_drift_history(self) -> None:
-        """自己套用位置後呼叫：那次 map->odom 的跳動是故意的。"""
+        """自己套用位置後呼叫：那次 map->odom 的跳動是故意的。
+        套用的位置就是我們目前最好的估計，所以把現在的錨點記成可信錨點。否則之後一直不健康時
+        （例如 cuVGL 還在背景找），推算位置會沒有錨點可用。"""
         self._anchors.clear()
         self._good.clear()
         self._first_bad = None
+        try:
+            ax, ay, ayaw = self.tf.lookup(self.tf_cfg["map_frame"], self.tf_cfg["odom_frame"], self.tf_cfg["max_age_s"])
+        except LookupError:
+            return
+        self._good.append((time.monotonic(), ax, ay, ayaw))
 
     def dead_reckoned_pose(self) -> dict | None:
         """最後一次可信的 map->odom 錨點 ∘ 現在的輪子里程 → 推算的 map 位置。
@@ -460,6 +503,14 @@ class Ros2Backend:
             if dm > dcfg["max_m"] or dy > dcfg["max_deg"]:
                 problems.append(f"map->odom moved {dm:.2f} m / {dy:.0f}° in {dcfg['window_s']:.0f} s "
                                 "(SLAM and wheels disagree)")
+        if self.vgl_guard.get("enabled"):
+            if self.vgl_searching() and not self._vgl_expected:
+                problems.append("cuVGL is still searching in the background (a match would move SLAM "
+                                "without any check)")
+            if self._vgl_unexpected is not None:
+                age = time.monotonic() - self._vgl_unexpected[0]
+                problems.append(f"cuVGL published a pose nobody here asked for {age:.0f} s ago "
+                                "(SLAM may have been moved without any check)")
         f["ok"] = not problems
         f["why"] = (", ".join(problems) if problems
                     else f"{reason} ({f['transient_s']} s, waiting)" if "transient_s" in f else "ok")
@@ -468,6 +519,11 @@ class Ros2Backend:
     async def wait_localization_settled(self, timeout: float | None = None) -> dict:
         """出發前：短暫狀態（settling）就等它恢復；超過寬限或其他不健康狀態就丟 RobotError。"""
         timeout = timeout if timeout is not None else max(self.health_cfg.get("transient_reasons", {}).values(), default=0)
+        if self.vgl_guard.get("enabled"):
+            # cuVGL 只在搜尋時才發 diagnostics（約每秒一則）。剛連上時沒收到不代表沒在找，先聽一下。
+            listen = self.vgl_guard.get("listen_s", 3.0) - (time.monotonic() - getattr(self, "_connected_at", 0.0))
+            if listen > 0:
+                await asyncio.sleep(listen)
         deadline = time.monotonic() + timeout
         while True:
             h = self.localization_health()

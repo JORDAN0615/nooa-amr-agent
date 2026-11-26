@@ -27,7 +27,7 @@ async def main():
     try:
         async with Ros2Backend(url=URL) as be:
             cfg = be.cfg["relocalization"]
-            cfg.update(verify_watch_s=2, vgl_timeout_s=3, max_auto_per_window=99)
+            cfg.update(verify_watch_s=2, vgl_timeout_s=3, vgl_search_wait_s=2, max_auto_per_window=99)
             svc = LocalizationService(be)
             await svc.start()
             policy = RelocalizationPolicy(cfg)
@@ -92,12 +92,36 @@ async def main():
 
             await asyncio.sleep(1.5)
 
-            # 6. cuVGL 一直配對不到
+            # 6. cuVGL 一直配對不到：拒絕；而且它還在背景找 → 不准開車
             fake.vgl_respond = False
             r = await recover(be, svc, policy, log)
-            assert not r.accepted and "vgl_consistent" in r.reason, r
+            assert not r.accepted and "vgl_consistent" in r.reason and "STILL searching" in r.reason, r
+            await asyncio.sleep(0.6)
+            h = be.localization_health()
+            assert not h["ok"] and "still searching" in h["why"], h
+            print("  ✅ cuVGL 配對不到：拒絕並停著；它仍在背景找，健康檢查不讓車子出發")
+            # 6b. 之後它在背景自己配對成功（沒有人在等）→ 視為非預期結果，仍然不健康，要重新定位
             fake.vgl_respond = True
-            print("  ✅ cuVGL 配對不到：拒絕並停著")
+            await asyncio.sleep(1.5)
+            h = be.localization_health()
+            assert not h["ok"] and "nobody here asked" in h["why"], h
+            await asyncio.sleep(1.5)
+            r = await recover(be, svc, policy, log)
+            assert r.accepted and be.localization_health()["ok"], (r, be.localization_health())
+            print("  ✅ 背景的 cuVGL 結果事後才到：判定不健康；走一次重新定位後恢復")
+
+            await asyncio.sleep(1.5)
+
+            # 6c. 第一次逾時、但車子停著再等一下就配對到：照常檢查並套用
+            fake.vgl_delay_s = 4.0             # 逾時 3 s，再等 2 s 內會到
+            async def fast_again():
+                await asyncio.sleep(4.5)
+                fake.vgl_delay_s = 0.5
+            asyncio.create_task(fast_again())
+            r = await recover(be, svc, policy, log)
+            assert r.accepted and len(r.candidates) == 3, r
+            assert near_true(fake, be)[0]
+            print("  ✅ cuVGL 逾時後仍在找：車子停著等到結果，照常檢查後套用")
 
             # 7. 車子在動（沒有導航目標也一樣）：不觸發
             fake.v = 0.3
@@ -117,6 +141,7 @@ async def main():
             except RobotError as e:
                 assert "budget" in str(e)
             print("  ✅ 一小時內超過次數上限：不再自動重新定位")
+        await background_search(fake)
         await mission_with_drift(fake)
         print("全部通過")
     finally:
@@ -142,7 +167,7 @@ async def mission_with_drift(fake):
 
     def backend(url=None):
         be = orig(url=URL)
-        be.cfg["relocalization"].update(verify_watch_s=2, vgl_timeout_s=3)
+        be.cfg["relocalization"].update(verify_watch_s=2, vgl_timeout_s=3, vgl_search_wait_s=2)
         return be
     sn.Ros2Backend = backend
 
@@ -159,6 +184,51 @@ async def mission_with_drift(fake):
     assert math.hypot(p[0] - 0.2, p[1] + 9.5) < 0.1, p
     fake.speed = 5.0
     print("  ✅ simple_nav：行進中定位偏掉 → 停車 → 自動重新定位 → 重試同一步 → 到達")
+
+
+async def background_search(fake):
+    """cuVGL 在背景找（例如別人觸發，或 cuVSLAM 定位失敗自己要提示）：不准出發、行進中停車。"""
+    fake.x, fake.y, fake.yaw, fake.speed = 1.02, -0.31, -113.0, 0.8
+    fake.set_reported(1.02, -0.31, math.radians(-113.0))
+    fake.vgl_respond = False
+    fake.trigger_vgl()                                  # 不是我們觸發的
+    async with Ros2Backend(url=URL) as be:              # 像新開的程式：不知道之前發生什麼
+        await be.start_cuvslam()
+        await be.start_nvblox()
+        try:
+            await be.wait_localization_settled()
+            raise AssertionError("cuVGL 在背景找時不應該出發")
+        except RobotError as e:
+            assert "still searching" in str(e), e
+        n_goals = sum(1 for t, _ in fake.received if t == "/goal_pose")
+        try:
+            await be.navigate("front_aisle")
+            raise AssertionError("cuVGL 在背景找時 navigate 應該拒絕")
+        except RobotError as e:
+            assert "still searching" in str(e), e
+        assert sum(1 for t, _ in fake.received if t == "/goal_pose") == n_goals, "不應該送出目標"
+        print("  ✅ 新開的程式也看得到 cuVGL 在背景找：拒絕出發，沒有送出目標")
+
+        # 行進中 cuVGL 被觸發（例如 cuVSLAM 自己要提示）→ 停車
+        fake.vgl_respond = True
+        await asyncio.sleep(1.0)
+        be.clear_unexpected_vgl()
+        assert be.localization_health()["ok"], be.localization_health()
+        fake.vgl_respond = False
+
+        async def trigger_midway():
+            await asyncio.sleep(2.0)
+            fake.trigger_vgl()
+        asyncio.create_task(trigger_midway())
+        try:
+            await be.navigate("front_aisle")
+            raise AssertionError("行進中 cuVGL 開始找，應該停車")
+        except RobotError as e:
+            assert "still searching" in str(e), e
+        assert any(l.startswith("cancel all") for l in be.log[-3:]), be.log[-3:]
+        print("  ✅ 行進中 cuVGL 開始在背景找：立刻取消目標、停車")
+    fake.vgl_respond = True
+    await asyncio.sleep(1.0)                            # 讓背景搜尋結束
 
 
 async def recover(be, svc, policy, log):
