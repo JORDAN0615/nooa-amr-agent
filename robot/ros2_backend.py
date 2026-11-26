@@ -214,6 +214,7 @@ class Ros2Backend:
         self._goals_sent = 0
         self._failures: dict[tuple, int] = {}   # (x, y) -> 失敗次數
         self.tf_cfg = cfg["tf"]
+        self.health_cfg = cfg.get("localization_health", {"enabled": False})
         self.tf = TfBuffer()
 
     # ── 連線 ────────────────────────────────────────────────────
@@ -225,6 +226,8 @@ class Ros2Backend:
         self.ros.on_message(self.tf_cfg["topic"], self.tf.update)
         await self.ros.subscribe(self.tf_cfg["topic"], "tf2_msgs/msg/TFMessage")
         await self.ros.subscribe(self.t["nav_status"], "action_msgs/msg/GoalStatusArray")
+        if self.health_cfg.get("enabled", True):
+            await self.ros.subscribe(self.health_cfg["topic"], "std_msgs/msg/String")
 
     async def close(self) -> None:
         await self.ros.close()
@@ -322,6 +325,39 @@ class Ros2Backend:
             raise RobotError(f"Pose ({x}, {y}) is outside the allowed area {b}.")
         await self._go(x, y, yaw_deg, label=f"({x:.2f}, {y:.2f}, {yaw_deg:.0f}°)")
 
+    # ── 定位健康 ────────────────────────────────────────────────
+    # cuVSLAM 在跑、TF 有更新，不代表位置是對的：2026-11-26 SLAM 跳了 94 m 後，
+    # planar_map_odom 只靠輪子推算，位置偏了 0.35 m，但 TF 照樣更新。
+    # 所以送目標前、行進中都要看 /planar_map_odom/status 的 reason / tilt。
+    def localization_health(self) -> dict:
+        """回傳 {"ok": bool, "why": str, 以及 status 裡的欄位}。"""
+        hc = self.health_cfg
+        if not hc.get("enabled", True):
+            return {"ok": True, "why": "health check disabled"}
+        msg = self.ros.latest(hc["topic"], max_age_s=hc["max_age_s"])
+        if msg is None:
+            return {"ok": False, "why": f"no {hc['topic']} message in the last {hc['max_age_s']} s"}
+        f = parse_status(msg.get("data", ""))
+        problems = []
+        if f.get("localized") != "True":
+            problems.append(f"localized={f.get('localized')}")
+        if f.get("reason") not in hc["ok_reasons"]:
+            problems.append(f"reason={f.get('reason')}")
+        try:
+            if abs(float(f.get("tilt", "nan"))) > hc["max_tilt_deg"]:
+                problems.append(f"tilt={f.get('tilt')}°")
+        except ValueError:
+            problems.append(f"tilt={f.get('tilt')}")
+        f["ok"] = not problems
+        f["why"] = ", ".join(problems) if problems else "ok"
+        return f
+
+    def check_localization(self) -> None:
+        h = self.localization_health()
+        if not h["ok"]:
+            raise RobotError(f"Localization is not healthy ({h['why']}). Do not drive; "
+                             "stop and ask a person to re-localize the robot.")
+
     async def _go(self, x: float, y: float, yaw_deg: float, label: str) -> None:
         if not self.cuvslam:
             raise RobotError("Localization not confirmed. Check cuVSLAM before navigating.")
@@ -334,6 +370,7 @@ class Ros2Backend:
         if self._goals_sent >= self.cfg["max_goals_per_mission"]:
             raise RobotError(f"Goal limit reached ({self.cfg['max_goals_per_mission']} per mission). "
                              "Stop and report to the operator.")
+        self.check_localization()
         if self._pose() is None:
             raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}). Do not drive; "
                              "ask a person to check localization.")
@@ -383,8 +420,14 @@ class Ros2Backend:
                 if remaining <= 0:
                     await self.cancel()
                     raise RobotError(f"Navigation to {label} took longer than {timeout:.0f} s; goal cancelled.")
+                h = self.localization_health()
+                if not h["ok"]:                       # 行進中定位壞掉：立刻停車
+                    await self.cancel()
+                    self.log.append(f"nav {label}: stopped, localization {h['why']}")
+                    raise RobotError(f"Stopped on the way to {label}: localization became unhealthy "
+                                     f"({h['why']}). Goal cancelled; ask a person to re-localize.")
                 try:
-                    msg = await asyncio.wait_for(updates.get(), remaining)
+                    msg = await asyncio.wait_for(updates.get(), min(remaining, 0.5))
                 except asyncio.TimeoutError:
                     continue
                 code = next((s["status"] for s in msg["status_list"] if _goal_key(s) == my_goal), None)
@@ -424,6 +467,13 @@ class Ros2Backend:
 
     async def release(self) -> None:
         raise RobotError("This robot has no arm connected. Only navigation is available.")
+
+
+def parse_status(text: str) -> dict:
+    """解析 planar_map_odom/status：'source=wheel localized=True ... tilt=0.6 reason=ok' → dict。
+    counts={...} 裡面的 'tilt': 數字 沒有等號，不會被抓到。"""
+    import re
+    return {k: v for k, v in re.findall(r"(?:^|\s)(\w+)=([^\s{(]+)", text)}
 
 
 def _goal_stamp(status: dict) -> tuple[int, int]:

@@ -34,6 +34,8 @@ class FakePerceptor:
         self.received: list[tuple[str, dict]] = []
         self.map_to_odom = (1.0, 0.5, math.radians(30))   # 故意不是 0：只看 odom 會算錯位置
         self.tf_alive = True
+        self.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}   # /planar_map_odom/status
+        self.health_alive = True
 
     async def broadcast(self, topic: str, msg: dict) -> None:
         for ws, topics in list(self.clients.items()):
@@ -60,6 +62,12 @@ class FakePerceptor:
     async def periodic(self) -> None:
         while True:
             await self.broadcast("/visual_slam/status", {"vo_state": 1 if self.tracking else 0})
+            if self.health_alive:
+                h = self.health
+                await self.broadcast("/planar_map_odom/status", {"data": (
+                    f"source=wheel localized={h['localized']} publish_tf=True enforce=True "
+                    f"counts={{'published': 1, 'tilt': 7, 'jump': 3}} map_odom=(1.0, 0.5, 0.52) "
+                    f"tilt={h['tilt']} reason={h['reason']}")})
             if self.tf_alive:
                 await self.broadcast("/tf", {"transforms": [
                     _tf("map", "odom", *self.map_to_odom),

@@ -106,6 +106,40 @@ async def main():
                 fake.tf_alive = True
                 await asyncio.sleep(0.3)
 
+            async def health_jump():
+                fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+                await asyncio.sleep(0.3)
+                n = len(fake.received)
+                await expect_error(be.navigate("dock"), "reason=jump")
+                assert len(fake.received) == n, "定位不健康時不應該送出任何目標"
+                fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+                await asyncio.sleep(0.3)
+
+            async def health_tilt():
+                fake.health = {"reason": "ok", "tilt": 23.0, "localized": "True"}
+                await asyncio.sleep(0.3)
+                await expect_error(be.navigate("dock"), "tilt=23.0")
+                fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+                await asyncio.sleep(0.3)
+
+            async def health_stale():
+                fake.health_alive = False
+                await asyncio.sleep(3.3)
+                await expect_error(be.navigate("dock"), "no /planar_map_odom/status")
+                fake.health_alive = True
+                await asyncio.sleep(0.3)
+
+            async def health_mid_drive():
+                fake.speed = 0.5
+                nav = asyncio.create_task(be.navigate("shelf_a"))
+                await asyncio.sleep(1.0)
+                fake.health = {"reason": "tilt", "tilt": 23.0, "localized": "True"}
+                await expect_error(nav, "localization became unhealthy")
+                assert "cancel all nav goals" in be.log, be.log
+                fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+                fake.speed = 5.0
+                await asyncio.sleep(0.5)
+
             async def no_arm():
                 await expect_error(be.arm_to("pick"), "no arm")
 
@@ -121,6 +155,10 @@ async def main():
                              ("中途取消", cancel_mid_way),
                              ("TF 組出的 map 位置 = 真實位置（不是 odom）", tf_pose),
                              ("TF 斷掉時拒絕導航", tf_lost),
+                             ("定位 reason=jump 時不出發、不送目標", health_jump),
+                             ("定位傾斜 23° 時不出發", health_tilt),
+                             ("定位狀態訊息斷掉時不出發", health_stale),
+                             ("行進中定位變壞：取消目標停車", health_mid_drive),
                              ("沒有手臂時拒絕手臂指令", no_arm)]:
                 await check(name, fn)
             print("後端紀錄：", be.log)

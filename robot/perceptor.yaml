@@ -57,6 +57,15 @@ tf:
   base_frame: base_link
   max_age_s: 1.0           # 任何一段超過這麼久沒更新，就當作定位失效
 
+# 定位健康：送目標前、行進中都檢查。不健康就不出發；行進中變不健康就取消目標停車。✔
+# 範例訊息：source=wheel localized=True ... map_odom=(1.39, -0.348, 2.995) tilt=0.6 reason=ok
+localization_health:
+  enabled: true
+  topic: /planar_map_odom/status   # std_msgs/String，約 1 Hz
+  ok_reasons: [ok]                 # 看到 tilt / jump 等其他 reason 代表 SLAM 跑掉了
+  max_tilt_deg: 5.0
+  max_age_s: 3.0
+
 # 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。
 required_nodes:
   nvblox: /nvblox_node     # ✔
