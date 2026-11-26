@@ -53,6 +53,14 @@ class FakePerceptor:
         self.vgl_delay_s = 0.5              # 觸發後幾秒配對成功（vgl_respond=False 時永遠找不到）
         self.vgl_searching = False
         self._vgl_t0 = 0.0
+        self.vgl_match_if = lambda fake: True   # 什麼條件下配對得到（例如只有某些朝向特徵夠多）
+        self.vgl_stamp_lag_s = 0.0          # 結果的影像時間戳比現在早多少（模擬用轉動中拍的影像算出、晚到的結果）
+        # Nav2 /spin
+        self.w = 0.0                        # 目前角速度（rad/s，/odom twist）
+        self.spin_rate_dps = 180.0          # 測試用，轉快一點
+        self.spin_blocked_if = lambda target_yaw_deg: False   # 轉到這個朝向會撞 → 中止（不轉）
+        self.spins: list[float] = []        # 收到的 /spin 角度（度）
+        self.image_jpeg = b"\xff\xd8\xff\xe0fakejpeg\xff\xd9"
 
     async def broadcast(self, topic: str, msg: dict) -> None:
         for ws, topics in list(self.clients.items()):
@@ -102,7 +110,8 @@ class FakePerceptor:
     async def _vgl_search(self) -> None:
         while True:
             await asyncio.sleep(0.25)
-            if self.vgl_respond and time.monotonic() - self._vgl_t0 >= self.vgl_delay_s:
+            if (self.vgl_respond and time.monotonic() - self._vgl_t0 >= self.vgl_delay_s
+                    and self.vgl_match_if(self)):
                 break
             await self.vgl_diag(True)
         self.vgl_searching = False
@@ -113,7 +122,7 @@ class FakePerceptor:
         dx, dy, dyaw = self.vgl_offsets[self.vgl_count % len(self.vgl_offsets)]
         self.vgl_count += 1
         x, y, h = self.x + dx, self.y + dy, math.radians(self.yaw + dyaw)
-        await self.broadcast("/visual_localization/pose", {"header": {"frame_id": "map"}, "pose": {"pose": {
+        await self.broadcast("/visual_localization/pose", {"header": {"frame_id": "map", "stamp": _now_stamp(-self.vgl_stamp_lag_s)}, "pose": {"pose": {
             "position": {"x": x, "y": y, "z": 0.0},
             "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(h / 2), "w": math.cos(h / 2)}}}})
         await asyncio.sleep(0.3)
@@ -144,9 +153,15 @@ class FakePerceptor:
                 await self.broadcast("/tf", {"transforms": [
                     _tf("map", "odom", *_compose(self.err, self.map_to_odom)),
                     _tf("odom", "base_link", *ob)]})
-                await self.broadcast("/odom", {"pose": {"pose": {"position": {"x": ob[0], "y": ob[1], "z": 0.0}}},
+                await self.broadcast("/odom", {"header": {"frame_id": "odom", "stamp": _now_stamp()},
+                                               "pose": {"pose": {"position": {"x": ob[0], "y": ob[1], "z": 0.0}}},
                                                "twist": {"twist": {"linear": {"x": self.v, "y": 0.0, "z": 0.0},
-                                                                   "angular": {"x": 0.0, "y": 0.0, "z": 0.0}}}})
+                                                                   "angular": {"x": 0.0, "y": 0.0, "z": self.w}}}})
+            if "/front_upper_window/color/image_raw/compressed" in set().union(*self.clients.values()):
+                import base64
+                await self.broadcast("/front_upper_window/color/image_raw/compressed", {
+                    "header": {"stamp": _now_stamp()}, "format": "jpeg",
+                    "data": base64.b64encode(self.image_jpeg).decode()})
             await asyncio.sleep(0.1)
 
     async def run_goal(self, key: tuple, msg: dict) -> None:
@@ -178,6 +193,25 @@ class FakePerceptor:
         self.v = 0.0
         await self.publish_status()
 
+    async def run_spin(self, ws, m: dict) -> None:
+        """Nav2 /spin：原地轉 target_yaw；轉到的朝向會撞時中止（status 6），不轉。"""
+        deg = math.degrees(m["args"]["target_yaw"])
+        self.spins.append(round(deg, 6))
+        status = 4
+        if self.spin_blocked_if(self.yaw + deg):
+            await asyncio.sleep(0.2)
+            status = 6
+        else:
+            steps = max(1, int(abs(deg) / self.spin_rate_dps / 0.05))
+            self.w = math.radians(deg) / (steps * 0.05)
+            for _ in range(steps):
+                self.yaw += deg / steps
+                await asyncio.sleep(0.05)
+            self.w = 0.0
+        await ws.send(json.dumps({"op": "action_result", "id": m["id"], "action": m["action"],
+                                  "values": {"total_elapsed_time": {"sec": 1, "nanosec": 0}},
+                                  "status": status, "result": status == 4}))
+
     async def handler(self, ws) -> None:
         self.clients[ws] = set()
         try:
@@ -198,6 +232,10 @@ class FakePerceptor:
                         q = pp["orientation"]
                         self.set_reported(pp["position"]["x"], pp["position"]["y"], 2 * math.atan2(q["z"], q["w"]))
                         self.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+                elif op == "unsubscribe":
+                    self.clients[ws].discard(m["topic"])
+                elif op == "send_action_goal" and m["action"] == "/spin":
+                    asyncio.create_task(self.run_spin(ws, m))
                 elif op == "call_service":
                     if m["service"] == "/rosapi/nodes":
                         values = {"nodes": self.nodes}
@@ -216,6 +254,11 @@ class FakePerceptor:
                                               "service": m["service"], "result": True, "values": values}))
         finally:
             self.clients.pop(ws, None)
+
+
+def _now_stamp(offset_s: float = 0.0) -> dict:
+    t = time.time() + offset_s
+    return {"sec": int(t), "nanosec": int((t % 1) * 1e9)}
 
 
 def _compose(a, b):

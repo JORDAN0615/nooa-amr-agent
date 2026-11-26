@@ -45,6 +45,7 @@ topics:
   # Nav2 action 的狀態，用來追蹤這次目標是否到達 / 失敗。
   nav_status: /navigate_to_pose/_action/status           # ✔
   nav_cancel_service: /navigate_to_pose/_action/cancel_goal
+  spin_action: /spin                                     # Nav2 behavior_server，原地轉向（有碰撞檢查）
   # cuVSLAM 狀態（vo_state == 1 代表正常追蹤）。
   vslam_status: /visual_slam/status                      # ✔ vo_state=1
 
@@ -95,6 +96,22 @@ relocalization:
   vgl_repeats: 2              # 連續觸發 cuVGL 幾次
   vgl_timeout_s: 20
   vgl_search_wait_s: 60       # 第一次逾時後，車子停著再等 cuVGL 找完多久（它不能被叫停）
+  # 擺頭重新定位：原地朝向配對不到時，轉向別的方向再試。
+  #   轉 → 停 → 靜止 settle_s → 觸發 cuVGL，只收「靜止之後拍的影像」算出的結果（看 header.stamp）。
+  #   cuVGL 不能叫停，轉動中可能配對成功並移動 SLAM；那種結果不採用，最後一定會套用 VGL 或推算位置蓋掉。
+  scan:
+    enabled: true
+    strategy: fixed              # fixed：固定順序；vlm：模型看前鏡頭畫面選方向
+    shadow_vlm: false            # strategy=fixed 時，同時問模型「你會選哪邊」並記錄（不影響動作），用來比較
+    pattern_deg: [45, -90, 45]   # fixed 的順序；正值向左（逆時針）；總和 0 → 最後轉回原本朝向
+    vlm_angles_deg: [30, 45, 90] # vlm 只能從這些角度選
+    max_turns: 4                 # 一次重新定位最多轉幾次
+    max_total_deg: 360           # 一次重新定位累計最多轉幾度
+    max_abs_deg: 90              # 單次上限（Ros2Backend.spin 也會檢查）
+    spin_time_allowance_s: 10
+    settle_s: 1.0
+    vgl_timeout_s: 10            # 每個新朝向等 cuVGL 多久
+    image_dir: runs/scan_images  # vlm 用的前鏡頭畫面存這裡
   repeat_tol_m: 0.2           # 幾次結果之間的最大差
   repeat_tol_deg: 5.0
   vgl_vs_slam_tol_m: 0.3      # cuVGL 與 cuVSLAM「Successfully localized」的最大差

@@ -28,6 +28,7 @@ from nooa.unifiedllm import get_llm_client
 from robot.backend import RobotError
 from robot.localization import LocalizationService, RelocalizationPolicy, recover_localization
 from robot.ros2_backend import Ros2Backend
+from robot.scan import make_scan_strategy
 
 
 # ── LLM 要交出來的東西（型別 = 規格，格式不對 NOOA 會自動重試）──────────
@@ -90,6 +91,7 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
                 svc = LocalizationService(robot)
                 await svc.start()
                 policy = RelocalizationPolicy(reloc_cfg)
+                scan, shadow = make_scan_strategy(reloc_cfg, llm)
             await asyncio.sleep(1.2)                      # 定位狀態約 1 Hz，等至少一則
 
             async def relocalize() -> bool:
@@ -98,11 +100,13 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
                     return False
                 print("定位不健康，開始自動重新定位…")
                 try:
-                    r = await recover_localization(robot, svc, policy)
+                    r = await recover_localization(robot, svc, policy, scan=scan, shadow=shadow)
                 except RobotError as e:
                     print("無法自動重新定位：", e)
                     return False
                 print(("✅ 已重新定位：" if r.accepted else "❌ 沒有自動套用：") + r.reason)
+                for st in r.scan:
+                    print("  擺頭：", st)
                 if not r.accepted:
                     print("候選位置：", {k: str(v) for k, v in r.candidates.items()})
                     print("請在現場確認車子實際位置後，再手動重新定位。")

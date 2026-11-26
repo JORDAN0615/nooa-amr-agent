@@ -18,6 +18,7 @@ Foxglove 也是用類似方式連線。
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import deque
 import itertools
 import json
@@ -98,7 +99,7 @@ class RosbridgeClient:
                         import traceback
                         traceback.print_exc()
                         self.callback_errors = getattr(self, "callback_errors", 0) + 1
-            elif op == "service_response":
+            elif op in ("service_response", "action_result"):
                 fut = self._pending.pop(msg.get("id"), None)
                 if fut and not fut.done():
                     fut.set_result(msg)
@@ -160,6 +161,28 @@ class RosbridgeClient:
         if not resp.get("result", False):
             raise RobotError(f"Service {service} failed: {resp.get('values')}")
         return resp.get("values", {})
+
+
+    async def unsubscribe(self, topic: str) -> None:
+        if topic in self._subscribed:
+            await self._send({"op": "unsubscribe", "topic": topic})
+            self._subscribed.discard(topic)
+
+    async def send_action_goal(self, action: str, action_type: str, args: dict, timeout: float) -> dict:
+        """rosbridge v2 的 ROS 2 action（send_action_goal → action_result）。
+        回傳 {"status": GoalStatus（4 成功、5 取消、6 中止）, "values": result}。逾時會送 cancel。"""
+        goal_id = f"goal_{next(self._ids)}"
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[goal_id] = fut
+        await self._send({"op": "send_action_goal", "id": goal_id, "action": action,
+                          "action_type": action_type, "args": args, "feedback": False})
+        try:
+            resp = await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError as e:
+            self._pending.pop(goal_id, None)
+            await self._send({"op": "cancel_action_goal", "id": goal_id, "action": action})
+            raise RobotError(f"Action {action} did not finish within {timeout:.0f} s; cancelled.") from e
+        return {"status": resp.get("status"), "values": resp.get("values", {}), "result": resp.get("result")}
 
 
 class TfBuffer:
@@ -635,6 +658,45 @@ class Ros2Backend:
                 break
             await asyncio.sleep(0.02)
         self.log.append(f"arrived {label}")
+
+    # ── 原地轉向（給重新定位擺頭用）────────────────────────────
+    async def spin(self, angle_deg: float) -> None:
+        """原地轉 angle_deg 度（正值向左／逆時針）。走 Nav2 的 /spin：它會用 local costmap
+        和車身做碰撞檢查，會撞就中止。不自己發 /cmd_vel。"""
+        sc = self.cfg.get("relocalization", {}).get("scan", {})
+        lim = sc.get("max_abs_deg", 90)
+        if abs(angle_deg) > lim:
+            raise RobotError(f"Spin of {angle_deg:.0f}° refused: limit is ±{lim}° per spin.")
+        st = self.ros.latest(self.t["nav_status"], max_age_s=1e9)
+        if st and any(g["status"] in (1, 2, 3) for g in st["status_list"]):
+            raise RobotError("Spin refused: a navigation goal is active.")
+        allow = sc.get("spin_time_allowance_s", 10)
+        r = await self.ros.send_action_goal(
+            self.t["spin_action"], "nav2_msgs/action/Spin",
+            {"target_yaw": math.radians(angle_deg), "time_allowance": {"sec": int(allow), "nanosec": 0}},
+            timeout=allow + 5)
+        self.log.append(f"spin {angle_deg:+.0f}° -> status {r['status']}")
+        if r["status"] != 4:
+            raise RobotError(f"Spin {angle_deg:+.0f}° did not complete (status {r['status']}): "
+                             "Nav2 stops a spin that would collide, so this direction is blocked.")
+
+    async def snapshot(self, path: str | Path, timeout: float = 5.0) -> Path:
+        """存一張前鏡頭彩色畫面（compressed，WiFi 上比較輕），給 VLM 看。"""
+        cam = self.cfg["camera"]
+        topic = cam["color_image"]
+        await self.ros.subscribe(topic, "sensor_msgs/msg/CompressedImage", throttle_ms=500)
+        try:
+            msg = await self.ros.wait_message(topic, timeout)
+        except asyncio.TimeoutError as e:
+            raise RobotError(f"No camera image on {topic} within {timeout:.0f} s.") from e
+        finally:
+            await self.ros.unsubscribe(topic)
+        data = msg["data"]
+        raw = base64.b64decode(data) if isinstance(data, str) else bytes(data)
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        return path
 
     async def cancel(self) -> None:
         """Cancel every active Nav2 goal (zero goal_id + zero stamp = cancel all)."""
