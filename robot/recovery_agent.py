@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -344,7 +345,8 @@ async def agentic_recover(backend, svc, policy, decider, log=print, problem: str
             source = "agent"
             try:
                 img = await backend.snapshot(Path(ac["image_dir"]) / f"{time.strftime('%Y%m%d_%H%M%S')}_step{i}.jpg")
-                a = await decider.decide(obs, img)
+                # deepseek 格式錯會自動重試；實測一次決策可能拖到 170 s，所以每次決策限時，逾時就改用固定流程
+                a = await asyncio.wait_for(decider.decide(obs, img), ac.get("decide_timeout_s", 40))
             except Exception as e:                        # 沒畫面或模型掛掉：不能卡住
                 log(f"[agent] 模型無法決定（{e!r}），改用固定流程")
                 a = RecoveryAction(skill="scan_fixed" if not s.fixed_used else "ask_human",

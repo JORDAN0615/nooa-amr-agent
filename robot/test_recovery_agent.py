@@ -178,6 +178,18 @@ async def main():
             print("  ✅ 用完 3 步還是不行 → 強制交給人，不會無限嘗試")
             await reset(fake, be)
 
+            # 10b. 模型太慢 → 逾時，改用固定流程
+            class Slow(Script):
+                async def decide(self, obs, image_path):
+                    await asyncio.sleep(5)
+            fake.vgl_match_if = heading_is(45)
+            cfg["agent"]["decide_timeout_s"] = 0.5
+            r = await run(Slow())
+            cfg["agent"]["decide_timeout_s"] = 40
+            assert r.accepted and fake.spins == [45.0] and "[fallback]" in r.scan[1]["reason"], (r, fake.spins)
+            print("  ✅ 模型決策逾時 → 改用固定流程 → 成功")
+            await reset(fake, be)
+
             # 10. validate 的其他規則
             s = RecoverySession(be, svc, policy, log)
             s.tried = [0.0, 0.0]

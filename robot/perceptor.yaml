@@ -128,6 +128,7 @@ relocalization:
     shift_speed_mps: 0.1
     max_wait_s: 60               # wait_for_vgl 最多等多久
     max_invalid: 2               # 模型連續給出不合格的決定幾次，就改用固定流程
+    decide_timeout_s: 40         # 每次決策最多等多久（實測 deepseek 8～170 s，慢的是格式錯在重試），逾時改用固定流程
     image_dir: runs/recovery_images
   repeat_tol_m: 0.2           # 幾次結果之間的最大差
   repeat_tol_deg: 5.0
