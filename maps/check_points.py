@@ -13,7 +13,7 @@ im = Image.open(folder / meta["image"]).convert("L")
 W, H = im.size
 res, (ox, oy, _) = meta["resolution"], meta["origin"]
 px = im.load()
-CLEAR = 0.5   # 至少離障礙物 / 未探索區這麼遠（公尺）
+CLEAR = float(__import__("os").environ.get("CLEAR", 0.5))   # 至少離障礙物 / 未探索區這麼遠（公尺）
 
 def cell(x, y):
     return int((x - ox) / res), int(H - (y - oy) / res)

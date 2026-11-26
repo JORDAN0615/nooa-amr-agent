@@ -21,9 +21,10 @@ def main():
     ap.add_argument("--robot", help="x,y,yaw_deg：在圖上標出車子目前位置")
     ap.add_argument("--places", help="perceptor.yaml：把 places 畫上去")
     ap.add_argument("--out", default="map_grid.png")
+    ap.add_argument("--map", default="occupancy_map.yaml", help="資料夾裡要畫的 yaml")
     a = ap.parse_args()
     folder = Path(a.folder)
-    meta = yaml.safe_load((folder / "occupancy_map.yaml").read_text())
+    meta = yaml.safe_load((folder / a.map).read_text())
     src = Image.open(folder / meta["image"]).convert("L")
     res, (ox, oy, _) = meta["resolution"], meta["origin"]
     W, H = src.size
