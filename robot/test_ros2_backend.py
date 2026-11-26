@@ -7,10 +7,22 @@ import math
 
 from robot.backend import RobotError
 from robot.fake_rosbridge import serve
-from robot.ros2_backend import Ros2Backend
+from robot.ros2_backend import Ros2Backend as _Ros2Backend
 
 PORT = 9191
 URL = f"ws://127.0.0.1:{PORT}"
+
+# 測試用的假地點與範圍，不依賴 perceptor.yaml 裡真實地圖的設定
+TEST_PLACES = {"dock": {"x": 0.0, "y": 0.0, "yaw": 0}, "shelf_a": {"x": 4.0, "y": 1.5, "yaw": 90},
+               "shelf_b": {"x": 4.0, "y": -1.5, "yaw": -90}, "workbench": {"x": 1.0, "y": 3.0, "yaw": 180}}
+TEST_BOUNDS = {"x_min": -5.0, "x_max": 20.0, "y_min": -10.0, "y_max": 10.0}
+
+
+def Ros2Backend(**kw):
+    be = _Ros2Backend(**kw)
+    be.places = be.cfg["places"] = TEST_PLACES
+    be.cfg["bounds"] = TEST_BOUNDS
+    return be
 
 
 async def expect_error(coro, contains: str) -> str:

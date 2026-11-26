@@ -19,6 +19,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("folder")
     ap.add_argument("--robot", help="x,y,yaw_deg：在圖上標出車子目前位置")
+    ap.add_argument("--places", help="perceptor.yaml：把 places 畫上去")
+    ap.add_argument("--out", default="map_grid.png")
     a = ap.parse_args()
     folder = Path(a.folder)
     meta = yaml.safe_load((folder / "occupancy_map.yaml").read_text())
@@ -90,9 +92,21 @@ def main():
         d.line([(px, py), (px + 30 * math.cos(t), py - 30 * math.sin(t))], fill=(255, 140, 0), width=4)
         d.text((px + 12, py + 10), f"robot ({rx:.2f}, {ry:.2f}, {ryaw:.0f}°)", fill=(150, 70, 0), font=fs)
 
+    if a.places:
+        places = yaml.safe_load(Path(a.places).read_text())["places"]
+        for name, p in places.items():
+            px, py = to_px(p["x"], p["y"])
+            t = math.radians(p["yaw"])
+            d.ellipse([px - 10, py - 10, px + 10, py + 10], fill=(200, 30, 120), outline=(90, 0, 50), width=2)
+            d.line([(px, py), (px + 32 * math.cos(t), py - 32 * math.sin(t))], fill=(200, 30, 120), width=5)
+            label = f"{name} ({p['x']}, {p['y']}, {p['yaw']}°)"
+            tw = d.textlength(label, font=f)
+            d.rectangle([px + 12, py - 26, px + 18 + tw, py - 6], fill=(255, 255, 255))
+            d.text((px + 15, py - 16), label, fill=(120, 0, 60), font=f, anchor="lm")
+
     legend = "白 = 探索過的空地　黑 = 障礙物　灰 = 未探索（Nav2 會當成可通行，不要選在灰色區）　格線 1 m，粗線 5 m"
     d.text((margin, canvas.height - 30), legend, fill=(60, 60, 60), font=fb)
-    out = folder / "map_grid.png"
+    out = folder / a.out
     canvas.save(out)
     print(out, canvas.size, f"x {x_min:.1f}..{x_max:.1f}  y {y_min:.1f}..{y_max:.1f}")
 

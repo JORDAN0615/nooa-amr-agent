@@ -13,16 +13,19 @@ frame_id: map
 # 有名字的地點。座標是 map frame（公尺），yaw 是朝向（度，0 = +x，逆時針為正）。
 # 填法：在 Foxglove 上用 Publish pose 點出位置，或讀 /goal_pose 的數值，抄到這裡。
 # desc 會給 LLM 看，用來對應口語說法（「充電站」→ dock）。寫清楚一點，避免它亂配。
-# TODO: 下面是佔位值，換成 5F 地圖（20261021_Jordan_5F_2_map_C_sdkplanar_nvfusion）上的點。
+# 5F 地圖（20261021_Jordan_5F_2_map_C_sdkplanar_nvfusion），2026-11-26 由 Jordan 指定，
+# 用 maps/check_points.py 檢查過：都在探索過的空地、離障礙物和未探索區至少 0.5 m。
+# office / front 由 Jordan 給的點移到最近的安全點（原點落在未探索區）。yaw 除了 home 都是暫定，待確認。
 places:
-  dock:      {x: 0.0, y: 0.0, yaw: 0,   desc: "充電站 / charging dock, the robot's home"}
-  shelf_a:   {x: 4.0, y: 1.5, yaw: 90,  desc: "A 貨架 / shelf A"}
-  shelf_b:   {x: 4.0, y: -1.5, yaw: -90, desc: "B 貨架 / shelf B"}
-  workbench: {x: 1.0, y: 3.0, yaw: 180, desc: "工作台 / workbench"}
+  home:       {x: 1.02,  y: -0.31, yaw: -113, desc: "回家 / 起點 / home, where the robot starts and parks"}
+  office:     {x: -7.5,  y: 10.0,  yaw: 90,   desc: "辦公室入口 / office entrance"}          # Jordan: (-10, 10)
+  front_aisle: {x: 1.47, y: 9.17,  yaw: 90,   desc: "前側走道 / front aisle"}                # Jordan: (0.5, 11)
+  rear_aisle: {x: 0.48,  y: 3.02,  yaw: 90,   desc: "後側走道 / rear aisle"}
+  manager:    {x: -7.0,  y: 2.0,   yaw: 180,  desc: "主管座位 / manager's desk"}
 
 # 任意座標目標（navigate_pose）只接受這個範圍內的點，相當於 geofence。
-# TODO: 依地圖大小設定。
-bounds: {x_min: -5.0, x_max: 20.0, y_min: -10.0, y_max: 10.0}
+# 5F 地圖範圍（occupancy_map.yaml 的 origin + 尺寸）。
+bounds: {x_min: -19.2, x_max: 8.8, y_min: -17.6, y_max: 12.4}
 
 # 判定「現在在哪個地點」的距離容許值（公尺）。
 place_tolerance_m: 0.6
