@@ -2,6 +2,7 @@
 
     uv run python -m robot.simple_nav "去 shelf B，再回 dock"
     uv run python -m robot.simple_nav --url ws://127.0.0.1:9090 "去 shelf B"   # 本機假 Perceptor
+    uv run python -m robot.simple_nav --dry-run "去主管座位"                   # 只規劃、不發送，車子不會動
 
 分工：
   LLM（NavPlanner.plan）只做一件事：把一句話變成「依序要去的點」。它不呼叫任何工具，
@@ -58,7 +59,22 @@ class NavPlanner(Agent):
 
 
 # ── orchestration：固定流程，一般 Python ──────────────────────────────
-async def go(request: str, url: str | None = None) -> None:
+def resolve(robot, step: Step) -> tuple[str, float, float, float]:
+    """把一個步驟換成 (名稱, x, y, yaw)，用跟 Ros2Backend 一樣的規則檢查，但不送出。"""
+    if step.place:
+        if step.place not in robot.places:
+            raise RobotError(f"Unknown place '{step.place}'. Allowed places: {list(robot.places)}.")
+        p = robot.places[step.place]
+        return step.place, p["x"], p["y"], p["yaw"]
+    if step.x is None or step.y is None:
+        raise RobotError(f"Step has neither a place nor x/y: {step}")
+    b = robot.cfg["bounds"]
+    if not (b["x_min"] <= step.x <= b["x_max"] and b["y_min"] <= step.y <= b["y_max"]):
+        raise RobotError(f"Pose ({step.x}, {step.y}) is outside the allowed area {b}.")
+    return "pose", step.x, step.y, step.yaw_deg or 0.0
+
+
+async def go(request: str, url: str | None = None, dry_run: bool = False) -> None:
     llm = get_llm_client("deepseek")
     try:
         async with Ros2Backend(url=url) as robot:
@@ -74,6 +90,20 @@ async def go(request: str, url: str | None = None) -> None:
             print("理由：", plan.reason)
             if not plan.steps:
                 print("沒有可執行的步驟，結束。")
+                return
+
+            # dry-run：做完所有檢查、印出會送的座標，但不發任何目標
+            if dry_run:
+                await robot._require_node("nav2")
+                print("目前位置：", robot.localization())
+                print("[dry-run] 以下目標會送給 Nav2（這次沒有送）：")
+                for i, s in enumerate(plan.steps, 1):
+                    try:
+                        name, x, y, yaw = resolve(robot, s)
+                        print(f"  第 {i} 步 {name}: x={x}, y={y}, yaw={yaw}°（frame {robot.cfg['frame_id']}）")
+                    except RobotError as e:
+                        print(f"  第 {i} 步會被拒絕：{e}")
+                        break
                 return
 
             # 3. 逐步發給 Perceptor；任何一步失敗就停，不讓 LLM 臨場發揮
@@ -97,7 +127,12 @@ async def go(request: str, url: str | None = None) -> None:
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    url = None
-    if args[:1] == ["--url"]:
-        url, args = args[1], args[2:]
-    asyncio.run(go(" ".join(args), url))
+    url, dry = None, False
+    while args and args[0].startswith("--"):
+        if args[0] == "--url":
+            url, args = args[1], args[2:]
+        elif args[0] == "--dry-run":
+            dry, args = True, args[1:]
+        else:
+            sys.exit(f"unknown option {args[0]}")
+    asyncio.run(go(" ".join(args), url, dry))
