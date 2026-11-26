@@ -86,7 +86,7 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
             await robot.start_cuvslam()
             await robot.start_nvblox()
             reloc_cfg = robot.cfg.get("relocalization", {})
-            svc = policy = None
+            svc = policy = scan = shadow = None
             if reloc_cfg.get("enabled") and not dry_run:
                 svc = LocalizationService(robot)
                 await svc.start()
