@@ -1,9 +1,11 @@
 # Ros2Backend 設定：NOOA 透過 rosbridge 連到 Perceptor。
 # 標 TODO 的值還沒在 MIC-732 上核對過，第一次連線前要確認。
+# 2026-11-26 唯讀檢查 MIC-732（5F 地圖、--wheel-odom）：標 ✔ 的已核對。
 
 # MIC-732 上的 rosbridge_server（預設 port 9090）。
 # 需要在 Perceptor container 裡以 admin 身分、ROS_DOMAIN_ID=99 啟動，
 # 否則 DDS 看不到 Perceptor 的 topic。
+# ✔ container 已裝 ros-humble-rosbridge-suite 2.0.1（含 rosapi），但沒有在跑。
 rosbridge_url: ws://172.17.16.49:9090   # 2026-11-26: MIC-732 on WiFi (DHCP, may change); 8765 is foxglove_bridge, not rosbridge
 
 frame_id: map
@@ -11,7 +13,7 @@ frame_id: map
 # 有名字的地點。座標是 map frame（公尺），yaw 是朝向（度，0 = +x，逆時針為正）。
 # 填法：在 Foxglove 上用 Publish pose 點出位置，或讀 /goal_pose 的數值，抄到這裡。
 # desc 會給 LLM 看，用來對應口語說法（「充電站」→ dock）。寫清楚一點，避免它亂配。
-# TODO: 下面是佔位值，換成實際地圖（目前啟動腳本用的地圖）上的點。
+# TODO: 下面是佔位值，換成 5F 地圖（20261021_Jordan_5F_2_map_C_sdkplanar_nvfusion）上的點。
 places:
   dock:      {x: 0.0, y: 0.0, yaw: 0,   desc: "充電站 / charging dock, the robot's home"}
   shelf_a:   {x: 4.0, y: 1.5, yaw: 90,  desc: "A 貨架 / shelf A"}
@@ -36,18 +38,39 @@ max_attempts_per_goal: 2
 
 topics:
   # Nav2 bt_navigator 訂閱這個 topic；跟 Foxglove 拉點送的是同一個。
-  goal_pose: /goal_pose
+  goal_pose: /goal_pose                                  # ✔ geometry_msgs/msg/PoseStamped
   # Nav2 action 的狀態，用來追蹤這次目標是否到達 / 失敗。
-  nav_status: /navigate_to_pose/_action/status
+  nav_status: /navigate_to_pose/_action/status           # ✔
   nav_cancel_service: /navigate_to_pose/_action/cancel_goal
   # cuVSLAM 狀態（vo_state == 1 代表正常追蹤）。
-  vslam_status: /visual_slam/status
-  # 機器人目前位置。TODO: 確認哪個 topic 是 map frame 的位姿；
-  # /visual_slam/tracking/odometry 在 odom frame，開啟 wheel-odom 時可能跟 map 有偏移。
+  vslam_status: /visual_slam/status                      # ✔ vo_state=1
+  # 機器人目前位置。✘ 目前這個值是錯的：
+  #   /visual_slam/tracking/odometry 是 odom → base_link，不是 map。
+  #   /pose 沒有 publisher。/visual_slam/vis/slam_odometry 是 map → base_link，
+  #   但開 --wheel-odom 時 Nav2 用的是 TF：map→odom（planar_map_odom）+ odom→base_link（/odom 輪速計）。
+  # TODO: Ros2Backend 改成訂閱 /tf 自己組 map→base_link，跟 Nav2 看到的位置一致。
   robot_pose: /visual_slam/tracking/odometry
 
 # 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。
-# TODO: 在 MIC 上用 `ros2 node list` 確認實際名稱。
 required_nodes:
-  nvblox: /nvblox_node
-  nav2: /bt_navigator
+  nvblox: /nvblox_node     # ✔
+  nav2: /bt_navigator      # ✔
+
+# 看圖定位（A 方法）用的相機。Orbbec 相機 front_upper_window，彩色和深度是不同感測器：
+#   彩色 1280x720  K: fx=611.99 fy=612.11 cx=637.01 cy=363.62（有輕微畸變）
+#   深度 1280x720  K: fx=623.40 fy=623.40 cx=635.0  cy=360.5
+#   兩者解析度相同但內參不同，深度「沒有」對齊到彩色；兩者在 base_link 上只差 2.4 cm（y 方向），
+#   2 m 距離時像素偏差約 7 px，用框中央取中位數可以接受。
+#   base_link → color_optical：(0.249, -0.024, 0.101)，水平朝前（標準 optical 旋轉）
+#   base_link → depth_optical：(0.249,  0.000, 0.101)，水平朝前
+camera:
+  color_image: /front_upper_window/color/image_raw/compressed   # 用 compressed，WiFi 上比較輕
+  color_info: /front_upper_window/color/camera_info
+  color_frame: front_upper_window_color_optical_frame
+  depth_image: /front_upper_window/depth/image_raw              # 注意：未壓縮 1280x720 16-bit，約 1.8 MB / 張
+  depth_info: /front_upper_window/depth/camera_info
+  depth_frame: front_upper_window_depth_optical_frame
+  base_frame: base_link
+
+# Nav2 behavior server 的 action（之後做「小幅微調」nudge 工具用）：✔ 都在
+#   /spin  /drive_on_heading  /backup  /wait
