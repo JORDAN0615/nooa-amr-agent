@@ -44,12 +44,15 @@ topics:
   nav_cancel_service: /navigate_to_pose/_action/cancel_goal
   # cuVSLAM 狀態（vo_state == 1 代表正常追蹤）。
   vslam_status: /visual_slam/status                      # ✔ vo_state=1
-  # 機器人目前位置。✘ 目前這個值是錯的：
-  #   /visual_slam/tracking/odometry 是 odom → base_link，不是 map。
-  #   /pose 沒有 publisher。/visual_slam/vis/slam_odometry 是 map → base_link，
-  #   但開 --wheel-odom 時 Nav2 用的是 TF：map→odom（planar_map_odom）+ odom→base_link（/odom 輪速計）。
-  # TODO: Ros2Backend 改成訂閱 /tf 自己組 map→base_link，跟 Nav2 看到的位置一致。
-  robot_pose: /visual_slam/tracking/odometry
+
+# 車子在 map 的位置：訂閱 /tf 自己組 map → odom → base_link，跟 Nav2 看到的一致。✔
+# （開 --wheel-odom 時 map→odom 來自 planar_map_odom、odom→base_link 來自輪速計，兩段都約 20 Hz。
+#   /visual_slam/tracking/odometry 是 odom frame、/pose 沒有 publisher，都不能用。）
+tf:
+  topic: /tf
+  map_frame: map
+  base_frame: base_link
+  max_age_s: 1.0           # 任何一段超過這麼久沒更新，就當作定位失效
 
 # 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。
 required_nodes:

@@ -76,6 +76,23 @@ async def main():
                 await expect_error(nav, "CANCELED")
                 fake.speed = 5.0
 
+            async def tf_pose():
+                # 只看 odom→base_link 會錯；組上 map→odom 後要等於真實 map 位置
+                await asyncio.sleep(0.3)     # 等上一項（中途取消）後的 TF 更新
+                ox, oy, _ = fake.odom_to_base()
+                loc = be.localization()
+                assert math.dist((ox, oy), (loc["x"], loc["y"])) > 0.5, "odom 跟 map 應該不同（測試前提）"
+                assert math.dist((loc["x"], loc["y"]), (fake.x, fake.y)) < 0.02, (loc, fake.x, fake.y)
+                assert abs(loc["yaw_deg"] - fake.yaw) < 0.5, (loc, fake.yaw)
+
+            async def tf_lost():
+                fake.tf_alive = False
+                await asyncio.sleep(1.3)
+                msg = await expect_error(be.navigate("dock"), "position in the map is unknown")
+                assert "old" in msg, msg
+                fake.tf_alive = True
+                await asyncio.sleep(0.3)
+
             async def no_arm():
                 await expect_error(be.arm_to("pick"), "no arm")
 
@@ -89,6 +106,8 @@ async def main():
                              ("Nav2 ABORTED 轉成清楚的錯誤", aborted),
                              ("同一目標失敗 2 次後拒絕再送", retry_limit),
                              ("中途取消", cancel_mid_way),
+                             ("TF 組出的 map 位置 = 真實位置（不是 odom）", tf_pose),
+                             ("TF 斷掉時拒絕導航", tf_lost),
                              ("沒有手臂時拒絕手臂指令", no_arm)]:
                 await check(name, fn)
             print("後端紀錄：", be.log)

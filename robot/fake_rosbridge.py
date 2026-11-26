@@ -2,7 +2,7 @@
 
 模擬內容：
   - /visual_slam/status：vo_state=1（或 tracking=False 時 0）
-  - /visual_slam/tracking/odometry：機器人位置
+  - /tf：map→odom（固定偏移，模擬 planar_map_odom）+ odom→base_link（模擬輪速計），組起來才是真實位置
   - /goal_pose：收到就建立一個 Nav2 goal，status ACCEPTED → EXECUTING → SUCCEEDED
     x > 15 的目標模擬「路徑被擋」→ ABORTED
   - /navigate_to_pose/_action/cancel_goal：取消執行中的 goal
@@ -30,6 +30,8 @@ class FakePerceptor:
         self.goals: dict[tuple, int] = {}   # uuid -> status
         self.clients: dict = {}             # ws -> set(subscribed topics)
         self.received: list[tuple[str, dict]] = []
+        self.map_to_odom = (1.0, 0.5, math.radians(30))   # 故意不是 0：只看 odom 會算錯位置
+        self.tf_alive = True
 
     async def broadcast(self, topic: str, msg: dict) -> None:
         for ws, topics in list(self.clients.items()):
@@ -39,6 +41,13 @@ class FakePerceptor:
                 except websockets.ConnectionClosed:
                     pass
 
+    def odom_to_base(self) -> tuple[float, float, float]:
+        """odom→base_link = (map→odom)^-1 ∘ map→base_link。"""
+        ox, oy, oyaw = self.map_to_odom
+        dx, dy = self.x - ox, self.y - oy
+        c, s = math.cos(-oyaw), math.sin(-oyaw)
+        return c * dx - s * dy, s * dx + c * dy, math.radians(self.yaw) - oyaw
+
     async def publish_status(self) -> None:
         await self.broadcast("/navigate_to_pose/_action/status", {"status_list": [
             {"goal_info": {"goal_id": {"uuid": list(k)}, "stamp": {"sec": 0, "nanosec": 0}}, "status": s}
@@ -47,10 +56,10 @@ class FakePerceptor:
     async def periodic(self) -> None:
         while True:
             await self.broadcast("/visual_slam/status", {"vo_state": 1 if self.tracking else 0})
-            h = math.radians(self.yaw) / 2
-            await self.broadcast("/visual_slam/tracking/odometry", {"pose": {"pose": {
-                "position": {"x": self.x, "y": self.y, "z": 0.0},
-                "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(h), "w": math.cos(h)}}}})
+            if self.tf_alive:
+                await self.broadcast("/tf", {"transforms": [
+                    _tf("map", "odom", *self.map_to_odom),
+                    _tf("odom", "base_link", *self.odom_to_base())]})
             await asyncio.sleep(0.1)
 
     async def run_goal(self, key: tuple, msg: dict) -> None:
@@ -109,6 +118,12 @@ class FakePerceptor:
                                               "service": m["service"], "result": True, "values": values}))
         finally:
             self.clients.pop(ws, None)
+
+
+def _tf(parent: str, child: str, x: float, y: float, yaw: float) -> dict:
+    return {"header": {"frame_id": parent, "stamp": {"sec": 0, "nanosec": 0}}, "child_frame_id": child,
+            "transform": {"translation": {"x": x, "y": y, "z": 0.0},
+                          "rotation": {"x": 0.0, "y": 0.0, "z": math.sin(yaw / 2), "w": math.cos(yaw / 2)}}}
 
 
 async def serve(port: int = 9090, **kw):

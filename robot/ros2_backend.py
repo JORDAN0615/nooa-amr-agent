@@ -58,6 +58,7 @@ class RosbridgeClient:
         self._pending: dict[str, asyncio.Future] = {}
         self._latest: dict[str, tuple[float, dict]] = {}      # topic -> (收到時間, msg)
         self._waiters: dict[str, list[asyncio.Queue]] = {}
+        self._callbacks: dict[str, list] = {}                  # topic -> [fn(msg)]，每則訊息都呼叫
         self._advertised: set[str] = set()
         self._subscribed: set[str] = set()
 
@@ -89,6 +90,8 @@ class RosbridgeClient:
                 self._latest[topic] = (time.monotonic(), msg["msg"])
                 for q in self._waiters.get(topic, []):
                     q.put_nowait(msg["msg"])
+                for fn in self._callbacks.get(topic, []):
+                    fn(msg["msg"])
             elif op == "service_response":
                 fut = self._pending.pop(msg.get("id"), None)
                 if fut and not fut.done():
@@ -111,6 +114,9 @@ class RosbridgeClient:
         await self._send({"op": "subscribe", "topic": topic, "type": msg_type,
                           "throttle_rate": throttle_ms, "queue_length": 1})
         self._subscribed.add(topic)
+
+    def on_message(self, topic: str, fn) -> None:
+        self._callbacks.setdefault(topic, []).append(fn)
 
     def latest(self, topic: str, max_age_s: float) -> dict | None:
         item = self._latest.get(topic)
@@ -150,6 +156,47 @@ class RosbridgeClient:
         return resp.get("values", {})
 
 
+class TfBuffer:
+    """平面 TF 緩衝：記住每個 child frame 最新的 parent 與 (x, y, yaw)，沿 parent 往上組出 target → source。
+
+    Perceptor 開 --wheel-odom 時，車子在 map 上的位置 = map→odom（planar_map_odom）∘ odom→base_link（輪速計），
+    兩段都在 /tf 上約 20 Hz。這裡只處理平面（x, y, yaw），planar_map_odom 已經把 z / roll / pitch 固定為 0。
+    """
+
+    def __init__(self):
+        self._links: dict[str, tuple[str, float, float, float, float]] = {}   # child -> (parent, x, y, yaw_rad, t)
+
+    def update(self, msg: dict) -> None:
+        now = time.monotonic()
+        for tf in msg.get("transforms", []):
+            t, r = tf["transform"]["translation"], tf["transform"]["rotation"]
+            child = tf["child_frame_id"].lstrip("/")
+            self._links[child] = (tf["header"]["frame_id"].lstrip("/"), t["x"], t["y"],
+                                  math.radians(quaternion_to_yaw(r)), now)
+
+    def link_time(self, child: str) -> float | None:
+        link = self._links.get(child)
+        return link[4] if link else None
+
+    def lookup(self, target: str, source: str, max_age_s: float) -> tuple[float, float, float]:
+        """回傳 source 在 target frame 的 (x, y, yaw_rad)。任何一段太舊或斷掉就丟 LookupError。"""
+        x, y, yaw = 0.0, 0.0, 0.0
+        frame, now = source, time.monotonic()
+        for _ in range(20):
+            if frame == target:
+                return x, y, yaw
+            link = self._links.get(frame)
+            if link is None:
+                raise LookupError(f"No TF from '{frame}' toward '{target}'.")
+            parent, px, py, pyaw, t = link
+            if now - t > max_age_s:
+                raise LookupError(f"TF {parent} -> {frame} is {now - t:.1f} s old.")
+            c, sn = math.cos(pyaw), math.sin(pyaw)      # 組合：parent←frame ∘ frame←source
+            x, y, yaw = px + c * x - sn * y, py + sn * x + c * y, pyaw + yaw
+            frame = parent
+        raise LookupError("TF chain too long (loop?).")
+
+
 class Ros2Backend:
     """跟 MockBackend 同樣的介面，背後是真的 Perceptor（Nav2 + nvblox + cuVSLAM）。"""
 
@@ -166,13 +213,17 @@ class Ros2Backend:
         self.log: list[str] = []
         self._goals_sent = 0
         self._failures: dict[tuple, int] = {}   # (x, y) -> 失敗次數
+        self.tf_cfg = cfg["tf"]
+        self.tf = TfBuffer()
 
     # ── 連線 ────────────────────────────────────────────────────
     async def connect(self) -> None:
         await self.ros.connect()
         await self.ros.subscribe(self.t["vslam_status"],
                                  "isaac_ros_visual_slam_interfaces/msg/VisualSlamStatus", throttle_ms=500)
-        await self.ros.subscribe(self.t["robot_pose"], "nav_msgs/msg/Odometry", throttle_ms=200)
+        # 車子在 map 的位置用 TF 組（跟 Nav2 看到的一致）；/tf 每則訊息都要處理，所以不 throttle
+        self.ros.on_message(self.tf_cfg["topic"], self.tf.update)
+        await self.ros.subscribe(self.tf_cfg["topic"], "tf2_msgs/msg/TFMessage")
         await self.ros.subscribe(self.t["nav_status"], "action_msgs/msg/GoalStatusArray")
 
     async def close(self) -> None:
@@ -218,11 +269,20 @@ class Ros2Backend:
             raise RobotError(f"Node {name} is not running. Ask a person to start it on the robot.")
 
     def _pose(self) -> dict | None:
-        msg = self.ros.latest(self.t["robot_pose"], max_age_s=1.0)
-        if msg is None:
+        """車子在 map 的位置（TF map → base_link）；TF 斷掉或太舊就回 None。yaw 單位：度。"""
+        try:
+            x, y, yaw = self.tf.lookup(self.tf_cfg["map_frame"], self.tf_cfg["base_frame"], self.tf_cfg["max_age_s"])
+        except LookupError:
             return None
-        p = msg["pose"]["pose"]
-        return {"x": p["position"]["x"], "y": p["position"]["y"], "yaw": quaternion_to_yaw(p["orientation"])}
+        return {"x": x, "y": y, "yaw": math.degrees(math.atan2(math.sin(yaw), math.cos(yaw)))}
+
+    def pose_error(self) -> str | None:
+        """位置拿不到時的原因（給錯誤訊息用）。"""
+        try:
+            self.tf.lookup(self.tf_cfg["map_frame"], self.tf_cfg["base_frame"], self.tf_cfg["max_age_s"])
+            return None
+        except LookupError as e:
+            return str(e)
 
     def _nearest_place(self, pose: dict | None) -> str | None:
         if pose is None:
@@ -274,6 +334,9 @@ class Ros2Backend:
         if self._goals_sent >= self.cfg["max_goals_per_mission"]:
             raise RobotError(f"Goal limit reached ({self.cfg['max_goals_per_mission']} per mission). "
                              "Stop and report to the operator.")
+        if self._pose() is None:
+            raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}). Do not drive; "
+                             "ask a person to check localization.")
         await self._require_node("nav2")
         self._goals_sent += 1
 
@@ -334,11 +397,13 @@ class Ros2Backend:
             hint = (" The path may be blocked or the goal is in an obstacle (check nvblox costmap)."
                     if code == 6 else " Someone cancelled it.")
             raise RobotError(f"Navigation to {label} ended with {_STATUS_NAMES[code]}.{hint}")
-        # 到達後等一筆新的位置，之後 localization() / place 才不會讀到出發前的舊值
-        try:
-            await self.ros.wait_message(self.t["robot_pose"], timeout=1.0)
-        except asyncio.TimeoutError:
-            pass
+        # 到達後等一筆比「到達」還新的 odom→base_link，之後 localization() / place 才不會讀到舊值
+        arrived_at = time.monotonic()
+        while time.monotonic() - arrived_at < 1.0:
+            t = self.tf.link_time(self.tf_cfg["base_frame"])
+            if t is not None and t > arrived_at:
+                break
+            await asyncio.sleep(0.02)
         self.log.append(f"arrived {label}")
 
     async def cancel(self) -> None:
