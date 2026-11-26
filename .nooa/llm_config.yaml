@@ -7,4 +7,4 @@ models:
     api_key_env: DEEPSEEK_KEY                # local server needs no key; litellm still requires one, so set a dummy value
     max_tokens: 8192
     context_window: 262144                   # from the server's /v1/models (n_ctx)
-    media_inputs: []                         # server lists image input; enable [image] after we test it
+    media_inputs: [image]                     # tested 2026-11-26: bbox error 0-13 px on a synthetic scene

@@ -1,0 +1,32 @@
+
+## scene_rgb.png  座標=px
+  red box              中心=( 220, 490) 正解=( 220, 495) 誤差=   5px ✅ 在物體上  (3.5s)
+  green box            沒找到 ❌ {'raw': "    *   Left edge: ~890\n    *   Top edge: ~390\n    *   Right edge: ~1010\n    *   Bottom edge: ~470\n    *   Let's check the exact pixels. The green box has a black border.\n    *   Top-left corner: (890, 390)\n    *   Bottom-right corner: (1010, 470)\n    *   Let's double check. The box is clearly visible. It's a green rectangle/square.\n    *   Coordinates seem accurate enough for a bounding box. Let's use [890, 390, 1010, 470].\n\n4."}
+  blue barrel          中心=( 570, 490) 正解=( 580, 490) 誤差=  10px ✅ 在物體上  (2.6s)
+  yellow traffic cone  中心=(1128, 510) 正解=(1130, 510) 誤差=   2px ✅ 在物體上  (2.6s)
+  chair                中心=( 790, 490) 正解=( 790, 485) 誤差=   5px ✅ 在物體上  (2.6s)
+  forklift             found=False  (2.5s)  ✅
+
+## scene_rgb.png  座標=norm
+  red box              中心=( 225, 499) 正解=( 220, 495) 誤差=   6px ✅ 在物體上  (2.6s)
+  green box            中心=( 950, 423) 正解=( 955, 425) 誤差=   5px ✅ 在物體上  (2.7s)
+  blue barrel          中心=( 572, 500) 正解=( 580, 490) 誤差=  13px ✅ 在物體上  (2.6s)
+  yellow traffic cone  沒找到 ❌ {'raw': "    *   Normalize x: 1065 / 1254 ≈ 0.849 -> 849. 1150 / 1254 ≈ 0.917 -> 917.\n    *   Normalize y: 440 / 749 ≈ 0.587 -> 587. 630 / 749 ≈ 0.841 -> 841.\n    *   Let's refine the bounding box visually.\n    *   Top point: x ~ 1105, y ~ 440.\n    *   Bottom left: x ~ 1065, y ~ 630.\n    *   Bottom right: x ~ 1150, y ~"}
+  chair                沒找到 ❌ {'raw': "    *   The chair's rightmost point is the right leg, around x=820.\n    *   The chair's topmost point is the top of the backrest, around y=390.\n    *   The chair's bottommost point is the bottom of the legs, around y=630.\n    *   Let's refine the bounding box:\n        *   x1 (left): ~720\n        *   y1 (top): ~390\n        *   x2 (right): ~820\n        *   y2 (bottom): ~630\n    *   Normalize to 0-1000:\n        *   x1"}
+  forklift             found=False  (2.1s)  ✅
+
+## scene_gray.png  座標=px
+  red box              沒找到 ❌ {'found': False, 'bbox': None}
+  green box            沒找到 ❌ {'found': False, 'bbox': None}
+  blue barrel          沒找到 ❌ {'found': False, 'bbox': None}
+  yellow traffic cone  沒找到 ❌ {'found': False, 'bbox': None}
+  chair                中心=( 790, 485) 正解=( 790, 485) 誤差=   0px ✅ 在物體上  (2.6s)
+  forklift             found=False  (1.9s)  ✅
+
+## scene_gray.png  座標=norm
+  red box              沒找到 ❌ {'found': False, 'bbox': None}
+  green box            沒找到 ❌ {'found': False, 'bbox': None}
+  blue barrel          沒找到 ❌ {'found': False, 'bbox': None}
+  yellow traffic cone  沒找到 ❌ {'found': False, 'bbox': None}
+  chair                中心=( 787, 486) 正解=( 790, 485) 誤差=   3px ✅ 在物體上  (2.3s)
+  forklift             found=None  (3.8s)  ❌

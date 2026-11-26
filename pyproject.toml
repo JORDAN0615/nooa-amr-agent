@@ -9,3 +9,8 @@ dependencies = [
     "pyyaml>=6.0.4",
     "websockets>=17.4",
 ]
+
+[dependency-groups]
+dev = [
+    "pillow>=13.0.0",
+]
