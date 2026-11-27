@@ -1,0 +1,380 @@
+"""NOOA 機器人 agent：人用一句話下指令，agent 判斷要做什麼，一步一步呼叫技能完成。
+
+    uv run python -m robot.agent "去水壺那邊，再回 home"     # 一句話
+    uv run python -m robot.agent                             # 連續對話（記得前面說過的話），輸入空白行結束
+    uv run python -m robot.agent --dry-run "去前側走道"       # 只規劃、找物體、算座標，不送任何導航目標
+    uv run python -m robot.agent --url ws://127.0.0.1:9090 "..."   # 假 Perceptor
+
+分層（NV 投影片）：
+  System 2  OperatorPlanner（NOOA Predict）：每一輪看「指令、目前狀況、做過什麼和結果」，選「一個」技能和參數。
+  System 1  RobotSkills 的技能：確定性程式，自帶安全檢查，回傳結構化結果（成功或錯誤訊息）。
+              go_to_place / go_to_pose / look_for / go_to_object / where_am_i / ask_operator / finish
+              導航途中定位壞掉 → 技能自己呼叫 agentic_recover（另一個 agent）修好再重試一次；上層不用管。
+  System 0  Nav2、馬達。
+
+原則（NOOA：模型提出，確定性程式驗證）：
+  - 模型只能從清單選技能和參數；validate() 先檢查（地點存在、座標在範圍內、同一個失敗動作最多重試一次…），
+    不合格就退回給模型並說明原因，連續不合格就停。
+  - 範圍、每次任務的目標上限、定位健康等安全規則在 Ros2Backend，agent 怎麼呼叫都繞不過去。
+  - 模型掛掉或逾時 → 停下來回報，不會自己亂動（沒有「固定流程」可以代替使用者的意圖）。
+  - 最後的回報用後端的真實狀態（位置、做過的步驟），不只相信模型說的。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Literal
+
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+os.environ.setdefault("DEEPSEEK_KEY", "not-needed")  # 172.17.5.206:8080 不需要金鑰
+
+from pydantic import BaseModel, Field
+
+from nooa import Agent, strategy
+from nooa.strategies import PredictStrategy
+
+from robot.backend import RobotError
+from robot.localization import LocalizationService, RelocalizationPolicy
+from robot.object_nav import go_to_object, make_locator
+from robot.recovery_agent import LlmDecider, agentic_recover
+
+AGENT_DEFAULTS = {"max_steps": 8, "decide_timeout_s": 60, "max_invalid": 2, "max_retries_same": 1,
+                  "log_dir": "runs/agent"}
+
+
+# ── 給模型看的狀況，與模型要交出來的決定 ─────────────────────────
+class StepRecord(BaseModel):
+    step: int
+    skill: str
+    args: dict
+    reason: str
+    ok: bool
+    result: str                                  # 成功的結果或錯誤訊息（原樣給模型看）
+
+
+class PastTurn(BaseModel):
+    request: str
+    outcome: str
+    ended_at: dict | None                        # 那次結束時車子的位置
+
+
+class Observation(BaseModel):
+    request: str = Field(description="What the operator just asked for.")
+    places: dict[str, dict] = Field(description="Named places: x, y (m), yaw (deg) and a desc of what is there.")
+    robot: dict = Field(description="Where the robot is now (x, y, yaw_deg, nearest named place) and whether "
+                                    "localization is healthy.")
+    history: list[StepRecord] = Field(description="Skills already run for this request, with results.")
+    earlier_turns: list[PastTurn] = Field(description="Earlier requests in this conversation and how they ended.")
+    steps_left: int
+    dry_run: bool = Field(description="True: nothing will actually move; moves are only planned and checked.")
+
+
+Skill = Literal["go_to_place", "go_to_pose", "look_for", "go_to_object", "where_am_i", "ask_operator", "finish"]
+
+
+class OperatorAction(BaseModel):
+    skill: Skill
+    place: str | None = Field(None, description="go_to_place: one of the keys of `places`.")
+    x: float | None = Field(None, description="go_to_pose: map x in meters.")
+    y: float | None = Field(None, description="go_to_pose: map y in meters.")
+    yaw_deg: float | None = Field(None, description="go_to_pose: heading in degrees (0 = +x, counter-clockwise).")
+    object: str | None = Field(None, description="look_for / go_to_object: short ENGLISH description of a thing, "
+                                                  "e.g. 'water bottle on the floor'.")
+    message: str | None = Field(None, description="ask_operator: the question; finish: a short summary for the "
+                                                   "operator (in the operator's language).")
+    reason: str = Field(description="One sentence: why this is the right next step.")
+
+
+class OperatorPlanner(Agent):
+    """You are the operator agent of a mobile robot (no arm) in an office. A person gives you requests in
+    natural language (often Chinese); you carry them out by choosing skills one at a time. Each skill is
+    executed by safe deterministic code that may refuse or fail with an error message; read results and
+    errors carefully and adapt. You never control wheels directly."""
+
+    @strategy(PredictStrategy())
+    async def next_action(self, observation: Observation) -> OperatorAction:
+        """Choose the ONE next skill for `observation.request`:
+        - go_to_place(place): drive to a named place. Match the request to a place only when its desc clearly
+          names the same location.
+        - go_to_pose(x, y, yaw_deg): drive to map coordinates; only when the operator gives coordinates or
+          refers to a pose from earlier_turns (e.g. "go back to where you were").
+        - look_for(object): look with the front camera for a thing (box, bottle, chair...) and report where it
+          is, without moving. Use when the operator only asks whether/where something is.
+        - go_to_object(object): find a thing in the front camera and drive to stop in front of it, facing it.
+          Things are not named places. The camera only sees what is in front of the robot now.
+        - where_am_i(): current position and localization health.
+        - ask_operator(message): ask the operator when the request is ambiguous, impossible with these skills,
+          or something failed in a way you cannot fix. This ends your turn.
+        - finish(message): the request is done (or cannot be done); summarise what actually happened.
+        Rules: do the request's parts in order. Do not repeat a skill that already failed the same way more
+        than once. Never drive to places or poses the operator did not ask for. If a skill reports that
+        localization failed or a person must re-localize, stop with ask_operator or finish."""
+        ...
+
+
+class LlmPlanner:
+    def __init__(self, llm):
+        self.llm = llm
+
+    async def next_action(self, obs: Observation) -> OperatorAction:
+        return await OperatorPlanner(llm=self.llm).next_action(obs)
+
+
+# ── System 1：技能 ───────────────────────────────────────────────
+class RobotSkills:
+    """agent 能用的技能。每個都回傳一段給模型看的結果；拒絕或失敗就丟 RobotError（訊息原樣給模型）。"""
+
+    def __init__(self, backend, llm=None, svc=None, policy=None, locator=None, dry_run=False, log=print):
+        self.be, self.llm, self.svc, self.policy, self.log = backend, llm, svc, policy, log
+        self.locator = locator or make_locator(backend.cfg, llm)
+        self.dry_run = dry_run
+
+    def state(self) -> dict:
+        loc = self.be.localization()
+        h = self.be.localization_health()
+        return {"x": loc["x"], "y": loc["y"], "yaw_deg": loc["yaw_deg"], "place": loc["place"],
+                "localization_ok": h.get("ok"), "localization": h.get("why")}
+
+    async def _relocalize(self) -> bool:
+        """定位不健康：交給修復 agent。成功回 True；失敗時它已還原並停著。"""
+        if self.svc is None or self.policy is None:
+            return False
+        problem = self.be.localization_health().get("why", "")
+        self.log(f"[agent] 定位不健康（{problem}），交給修復 agent")
+        try:
+            r = await agentic_recover(self.be, self.svc, self.policy, LlmDecider(self.llm), problem=problem)
+        except RobotError as e:
+            self.log(f"[agent] 無法自動重新定位：{e}")
+            return False
+        self.log(("[agent] ✅ 已重新定位：" if r.accepted else "[agent] ❌ 重新定位失敗：") + r.reason)
+        return r.accepted
+
+    async def _drive(self, fn, label: str) -> str:
+        """導航：定位壞掉就修一次再重試同一個目標；其他錯誤原樣往上丟。"""
+        try:
+            await fn()
+        except RobotError as e:
+            if "ocalization" not in str(e) or self.be.localization_health()["ok"]:
+                raise
+            if not await self._relocalize():
+                raise RobotError(f"{e} Automatic re-localization did not succeed; a person must re-localize "
+                                 "the robot before it can drive again.") from e
+            await fn()
+            return f"arrived at {label} (after automatic re-localization)"
+        return f"arrived at {label}"
+
+    async def go_to_place(self, place: str) -> str:
+        p = self.be.places[place]
+        if self.dry_run:
+            await self.be.wait_localization_settled()
+            return f"[dry-run] would drive to {place} ({p['x']}, {p['y']}, {p['yaw']}°)"
+        return await self._drive(lambda: self.be.navigate(place), place)
+
+    async def go_to_pose(self, x: float, y: float, yaw_deg: float) -> str:
+        b = self.be.cfg["bounds"]
+        if not (b["x_min"] <= x <= b["x_max"] and b["y_min"] <= y <= b["y_max"]):
+            raise RobotError(f"Pose ({x}, {y}) is outside the allowed area {b}.")
+        if self.dry_run:
+            await self.be.wait_localization_settled()
+            return f"[dry-run] would drive to ({x:.2f}, {y:.2f}, {yaw_deg:.0f}°)"
+        return await self._drive(lambda: self.be.navigate_pose(x, y, yaw_deg), f"({x:.2f}, {y:.2f})")
+
+    async def look_for(self, obj: str) -> str:
+        fix = await go_to_object(self.be, self.locator, obj, go=False, log=self.log)
+        s = fix.summary()
+        return (f"found '{obj}' {math.hypot(*fix.object_base[:2]):.2f} m away ({fix.object_base[0]:.2f} m ahead, "
+                f"{fix.object_base[1]:+.2f} m left), {fix.object_base[2]:.2f} m above the floor, at map "
+                f"{tuple(s['object_map'])}; image {fix.image}")
+
+    async def go_to_object(self, obj: str) -> str:
+        if self.dry_run:
+            fix = await go_to_object(self.be, self.locator, obj, go=False, log=self.log)
+            g = fix.goal
+            return f"[dry-run] found '{obj}'; would stop at ({g.x:.2f}, {g.y:.2f}, {g.yaw_deg:.0f}°) facing it"
+        holder = {}
+
+        async def once():
+            holder["fix"] = await go_to_object(self.be, self.locator, obj, go=True, log=self.log)
+        r = await self._drive(once, f"'{obj}'")
+        g = holder["fix"].goal
+        return f"{r}: stopped at ({g.x:.2f}, {g.y:.2f}, {g.yaw_deg:.0f}°) facing it"
+
+    async def where_am_i(self) -> str:
+        return json.dumps(self.state(), ensure_ascii=False)
+
+
+# ── System 2 迴圈 ────────────────────────────────────────────────
+def _args(a: OperatorAction) -> dict:
+    return {k: v for k, v in a.model_dump(exclude={"skill", "reason"}).items() if v is not None}
+
+
+def validate(a: OperatorAction, skills: RobotSkills, history: list[StepRecord], max_retries_same: int) -> str | None:
+    """模型的決定能不能執行？不能就回傳原因（原樣告訴模型）。"""
+    be = skills.be
+    if a.skill == "go_to_place":
+        if a.place not in be.places:
+            return f"unknown place {a.place!r}; known places: {list(be.places)}"
+    elif a.skill == "go_to_pose":
+        if None in (a.x, a.y):
+            return "go_to_pose needs x and y"
+        b = be.cfg["bounds"]
+        if not (b["x_min"] <= a.x <= b["x_max"] and b["y_min"] <= a.y <= b["y_max"]):
+            return f"({a.x}, {a.y}) is outside the allowed area {b}"
+    elif a.skill in ("look_for", "go_to_object"):
+        if not a.object or not a.object.strip():
+            return f"{a.skill} needs `object`"
+    elif a.skill in ("ask_operator", "finish"):
+        if not a.message:
+            return f"{a.skill} needs `message`"
+    same = [h for h in history if h.skill == a.skill and h.args == _args(a) and not h.ok]
+    if len(same) > max_retries_same:
+        return f"{a.skill} {_args(a)} already failed {len(same)} times; do something else or stop"
+    return None
+
+
+async def _run(a: OperatorAction, s: RobotSkills) -> str:
+    if a.skill == "go_to_place":
+        return await s.go_to_place(a.place)
+    if a.skill == "go_to_pose":
+        return await s.go_to_pose(a.x, a.y, a.yaw_deg or 0.0)
+    if a.skill == "look_for":
+        return await s.look_for(a.object)
+    if a.skill == "go_to_object":
+        return await s.go_to_object(a.object)
+    if a.skill == "where_am_i":
+        return await s.where_am_i()
+    raise ValueError(a.skill)
+
+
+class TurnResult(BaseModel):
+    request: str
+    status: Literal["done", "asked", "stopped"]  # done = finish；asked = 問操作員；stopped = 上限或模型失敗
+    message: str                                 # 給人看的話（模型寫的 finish / 問題，或程式寫的停止原因）
+    steps: list[StepRecord]
+    final: dict                                  # 後端實際狀態（不是模型說的）
+    seconds: float
+
+
+class RobotAgent:
+    """一個對話：每次 handle() 處理一句話；earlier_turns 讓 agent 記得前面說過的事。"""
+
+    def __init__(self, skills: RobotSkills, planner, cfg: dict | None = None, log=print):
+        self.s, self.planner, self.log = skills, planner, log
+        self.cfg = {**AGENT_DEFAULTS, **(cfg or {})}
+        self.turns: list[PastTurn] = []
+
+    async def handle(self, request: str) -> TurnResult:
+        t0 = time.monotonic()
+        c = self.cfg
+        self.s.be.new_mission()                          # 每句話重新計算目標上限
+        steps: list[StepRecord] = []
+        invalid = 0
+        status, message = "stopped", f"used all {c['max_steps']} steps without finishing"
+        for i in range(1, c["max_steps"] + 1):
+            obs = Observation(request=request, robot=self.s.state(), history=steps, earlier_turns=self.turns,
+                              places={k: {kk: v[kk] for kk in ("x", "y", "yaw", "desc") if kk in v}
+                                      for k, v in self.s.be.places.items()},
+                              steps_left=c["max_steps"] - i + 1, dry_run=self.s.dry_run)
+            try:
+                a = await asyncio.wait_for(self.planner.next_action(obs), c["decide_timeout_s"])
+            except Exception as e:                       # 模型掛掉：停下來，不猜使用者的意思
+                status, message = "stopped", f"the planner model failed ({e!r}); nothing more was done"
+                self.log(f"[agent] 模型無法決定：{e!r}")
+                break
+            why = validate(a, self.s, steps, c["max_retries_same"])
+            if why:
+                invalid += 1
+                steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
+                                        result=f"REJECTED before running: {why}"))
+                self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)} 被擋下：{why}")
+                if invalid >= c["max_invalid"]:
+                    status, message = "stopped", f"the planner kept proposing invalid steps (last: {why})"
+                    break
+                continue
+            invalid = 0
+            if a.skill in ("finish", "ask_operator"):
+                steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=True,
+                                        result=a.message))
+                status, message = ("done" if a.skill == "finish" else "asked"), a.message
+                break
+            self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)}：{a.reason}")
+            try:
+                out, ok = await _run(a, self.s), True
+            except RobotError as e:
+                out, ok = f"ERROR: {e}", False
+            steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=ok, result=out))
+            self.log(f"[agent]   → {out}")
+        final = self.s.state()
+        self.turns.append(PastTurn(request=request, outcome=f"{status}: {message}",
+                                   ended_at={k: final[k] for k in ("x", "y", "yaw_deg", "place")}))
+        r = TurnResult(request=request, status=status, message=message, steps=steps, final=final,
+                       seconds=round(time.monotonic() - t0, 1))
+        self._save(r)
+        return r
+
+    def _save(self, r: TurnResult) -> None:
+        """每句話一行 JSON（runs/agent/YYYYMMDD.jsonl），事後查 agent 為什麼這樣做。"""
+        d = Path(self.cfg["log_dir"])
+        d.mkdir(parents=True, exist_ok=True)
+        rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "dry_run": self.s.dry_run, **r.model_dump()}
+        with open(d / f"{time.strftime('%Y%m%d')}.jsonl", "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+# ── 指令列 ──────────────────────────────────────────────────────
+def _print(r: TurnResult) -> None:
+    icon = {"done": "✅", "asked": "❓", "stopped": "⛔"}[r.status]
+    print(f"{icon} {r.message}")
+    print(f"   位置：({r.final['x']}, {r.final['y']}, {r.final['yaw_deg']}°) {r.final['place'] or ''}"
+          f"｜定位：{r.final['localization']}｜{len(r.steps)} 步、{r.seconds} s")
+
+
+async def main(requests: list[str], url: str | None, dry_run: bool) -> None:
+    from nooa.unifiedllm import get_llm_client
+    from robot.ros2_backend import Ros2Backend
+    llm = get_llm_client("deepseek")
+    try:
+        async with Ros2Backend(url=url) as robot:
+            await asyncio.sleep(0.3)
+            await robot.start_cuvslam()
+            await robot.start_nvblox()
+            svc = policy = None
+            rc = robot.cfg.get("relocalization", {})
+            if rc.get("enabled") and not dry_run:
+                svc = LocalizationService(robot)
+                await svc.start()
+                policy = RelocalizationPolicy(rc)
+            await asyncio.sleep(1.2)
+            agent = RobotAgent(RobotSkills(robot, llm, svc, policy, dry_run=dry_run), LlmPlanner(llm),
+                               robot.cfg.get("operator"))
+            if requests:
+                _print(await agent.handle(" ".join(requests)))
+                return
+            print("輸入指令（空白行結束）" + ("；dry-run：車子不會動" if dry_run else ""))
+            while True:
+                try:
+                    text = (await asyncio.to_thread(input, "> ")).strip()
+                except EOFError:
+                    break
+                if not text:
+                    break
+                _print(await agent.handle(text))
+    finally:
+        await llm.aclose()
+
+
+if __name__ == "__main__":
+    args, url, dry = sys.argv[1:], None, False
+    while args and args[0].startswith("--"):
+        if args[0] == "--url":
+            url, args = args[1], args[2:]
+        elif args[0] == "--dry-run":
+            dry, args = True, args[1:]
+        else:
+            sys.exit(f"unknown option {args[0]}")
+    asyncio.run(main(args, url, dry))

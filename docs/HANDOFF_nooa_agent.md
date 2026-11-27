@@ -20,7 +20,10 @@
 
 ```bash
 cd ~/Desktop/nooa-lab
-uv run python -m robot.simple_nav "去前側走道"          # 主程式：規劃 → 送目標；定位壞掉時自動修復
+uv run python -m robot.agent "去水壺那邊，再回 home"      # ★ 主入口：操作員 agent（一步一步選技能）
+uv run python -m robot.agent                              # 連續對話（記得前面的指令），空白行結束
+uv run python -m robot.agent --dry-run "去前側走道"        # 只規劃、找物體、算座標，不送導航目標
+uv run python -m robot.simple_nav "去前側走道"          # 舊入口：一次規劃 → 送目標；定位壞掉時自動修復
 uv run python -m robot.simple_nav --dry-run "去主管座位"  # 只規劃、不發送
 uv run python -m robot.reloc_once --check                 # 唯讀：定位、cuVGL、cuVSLAM 狀態
 uv run python -m robot.reloc_once --advise                # 拍照問模型會往哪轉（不動）
@@ -44,6 +47,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 
 | 檔案 | 內容 |
 |---|---|
+| `agent.py` | **操作員 agent（主入口）**：`OperatorPlanner`（Predict，每輪選一個技能）→ `validate()`（地點存在、座標在範圍、同一失敗動作最多重試一次）→ `RobotSkills`（`go_to_place`／`go_to_pose`／`look_for`／`go_to_object`／`where_am_i`；導航途中定位壞掉自動呼叫 `agentic_recover` 再重試一次）。`ask_operator`／`finish` 結束一句話。`RobotAgent.turns` 記住前面的指令和結束位置。模型掛掉就停（不亂動）。每句話寫進 `runs/agent/YYYYMMDD.jsonl`。設定在 `perceptor.yaml` 的 `operator` |
 | `simple_nav.py` | 主流程：`NavPlanner`（Predict，把一句話變成地點序列）→ 逐步 `navigate`。定位不健康時呼叫 `agentic_recover`（`agent.enabled: false` 時改用 `recover_localization`），成功就重送同一步 |
 | `ros2_backend.py` | rosbridge 客戶端（含 action）；`Ros2Backend`：TF 位置、`navigate`/`navigate_pose`、`spin()`、`shift()`、`snapshot()`；健康檢查 `localization_health()`（guard 狀態、傾斜、累積偏移、cuVGL 背景搜尋、非預期的 cuVGL 結果）；cuVSLAM 定位事件追蹤（`cuvslam_stuck()`、`wait_cuvslam_idle()`） |
 | `localization.py` | `LocalizationService`（觸發 cuVGL、套用 `/initialpose`、驗證）、`RelocalizationPolicy`（四道檢查）、`recover_localization`（固定流程）、`scan_for_match` |
@@ -53,7 +57,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 | `object_nav.py` | **看到東西就走過去**：`ObjectLocator`（模型框物體）→ `Ros2Backend.capture_rgbd()`（彩色＋深度＋CameraInfo＋拍照當下位置，動了就不算）→ 彩色框換算到深度圖（內參不同、左右差 2.4 cm）→ `geometry.py` 算 map 座標 → 檢查（看得到、有深度、0.4–5 m、離地高度合理、在範圍內）→ `navigate_pose`。每次在 `runs/object_images/` 留照片、框和 JSON |
 | `geometry.py` | 像素＋深度 → 相機 → 車子 → map → 停車點（純數學） |
 | `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機（彩色、深度、CameraInfo、`/tf_static`） |
-| `test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+| `test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
 
 ## 4. 定位修復怎麼運作
 
@@ -129,6 +133,13 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
   移除：`docker rm -f nooa-detector && rm -rf ~/nooa_detect`。之後可以試 fp16 或 TensorRT 加速。
 - **原本的計畫（搬到 AMR）**：同一個 `detect_server.py` 跑在 Perceptor image 另開的 container（不動 Perceptor container），`detector.url` 改成車子；要在 Orin 上量延遲和 cuVSLAM 有沒有受影響。NanoOWL 在 Jetson 上可以直接用它自己的 build 指令（有 trtexec）；若要再試，用 patch16 版本對小東西比較好。每一步要 Jordan 本人同意。
 - **連續跟隨（之後）**：要做成車上的 ROS 2 node（偵測 → 追蹤 → 用影像時間戳查 TF → 平滑 → Nav2 跟隨模式的目標更新），不能從 Mac 經 WiFi 做。
+
+## 6c. 操作員 agent（2026-11-27）
+
+- Jordan 的目標：一個 agent 當「使用工具的人」，人用自然語言下指令，agent 判斷要做什麼、呼叫 simple_nav／object_nav 這類技能。決策迴圈先用「一步一步選技能」（跟修復 agent 同一套，好檢查、好除錯）；CodeAct 之後再拿來比。
+- 假環境測試 `test_agent` 全部通過；用真 deepseek 在假車上：「先去 A 貨架，再走到地上的水壺前面」→ go_to_place → go_to_object → finish（12.8 s）；「去廚房」→ 問人；「附近有水壺嗎？不要動」→ look_for → finish。每步決策約 4～8 s，偶爾 40 s 以上。
+- ⚠️ 還沒在真車上跑過。建議第一次用 `--dry-run`。
+- `operator_agent.py`（CodeAct、含手臂工具、接假後端）是舊雛形，之後比較 CodeAct 時再用。
 
 ## 7. 待辦
 

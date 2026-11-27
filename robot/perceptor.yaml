@@ -154,6 +154,14 @@ relocalization:
     initial_pose: /initialpose
     wheel_odom: /odom
 
+# 操作員 agent（robot/agent.py）：人說一句話，agent 一步一步選技能（go_to_place / go_to_object / look_for…）。
+operator:
+  max_steps: 8              # 一句話最多幾步（含 finish / ask_operator）
+  decide_timeout_s: 60      # 每一步決策最多等多久；逾時就停下來回報（不會自己亂動）
+  max_invalid: 2            # 模型連續給出不合格的決定幾次就停
+  max_retries_same: 1       # 同一個失敗的動作最多再試幾次
+  log_dir: runs/agent       # 每句話一行 JSON
+
 # 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。
 required_nodes:
   nvblox: /nvblox_node     # ✔

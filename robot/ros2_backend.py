@@ -797,6 +797,11 @@ class Ros2Backend:
         path.write_bytes(raw)
         return path
 
+    def new_mission(self) -> None:
+        """agent 每處理一句新的指令就呼叫：重新計算「每次任務最多幾個目標」。
+        同一個目標失敗幾次的紀錄保留（不能換句話說就繞過）。"""
+        self._goals_sent = 0
+
     # ── 相機安裝位置（/tf_static，完整 3D）────────────────────────
     def _on_tf_static(self, msg: dict) -> None:
         self.tf.update(msg, static=True)

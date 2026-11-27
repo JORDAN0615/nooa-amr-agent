@@ -1,0 +1,163 @@
+"""操作員 agent 的測試：假 Perceptor + 假偵測服務 + 照劇本回答的規劃器（不用 LLM、不用真車）。
+
+執行：uv run python -m robot.test_agent
+"""
+import asyncio
+import json
+import math
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from robot.agent import OperatorAction, RobotAgent, RobotSkills
+from robot.fake_rosbridge import serve
+from robot.object_nav import DetectorLocator
+from robot.ros2_backend import Ros2Backend
+
+PORT, DPORT = 9198, 9199
+URL = f"ws://127.0.0.1:{PORT}"
+PLACES = {"home": {"x": 0.0, "y": 0.0, "yaw": 0, "desc": "home / 起點"},
+          "shelf_a": {"x": 4.0, "y": 1.5, "yaw": 90, "desc": "shelf A / A 貨架"},
+          "far": {"x": 16.0, "y": 0.0, "yaw": 0, "desc": "far corner (path is blocked in the fake)"}}
+BOTTLE = {"box": [300, 190, 330, 240], "score": 0.5, "label": "water bottle"}
+
+
+class Det:
+    boxes = [BOTTLE]
+
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.dumps({"boxes": Det.boxes, "width": 640, "height": 360, "ms": 5}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+class Script:
+    """照劇本回答；記下每一輪看到的狀況。"""
+
+    def __init__(self, *actions, fail=False):
+        self.actions, self.seen, self.fail = list(actions), [], fail
+
+    async def next_action(self, obs):
+        self.seen.append(obs)
+        if self.fail:
+            raise RuntimeError("model endpoint down")
+        return self.actions.pop(0) if self.actions else A("finish", message="script ended")
+
+
+def A(skill, **kw):
+    return OperatorAction(skill=skill, reason=kw.pop("reason", "test"), **kw)
+
+
+def goals(fake):
+    return [(m["pose"]["position"]["x"], m["pose"]["position"]["y"]) for t, m in fake.received if t == "/goal_pose"]
+
+
+async def main():
+    srv = HTTPServer(("127.0.0.1", DPORT), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    fake, server, task = await serve(PORT)
+    log = lambda *a: None
+    try:
+        async with Ros2Backend(url=URL) as be:
+            be.places = be.cfg["places"] = PLACES
+            be.cfg["bounds"] = {"x_min": -5.0, "x_max": 20.0, "y_min": -10.0, "y_max": 10.0}
+            be.cfg["object_nav"]["image_dir"] = "runs/test_object_images"
+            await be.start_cuvslam()
+            await be.start_nvblox()
+            await asyncio.sleep(1.5)
+            skills = RobotSkills(be, llm=None, locator=DetectorLocator(f"http://127.0.0.1:{DPORT}"), log=log)
+            cfg = {"log_dir": "runs/test_agent"}
+
+            # 1. 兩段指令：去地點 → 去物體 → finish；agent 看得到地點表、每一步的結果
+            fake.x, fake.y, fake.yaw = 0.0, 0.0, 0.0
+            fake.set_reported(*fake.true_pose())
+            p = Script(A("go_to_place", place="shelf_a"), A("go_to_object", object="water bottle"),
+                       A("finish", message="到了水壺前面"))
+            ag = RobotAgent(skills, p, cfg, log)
+            r = await ag.handle("先去 A 貨架，再走到水壺前面")
+            assert r.status == "done" and [s.skill for s in r.steps] == ["go_to_place", "go_to_object", "finish"], r
+            assert all(s.ok for s in r.steps) and len(goals(fake)) == 2, (r.steps, goals(fake))
+            assert set(p.seen[0].places) == set(PLACES) and p.seen[1].history[0].result == "arrived at shelf_a"
+            assert math.dist((r.final["x"], r.final["y"]), goals(fake)[-1]) < 0.06, (r.final, goals(fake))
+            print("  ✅ 「先去 A 貨架，再走到水壺前面」→ go_to_place → go_to_object → finish；回報用真實位置")
+
+            # 2. 連續對話：下一句看得到上一句做了什麼、在哪裡結束 → 「回剛剛那裡」可以用 go_to_pose
+            prev = ag.turns[-1].ended_at
+            p.actions = [A("go_to_place", place="home"),
+                         A("go_to_pose", x=prev["x"], y=prev["y"], yaw_deg=prev["yaw_deg"]), A("finish", message="ok")]
+            p.seen.clear()
+            await ag.handle("回 home")
+            r = await ag.handle("再回剛剛水壺那裡")
+            assert p.seen[-1].earlier_turns[0].request == "先去 A 貨架，再走到水壺前面", p.seen[-1].earlier_turns
+            assert r.status == "done" and math.dist((r.final["x"], r.final["y"]), (prev["x"], prev["y"])) < 0.06, r
+            print("  ✅ 連續對話：agent 記得前面說過的話和結束位置 →「再回剛剛那裡」回得去")
+
+            # 3. 不合格的決定：不存在的地點 → 執行前擋下、告訴 agent 原因 → 它改正
+            n = len(goals(fake))
+            p = Script(A("go_to_place", place="kitchen"), A("ask_operator", message="沒有廚房這個地點，要去哪？"))
+            r = await RobotAgent(skills, p, cfg, log).handle("去廚房")
+            assert r.status == "asked" and "unknown place" in p.seen[1].history[0].result, p.seen[1].history
+            assert len(goals(fake)) == n
+            print("  ✅ 不存在的地點 → 執行前擋下並告訴 agent → agent 改成問人；沒送目標")
+
+            # 4. 技能失敗（路被擋）→ 錯誤訊息給 agent；同一個失敗動作最多再試一次，第三次被擋
+            p = Script(*[A("go_to_place", place="far")] * 3, A("finish", message="路被擋住了"))
+            r = await RobotAgent(skills, p, cfg, log).handle("去最遠的角落")
+            res = [s.result for s in r.steps]
+            assert not r.steps[0].ok and "ABORTED" in res[0], res
+            assert "already failed 2 times" in res[2] and r.status == "done", res
+            print("  ✅ 路被擋 → agent 收到錯誤；同一個失敗動作最多重試一次，之後執行前就擋下")
+
+            # 5. 模型掛掉 → 停下來，不亂動
+            n = len(goals(fake))
+            r = await RobotAgent(skills, Script(fail=True), cfg, log).handle("去 A 貨架")
+            assert r.status == "stopped" and "planner model failed" in r.message and len(goals(fake)) == n, r
+            print("  ✅ 規劃模型掛掉 → 停下來回報，不送任何目標")
+
+            # 6. 步數上限 → 停
+            p = Script(*[A("where_am_i")] * 10)
+            r = await RobotAgent(skills, p, {**cfg, "max_steps": 3}, log).handle("你在哪")
+            assert r.status == "stopped" and len(r.steps) == 3, r
+            print("  ✅ 用完步數 → 停下來，不會無限繞圈")
+
+            # 7. 只看不走：look_for 回報位置、不送目標；dry-run 的 go_to_object 也不送
+            n = len(goals(fake))
+            p = Script(A("look_for", object="water bottle"), A("go_to_object", object="water bottle"),
+                       A("finish", message="ok"))
+            dry = RobotSkills(be, llm=None, locator=DetectorLocator(f"http://127.0.0.1:{DPORT}"), dry_run=True, log=log)
+            r = await RobotAgent(dry, p, cfg, log).handle("看看水壺在哪，然後假裝走過去")
+            assert "found 'water bottle'" in r.steps[0].result and "[dry-run]" in r.steps[1].result, r.steps
+            assert len(goals(fake)) == n
+            print("  ✅ look_for 只回報位置；dry-run 的 go_to_object 只算停車點 → 都不送目標")
+
+            # 8. 定位壞掉時：技能直接回報錯誤（這個測試沒接修復 agent），agent 收到「要人重新定位」
+            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            await asyncio.sleep(1.2)
+            n = len(goals(fake))
+            p = Script(A("go_to_place", place="home"), A("ask_operator", message="定位壞了，請幫忙重新定位"))
+            r = await RobotAgent(skills, p, cfg, log).handle("回 home")
+            assert not r.steps[0].ok and "re-localize" in r.steps[0].result and r.status == "asked", r.steps
+            assert len(goals(fake)) == n and r.final["localization_ok"] is False
+            fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+            print("  ✅ 定位不健康 → 技能拒絕出發、錯誤訊息給 agent → agent 改成請人處理")
+
+            # 9. 每句話一行 JSON 紀錄
+            lines = [json.loads(l) for f in sorted(__import__("pathlib").Path("runs/test_agent").glob("*.jsonl"))
+                     for l in f.read_text().splitlines()]
+            assert lines and {"request", "status", "steps", "final"} <= set(lines[-1]), lines[-1].keys()
+            print("  ✅ 每句話都寫進 runs/agent/*.jsonl（指令、每一步、結果、真實位置）")
+        print("全部通過")
+    finally:
+        task.cancel()
+        server.close()
+        srv.shutdown()
+
+
+asyncio.run(main())
