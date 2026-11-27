@@ -33,6 +33,9 @@ place_tolerance_m: 0.6
 # 導航逾時 = base + 距離 / 速度；超過就取消並回報失敗。
 nav_timeout_base_s: 30
 nav_assumed_speed_mps: 0.3
+# Nav2 規劃不出路時會一直重試到逾時。規劃器（/rosout 的 planner_server）連續說找不到路這麼多次、
+# 車子也還沒離開起點，就提早取消並回報原因。0 = 不提早停。
+nav_abort_after_plan_failures: 3
 
 # 安全上限：LLM 遇到失敗時可能會自己「一段一段試探」，在真機上很危險。
 # 每個 Ros2Backend（= 每次任務）最多送幾個導航目標；同一個目標失敗幾次後就拒絕再送。
@@ -48,6 +51,9 @@ topics:
   spin_action: /spin                                     # Nav2 behavior_server，原地轉向（有碰撞檢查）
   drive_on_heading_action: /drive_on_heading            # Nav2，直線前進（有碰撞檢查）
   backup_action: /backup                                 # Nav2，直線後退（有碰撞檢查）
+  # 停車點檢查（object_nav）：只讀 costmap、只請規劃器算路，不開車。✔
+  global_costmap: /global_costmap/costmap                # nav_msgs/OccupancyGrid 560x600 @ 0.05 m
+  compute_path_action: /compute_path_to_pose             # nav2_msgs/action/ComputePathToPose
   # cuVSLAM 狀態（vo_state == 1 代表正常追蹤）。
   vslam_status: /visual_slam/status                      # ✔ vo_state=1
 
@@ -207,6 +213,19 @@ object_nav:
     max_area_frac: 0.4               # 框超過畫面 40% 就不是我們要找的東西（例如「floor」）
     floor_max_height_m: 0.5          # 說「地上的」時，物體表面中心離地最多多高
     pick_timeout_s: 40               # 剩好幾個候選時，VLM 挑一個最多等多久（逾時用分數最高的）
+  # 停車點（robot/parking.py）：物體周圍 standoff_m～max_standoff_m 一圈一圈找，車身外框在 global costmap
+  # 上不能碰到障礙物或未知區，再請 Nav2 規劃器確認開得到。物體在桌上、架上時，正前方常常停不了。
+  parking:
+    enabled: true
+    max_standoff_m: 1.5              # 最遠停在離物體多遠。2026-11-27 桌上的杯子：車頭朝杯子橫在走道上，最近只能停 1.4 m
+    ring_step_m: 0.1
+    angle_step_deg: 15
+    margin_m: 0.05                   # 車身外框再往外留多少
+    blocked_cost: 100                # 外框碰到 costmap 值 ≥ 這個就算撞（100 障礙物；-1 未知一律算撞）。跟 Nav2 Smac 一樣
+    max_path_checks: 4               # 最多請規劃器試幾個點（規劃失敗一次約 5 s）
+    path_check_timeout_s: 10
+    costmap_timeout_s: 5
+    footprint: [[0.42, 0.325], [0.42, -0.325], [-0.42, -0.325], [-0.42, 0.325]]   # 車上 global_costmap 的 footprint
 
 # Nav2 behavior server 的 action（之後做「小幅微調」nudge 工具用）：✔ 都在
 #   /spin  /drive_on_heading  /backup  /wait

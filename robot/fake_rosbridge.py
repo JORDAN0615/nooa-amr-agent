@@ -34,6 +34,12 @@ class FakePerceptor:
         self.tracking = tracking
         self.nodes = nodes if nodes is not None else ["/nvblox_node", "/bt_navigator", "/visual_slam_node"]
         self.goals: dict[tuple, int] = {}   # uuid -> status
+        # global costmap：map 座標的長方形障礙物 (x1, y1, x2, y2)；costmap 會往外加 inscribed 一圈（值 99）
+        self.obstacles: list[tuple[float, float, float, float]] = []
+        self.costmap_origin, self.costmap_res, self.costmap_size = (-6.0, -11.0), 0.1, (280, 220)
+        self.costmap_alive = True
+        self.path_checks: list[tuple[float, float]] = []   # /compute_path_to_pose 問過的點
+        self.unreachable: list[tuple[float, float, float, float]] = []   # 空的但規劃不到（例如被圍住）
         self.stamps: dict[tuple, int] = {}  # uuid -> 接受時間（秒，遞增）
         self._clock = 1000
         self.clients: dict = {}             # ws -> set(subscribed topics)
@@ -186,6 +192,35 @@ class FakePerceptor:
             self.cuvslam_busy = False
             await self.broadcast("/rosout", {"name": "visual_slam_node", "msg": msg})
 
+    def blocked(self, x: float, y: float, pad: float = 0.0) -> bool:
+        return any(x1 - pad <= x <= x2 + pad and y1 - pad <= y <= y2 + pad for x1, y1, x2, y2 in self.obstacles)
+
+    def costmap_msg(self) -> dict:
+        (ox, oy), r, (w, h) = self.costmap_origin, self.costmap_res, self.costmap_size
+        data = []
+        for j in range(h):
+            y = oy + (j + 0.5) * r
+            for i in range(w):
+                x = ox + (i + 0.5) * r
+                data.append(100 if self.blocked(x, y) else 99 if self.blocked(x, y, 0.3) else 0)
+        return {"header": {"frame_id": "map"}, "info": {
+            "resolution": r, "width": w, "height": h,
+            "origin": {"position": {"x": ox, "y": oy, "z": 0.0}, "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}}},
+                "data": data}
+
+    def plannable(self, x: float, y: float) -> bool:
+        return not self.blocked(x, y, 0.3) and not any(
+            x1 <= x <= x2 and y1 <= y <= y2 for x1, y1, x2, y2 in self.unreachable)
+
+    async def run_compute_path(self, ws, m: dict) -> None:
+        p = m["args"]["goal"]["pose"]["position"]
+        self.path_checks.append((round(p["x"], 3), round(p["y"], 3)))
+        ok = self.plannable(p["x"], p["y"])
+        await asyncio.sleep(0.05)
+        await ws.send(json.dumps({"op": "action_result", "id": m["id"], "action": m["action"],
+                                  "values": {"path": {"poses": [{}, {}, {}] if ok else []}},
+                                  "status": 4 if ok else 6, "result": ok}))
+
     async def publish_status(self) -> None:
         await self.broadcast("/navigate_to_pose/_action/status", {"status_list": [
             {"goal_info": {"goal_id": {"uuid": list(k)}, "stamp": {"sec": self.stamps.get(k, 0), "nanosec": 0}},
@@ -212,6 +247,9 @@ class FakePerceptor:
                                                "twist": {"twist": {"linear": {"x": self.v, "y": 0.0, "z": 0.0},
                                                                    "angular": {"x": 0.0, "y": 0.0, "z": self.w}}}})
             subs = set().union(*self.clients.values())
+            self._tick = getattr(self, "_tick", 0) + 1
+            if "/global_costmap/costmap" in subs and self.costmap_alive and self._tick % 5 == 1:
+                await self.broadcast("/global_costmap/costmap", self.costmap_msg())
             if "/tf_static" in subs:
                 q = (-0.5, 0.5, -0.5, 0.5)                # base_link → optical：標準旋轉、水平朝前
                 await self.broadcast("/tf_static", {"transforms": [
@@ -245,6 +283,13 @@ class FakePerceptor:
         await asyncio.sleep(0.1)
         self.goals[key] = 2
         await self.publish_status()
+        if not self.plannable(p["x"], p["y"]):   # 跟真的 Nav2 一樣：規劃不出路時不放棄，一直重試、車子不動
+            while self.goals[key] == 2:
+                await self.broadcast("/rosout", {"name": "planner_server",
+                                                 "msg": "GridBased: failed to create plan, no valid path found."})
+                await asyncio.sleep(0.3)
+            await self.publish_status()
+            return
         if p["x"] > 15:                     # 模擬路被擋住
             await asyncio.sleep(0.3)
             self.goals[key] = 6
@@ -330,6 +375,8 @@ class FakePerceptor:
                     self.clients[ws].discard(m["topic"])
                 elif op == "send_action_goal" and m["action"] == "/spin":
                     asyncio.create_task(self.run_spin(ws, m))
+                elif op == "send_action_goal" and m["action"] == "/compute_path_to_pose":
+                    asyncio.create_task(self.run_compute_path(ws, m))
                 elif op == "send_action_goal" and m["action"] in ("/drive_on_heading", "/backup"):
                     asyncio.create_task(self.run_shift(ws, m))
                 elif op == "call_service":

@@ -56,8 +56,9 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 | `perceptor.yaml` | 地點、邊界、topics、`localization_health`（含 `vgl_guard`）、`relocalization`（含 `scan`、`agent`、cuVSLAM 時限） |
 | `object_nav.py` | **看到東西就走過去**：`ObjectLocator`（模型框物體）→ `Ros2Backend.capture_rgbd()`（彩色＋深度＋CameraInfo＋拍照當下位置，動了就不算）→ 彩色框換算到深度圖（內參不同、左右差 2.4 cm）→ `geometry.py` 算 map 座標 → 檢查（看得到、有深度、0.4–5 m、離地高度合理、在範圍內）→ `navigate_pose`。每次在 `runs/object_images/` 留照片、框和 JSON |
 | `geometry.py` | 像素＋深度 → 相機 → 車子 → map → 停車點（純數學） |
+| `parking.py` | 物體周圍找停車點：Nav2 global costmap 上車身外框放得下（跟 Smac 一樣只看 lethal＋未知），再用 `/compute_path_to_pose` 確認開得到 |
 | `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機（彩色、深度、CameraInfo、`/tf_static`） |
-| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_parking`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
 
 ## 4. 定位修復怎麼運作
 
@@ -107,6 +108,14 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 - ⚠️ **還沒在真車上跑過**。第一次先用不加 `--go` 的版本，看 `runs/object_images/*_box.jpg` 和 JSON 的座標對不對，再加 `--go`。
 - 真車上待確認：深度圖 encoding（程式支援 16UC1／32FC1）、經 WiFi 抓一張深度圖要多久（`capture_timeout_s: 8`）、`/tf_static` 有沒有相機 frame（沒有就用 `camera.color_mount`／`depth_mount`）。
 - 目前只看前鏡頭當下的畫面；看不到就直接回報，不會自己轉頭找。
+
+### 停車點要放得下、開得到（2026-11-27）
+
+- **問題**：桌上的黃色杯子，舊做法「正前方 0.6 m」把停車點放在桌子邊上（離障礙物 5 cm）。planner_server 每 5 s 說一次 `failed to create plan`，Nav2 一直重試，車子 43 s 一動不動後逾時。
+- **現在**（`robot/parking.py`，設定 `object_nav.parking`）：以物體為圓心 0.6～1.5 m 一圈一圈取候選點（車頭朝物體，靠車子那一側優先）→ 在 `/global_costmap/costmap`（靜態地圖＋nvblox）上檢查車身外框＋5 cm 不碰 lethal、不碰未知 → 最多 4 個點請 `/compute_path_to_pose` 只算不開 → 第一個算得出路的就是停車點。都不行就回報「找到了，但附近沒地方停」，不送目標。拿不到 costmap 也不送。
+- **不能用 inscribed（99）當撞**：車上 inflation 0.25 m，走道扣掉那一圈只剩 0.4～0.7 m，車寬 0.65 m 會哪裡都停不下。用真的 costmap 驗過：杯子那次最近能停在 1.40 m（走道上），規劃器兩個候選都算得出路。
+- **提早停**：導航中 `/rosout` 的 planner_server 連續 3 次說找不到路、車子也沒離開起點 → 取消、回報規劃器的原因，同一點不再送（`nav_abort_after_plan_failures`）。
+- 測試：`uv run python -m robot.test.test_parking`
 
 ### 框物體改用偵測模型（2026-11-27）
 

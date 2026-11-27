@@ -266,6 +266,7 @@ class Ros2Backend:
         self._loc_events: list[dict] = []           # cuVSLAM 定位事件：start / hint / end / ok / xy
         self._vgl_pose_times: deque = deque(maxlen=50)
         self._static3d: dict[str, tuple[str, dict]] = {}   # child -> (parent, geometry_msgs/Transform)；相機安裝位置用
+        self._plan_fails: deque = deque(maxlen=50)  # (monotonic, 原因)：planner_server 說找不到路
 
     # ── 連線 ────────────────────────────────────────────────────
     async def connect(self) -> None:
@@ -287,9 +288,10 @@ class Ros2Backend:
             await self.ros.subscribe(self.vgl_guard["diagnostics_topic"], "diagnostic_msgs/msg/DiagnosticArray")
             self.ros.on_message(self.vgl_guard["pose_topic"], self._on_vgl_pose)
             await self.ros.subscribe(self.vgl_guard["pose_topic"], "geometry_msgs/msg/PoseWithCovarianceStamped")
-            # cuVSLAM 的定位事件只出現在 /rosout（Trying to localize / Successfully localized / Failed）
-            self.ros.on_message("/rosout", self._on_rosout)
-            await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log", queue_length=100)
+        # /rosout：cuVSLAM 的定位事件（Trying to localize / Successfully localized / Failed），
+        # 和 planner_server 找不到路（導航時用來提早停止）
+        self.ros.on_message("/rosout", self._on_rosout)
+        await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log", queue_length=100)
 
     # ── cuVGL 背景搜尋 ──────────────────────────────────────────
     def _on_diagnostics(self, msg: dict) -> None:
@@ -306,6 +308,11 @@ class Ros2Backend:
     # （我們送 /initialpose 還原位置），一次 43 s 才失敗、一次卡死，之後再也不處理任何提示。
     # 同一天其他 20 次沒被打斷的定位，19 次在 0.5–2 s（最慢 14.5 s）成功。
     def _on_rosout(self, m: dict) -> None:
+        if m.get("name") == "planner_server":
+            msg = m.get("msg", "")
+            if "failed to create plan" in msg:
+                self._plan_fails.append((time.monotonic(), msg.split(":", 1)[-1].strip()))
+            return
         if m.get("name") != "visual_slam_node":
             return
         msg, now = m.get("msg", ""), time.monotonic()
@@ -697,12 +704,26 @@ class Ros2Backend:
                     my_goal = _goal_key(max(new, key=_goal_stamp))
 
             # 2. 等結果
-            deadline = time.monotonic() + timeout
+            accepted = time.monotonic()
+            deadline = accepted + timeout
+            abort_n = self.cfg.get("nav_abort_after_plan_failures", 3)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     await self.cancel()
                     raise RobotError(f"Navigation to {label} took longer than {timeout:.0f} s; goal cancelled.")
+                # Nav2 規劃不出路時不會放棄，會一直重試到我們逾時（2026-11-27 黃色杯子：43 s 一動不動）。
+                # 規劃器連續說找不到路、車子也還沒離開起點，就提早停，把規劃器的原因告訴上層。
+                fails = [f for f in self._plan_fails if f[0] >= accepted]
+                now = self._pose()
+                if (abort_n and len(fails) >= abort_n and start and now
+                        and math.dist((start["x"], start["y"]), (now["x"], now["y"])) < 0.2):
+                    await self.cancel()
+                    self._failures[key] = self.cfg["max_attempts_per_goal"]    # 同一點不要再試
+                    self.log.append(f"nav {label}: planner failed {len(fails)} times, cancelled")
+                    raise RobotError(f"Nav2 cannot find a path to {label} (planner failed {len(fails)} times: "
+                                     f"{fails[-1][1]}). The goal is probably in or too close to an obstacle. "
+                                     "Goal cancelled; the robot did not move.")
                 h = self.localization_health()
                 if not h["ok"]:                       # 行進中定位壞掉：立刻停車
                     await self.cancel()
@@ -908,6 +929,35 @@ class Ros2Backend:
             "height": h, "scale": scale, "color_info": cinfo, "depth_info": dinfo, "robot": p1}))
         return {"color_path": color_path, "depth": {"data": arr, "width": w, "height": h, "scale": scale},
                 "color_info": cinfo, "depth_info": dinfo, "robot": p1}
+
+    # ── 停車點檢查（object_nav 用；只讀，不開車）────────────────────
+    async def costmap(self, timeout: float = 5.0) -> dict:
+        """Nav2 global costmap（nav_msgs/OccupancyGrid，靜態地圖 + nvblox + inflation）。
+        訊息約 1 MB，所以要用時才訂閱一則，拿到就退訂。"""
+        topic = self.t.get("global_costmap", "/global_costmap/costmap")
+        await self.ros.subscribe(topic, "nav_msgs/msg/OccupancyGrid")
+        try:
+            return await self.ros.wait_message(topic, timeout)
+        except (asyncio.TimeoutError, RobotError) as e:
+            raise RobotError(f"No global costmap on {topic} within {timeout:.0f} s.") from e
+        finally:
+            await self.ros.unsubscribe(topic)
+
+    async def plan_ok(self, x: float, y: float, yaw_deg: float, timeout: float = 10.0) -> tuple[bool, str]:
+        """請 Nav2 規劃器從目前位置算一條到 (x, y, yaw) 的路，只算不開。回傳 (算得出來, 原因)。"""
+        goal = {"header": {"frame_id": self.cfg["frame_id"], "stamp": {"sec": 0, "nanosec": 0}},
+                "pose": {"position": {"x": float(x), "y": float(y), "z": 0.0},
+                         "orientation": yaw_to_quaternion(yaw_deg)}}
+        try:
+            r = await self.ros.send_action_goal(
+                self.t.get("compute_path_action", "/compute_path_to_pose"), "nav2_msgs/action/ComputePathToPose",
+                {"goal": goal, "planner_id": "", "use_start": False}, timeout=timeout)
+        except RobotError as e:
+            return False, str(e)
+        n = len(((r.get("values") or {}).get("path") or {}).get("poses") or [])
+        if r["status"] == 4 and n > 0:
+            return True, f"path with {n} poses"
+        return False, f"planner status {r['status']}"
 
     async def cancel(self) -> None:
         """Cancel every active Nav2 goal (zero goal_id + zero stamp = cancel all)."""

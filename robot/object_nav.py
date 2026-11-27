@@ -16,7 +16,8 @@
               ② 框 → 深度圖上的對應區域（兩個鏡頭內參不同、左右差 2.4 cm，要換算）→ 框中央深度的中位數
               ③ 像素 + 深度 → 相機座標 → 車子座標 → map（robot/geometry.py）
               ④ 檢查：看得到、深度夠、距離和高度合理、停車點在允許範圍內
-              ⑤ 停車點 = 物體前方 standoff_m、面向物體 → Ros2Backend.navigate_pose（Nav2 自己避障）
+              ⑤ 停車點：物體周圍找車身放得下（global costmap）、Nav2 算得出路的點，面向物體（robot/parking.py）
+                 → Ros2Backend.navigate_pose（Nav2 自己避障）
   System 0  Nav2。
 
 深度量到的是物體「朝向相機那一面」，所以 standoff 是從物體表面算起。
@@ -44,6 +45,7 @@ from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
+from robot.parking import choose_parking
 from robot.geometry import (CameraIntrinsics, CameraMount, Pose2D, base_pose_to_map, base_to_map,
                             optical_to_base, pixel_to_optical, robust_depth, standoff_goal)
 
@@ -401,10 +403,20 @@ async def go_to_object(backend, locator, target: str, go: bool = True, log=print
     except RobotError as e:
         _save(None, cap, target, t, str(e), extra())
         raise
-    _save(fix, cap, target, t, None, extra())
     s = fix.summary()
     log(f"[object] {target}：深度 {s['depth_m']} m，車子座標 {s['object_base']}，map {s['object_map']}；"
-        f"停車點 {s['goal']}")
+        f"正前方停車點 {s['goal']}")
+    pk = cfg.get("parking", {})
+    if pk.get("enabled", True) and hasattr(backend, "costmap"):
+        # 正前方那個點常常在桌子、架子上（2026-11-27 黃色杯子）：改在物體周圍找停得下、開得到的點
+        try:
+            fix.goal, _ = await choose_parking(backend, target, fix.object_map, fix.robot, cfg["standoff_m"],
+                                               pk, log)
+        except RobotError as e:
+            _save(fix, cap, target, t, str(e), extra())
+            raise RobotError(f"Found '{target}' at map ({s['object_map'][0]}, {s['object_map'][1]}), "
+                             f"{s['depth_m']} m away, but: {e}") from e
+    _save(fix, cap, target, t, None, extra())
     if go:
         # 拍照後到這裡車子沒動（navigate_pose 會再檢查一次定位和範圍）
         await backend.navigate_pose(fix.goal.x, fix.goal.y, fix.goal.yaw_deg)
