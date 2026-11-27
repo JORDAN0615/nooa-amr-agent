@@ -44,8 +44,9 @@ class Script:
     def __init__(self, *actions, fail=False):
         self.actions, self.seen, self.fail = list(actions), [], fail
 
-    async def next_action(self, obs):
+    async def next_action(self, obs, rules=""):
         self.seen.append(obs)
+        self.rules = rules
         if self.fail:
             raise RuntimeError("model endpoint down")
         return self.actions.pop(0) if self.actions else A("finish", message="script ended")
@@ -98,6 +99,34 @@ async def main():
             assert p.seen[-1].earlier_turns[0].request == "先去 A 貨架，再走到水壺前面", p.seen[-1].earlier_turns
             assert r.status == "done" and math.dist((r.final["x"], r.final["y"]), (prev["x"], prev["y"])) < 0.06, r
             print("  ✅ 連續對話：agent 記得前面說過的話和結束位置 →「再回剛剛那裡」回得去")
+
+            # 2b. 「走回來」：開始位置由程式記下、給 agent；行為規則（AGENT.md）每句話都交給它
+            start = (fake.x, fake.y)
+
+            class ComeBack(Script):                      # 第 2 步照抄 agent 看到的 request_start
+                async def next_action(self, obs, rules=""):
+                    if len(self.seen) == 1:
+                        rs = obs.request_start
+                        self.actions = [A("go_to_pose", x=rs["x"], y=rs["y"], yaw_deg=rs["yaw_deg"]),
+                                        A("finish", message="回來了")]
+                    return await super().next_action(obs, rules)
+            p = ComeBack(A("go_to_place", place="shelf_a"))
+            r = await RobotAgent(skills, p, cfg, log).handle("去 A 貨架再走回來")
+            assert "Positions you can return to" in p.rules, "AGENT.md must be passed to the planner"
+            assert math.dist((p.seen[0].request_start["x"], p.seen[0].request_start["y"]), start) < 0.06
+            assert r.status == "done" and math.dist((r.final["x"], r.final["y"]), start) < 0.06, (r, start)
+            assert all(s.decide_s is not None for s in r.steps), r.steps
+            print("  ✅「去 A 貨架再走回來」→ agent 拿到這句話開始的位置 → 回到原處；AGENT.md 有交給模型；每步記決策時間")
+
+            # 2c. 編出來的座標不准開；操作員親口說的數字可以
+            n = len(goals(fake))
+            p = Script(A("go_to_pose", x=1.234, y=-0.777, yaw_deg=0), A("finish", message="x"))
+            r = await RobotAgent(skills, p, cfg, log).handle("走回來")
+            assert "not a recorded position" in r.steps[0].result and len(goals(fake)) == n, r.steps[0]
+            p = Script(A("go_to_pose", x=2.5, y=-1.0, yaw_deg=0), A("finish", message="ok"))
+            r = await RobotAgent(skills, p, cfg, log).handle("去 x=2.5 y=-1.0")
+            assert r.steps[0].ok and len(goals(fake)) == n + 1, r.steps[0]
+            print("  ✅ go_to_pose：模型編的座標執行前擋下；操作員說的數字或記錄過的位置才准開")
 
             # 3. 不合格的決定：不存在的地點 → 執行前擋下、告訴 agent 原因 → 它改正
             n = len(goals(fake))
@@ -209,8 +238,9 @@ async def main():
             # 9. 每句話一行 JSON 紀錄
             lines = [json.loads(l) for f in sorted(__import__("pathlib").Path("runs/test_agent").glob("*.jsonl"))
                      for l in f.read_text().splitlines()]
-            assert lines and {"request", "status", "steps", "final"} <= set(lines[-1]), lines[-1].keys()
-            print("  ✅ 每句話都寫進 runs/agent/*.jsonl（指令、每一步、結果、真實位置）")
+            assert lines and {"request", "status", "steps", "final", "rules"} <= set(lines[-1]), lines[-1].keys()
+            assert lines[-1]["rules"] and len(lines[-1]["rules"]) == 8, lines[-1]["rules"]
+            print("  ✅ 每句話都寫進 runs/agent/*.jsonl（指令、每一步、決策時間、結果、真實位置、規則版本）")
         print("全部通過")
     finally:
         task.cancel()

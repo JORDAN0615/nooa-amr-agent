@@ -22,9 +22,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -44,7 +46,14 @@ from robot.object_nav import go_to_object, make_locator
 from robot.recovery_agent import LlmDecider, agentic_recover
 
 AGENT_DEFAULTS = {"max_steps": 8, "decide_timeout_s": 60, "max_invalid": 2, "max_retries_same": 1,
-                  "log_dir": "runs/agent"}
+                  "log_dir": "runs/agent", "rules_path": str(Path(__file__).with_name("AGENT.md"))}
+
+
+def load_rules(path: str) -> tuple[str, str]:
+    """讀行為規則（AGENT.md）。每句話都重讀，改了 md 不用重開程式。回傳 (內容, 短雜湊)；雜湊寫進紀錄，
+    之後才比得出改規則前後的差別。"""
+    text = Path(path).read_text()
+    return text, hashlib.sha1(text.encode()).hexdigest()[:8]
 
 
 # ── 給模型看的狀況，與模型要交出來的決定 ─────────────────────────
@@ -55,6 +64,7 @@ class StepRecord(BaseModel):
     reason: str
     ok: bool
     result: str                                  # 成功的結果或錯誤訊息（原樣給模型看）
+    decide_s: float | None = None                # 這一步模型想了多久（秒）
 
 
 class PastTurn(BaseModel):
@@ -68,6 +78,8 @@ class Observation(BaseModel):
     places: dict[str, dict] = Field(description="Named places: x, y (m), yaw (deg) and a desc of what is there.")
     robot: dict = Field(description="Where the robot is now (x, y, yaw_deg, nearest named place) and whether "
                                     "localization is healthy.")
+    request_start: dict = Field(description="Where the robot was when this request was given (x, y, yaw_deg, "
+                                            "place). 'Come back' without a place means here.")
     history: list[StepRecord] = Field(description="Skills already run for this request, with results.")
     earlier_turns: list[PastTurn] = Field(description="Earlier requests in this conversation and how they ended.")
     steps_left: int
@@ -98,12 +110,13 @@ class OperatorPlanner(Agent):
     errors carefully and adapt. You never control wheels directly."""
 
     @strategy(PredictStrategy())
-    async def next_action(self, observation: Observation) -> OperatorAction:
-        """Choose the ONE next skill for `observation.request`:
+    async def next_action(self, rules: str, observation: Observation) -> OperatorAction:
+        """Follow `rules` (the operator's playbook, Markdown). Choose the ONE next skill for
+        `observation.request`:
         - go_to_place(place): drive to a named place. Match the request to a place only when its desc clearly
           names the same location.
-        - go_to_pose(x, y, yaw_deg): drive to map coordinates; only when the operator gives coordinates or
-          refers to a pose from earlier_turns (e.g. "go back to where you were").
+        - go_to_pose(x, y, yaw_deg): drive to map coordinates copied exactly from request_start,
+          earlier_turns[i].ended_at, or numbers the operator gave (see `rules`).
         - look_for(object): look with the front camera for a thing (box, bottle, chair...) and report where it
           is, without moving. Use when the operator only asks whether/where something is.
         - go_to_object(object): find a thing in the front camera and drive to stop in front of it, facing it.
@@ -129,8 +142,8 @@ class LlmPlanner:
     def __init__(self, llm):
         self.llm = llm
 
-    async def next_action(self, obs: Observation) -> OperatorAction:
-        return await OperatorPlanner(llm=self.llm).next_action(obs)
+    async def next_action(self, obs: Observation, rules: str = "") -> OperatorAction:
+        return await OperatorPlanner(llm=self.llm).next_action(rules, obs)
 
 
 # ── System 1：技能 ───────────────────────────────────────────────
@@ -244,7 +257,24 @@ def _args(a: OperatorAction) -> dict:
     return {k: v for k, v in a.model_dump(exclude={"skill", "reason"}).items() if v is not None}
 
 
-def validate(a: OperatorAction, skills: RobotSkills, history: list[StepRecord], max_retries_same: int) -> str | None:
+def _numbers(text: str) -> list[float]:
+    return [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", text)]
+
+
+def pose_source(a: OperatorAction, request: str, known: dict[str, dict]) -> str | None:
+    """go_to_pose 的座標是從哪來的？要嘛是記錄過的位置（相差 5 cm 內），要嘛是操作員親口說的數字。
+    都不是就回傳 None：模型自己編的或抄錯的座標不准開過去。"""
+    for name, p in known.items():
+        if p and p.get("x") is not None and math.dist((a.x, a.y), (p["x"], p["y"])) <= 0.05:
+            return name
+    nums = _numbers(request)
+    if any(abs(a.x - n) < 1e-6 for n in nums) and any(abs(a.y - n) < 1e-6 for n in nums):
+        return "operator's numbers"
+    return None
+
+
+def validate(a: OperatorAction, skills: RobotSkills, history: list[StepRecord], max_retries_same: int,
+             request: str = "", known: dict[str, dict] | None = None) -> str | None:
     """模型的決定能不能執行？不能就回傳原因（原樣告訴模型）。"""
     be = skills.be
     if a.skill == "go_to_place":
@@ -256,6 +286,9 @@ def validate(a: OperatorAction, skills: RobotSkills, history: list[StepRecord], 
         b = be.cfg["bounds"]
         if not (b["x_min"] <= a.x <= b["x_max"] and b["y_min"] <= a.y <= b["y_max"]):
             return f"({a.x}, {a.y}) is outside the allowed area {b}"
+        if known is not None and pose_source(a, request, known) is None:
+            return (f"({a.x}, {a.y}) is not a recorded position (request_start, earlier_turns[i].ended_at) "
+                    "and not numbers the operator gave; copy the coordinates exactly")
     elif a.skill in ("look_for", "go_to_object"):
         if not a.object or not a.object.strip():
             return f"{a.skill} needs `object`"
@@ -310,25 +343,36 @@ class RobotAgent:
         t0 = time.monotonic()
         c = self.cfg
         self.s.be.new_mission()                          # 每句話重新計算目標上限
+        rules, self.rules_hash = load_rules(c["rules_path"])
+        st = self.s.state()                              # 這句話開始時的位置：由程式記，不靠模型
+        start = {k: st[k] for k in ("x", "y", "yaw_deg", "place")}
+        known = {"request_start": start, **{f"earlier_turns[{i}].ended_at": t.ended_at
+                                            for i, t in enumerate(self.turns)}}
         steps: list[StepRecord] = []
         invalid = 0
         status, message = "stopped", f"used all {c['max_steps']} steps without finishing"
         for i in range(1, c["max_steps"] + 1):
-            obs = Observation(request=request, robot=self.s.state(), history=steps, earlier_turns=self.turns,
+            obs = Observation(request=request, robot=self.s.state(), request_start=start, history=steps,
+                              earlier_turns=self.turns,
                               places={k: {kk: v[kk] for kk in ("x", "y", "yaw", "desc") if kk in v}
                                       for k, v in self.s.be.places.items()},
                               steps_left=c["max_steps"] - i + 1, dry_run=self.s.dry_run)
+            td = time.monotonic()
             try:
-                a = await asyncio.wait_for(self.planner.next_action(obs), c["decide_timeout_s"])
+                a = await asyncio.wait_for(self.planner.next_action(obs, rules), c["decide_timeout_s"])
             except Exception as e:                       # 模型掛掉：停下來，不猜使用者的意思
-                status, message = "stopped", f"the planner model failed ({e!r}); nothing more was done"
-                self.log(f"[agent] 模型無法決定：{e!r}")
+                status, message = "stopped", (
+                    f"the planner model did not decide within {c['decide_timeout_s']} s; nothing more was done. "
+                    "Try saying it more specifically." if isinstance(e, asyncio.TimeoutError)
+                    else f"the planner model failed ({e!r}); nothing more was done")
+                self.log(f"[agent] 模型無法決定（{time.monotonic() - td:.0f} s）：{e!r}")
                 break
-            why = validate(a, self.s, steps, c["max_retries_same"])
+            dsec = round(time.monotonic() - td, 1)
+            why = validate(a, self.s, steps, c["max_retries_same"], request, known)
             if why:
                 invalid += 1
                 steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
-                                        result=f"REJECTED before running: {why}"))
+                                        result=f"REJECTED before running: {why}", decide_s=dsec))
                 self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)} 被擋下：{why}")
                 if invalid >= c["max_invalid"]:
                     status, message = "stopped", f"the planner kept proposing invalid steps (last: {why})"
@@ -337,15 +381,16 @@ class RobotAgent:
             invalid = 0
             if a.skill in ("finish", "ask_operator"):
                 steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=True,
-                                        result=a.message))
+                                        result=a.message, decide_s=dsec))
                 status, message = ("done" if a.skill == "finish" else "asked"), a.message
                 break
-            self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)}：{a.reason}")
+            self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)}（想了 {dsec} s）：{a.reason}")
             try:
                 out, ok = await _run(a, self.s), True
             except RobotError as e:
                 out, ok = f"ERROR: {e}", False
-            steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=ok, result=out))
+            steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=ok, result=out,
+                                    decide_s=dsec))
             self.log(f"[agent]   → {out}")
         final = self.s.state()
         self.turns.append(PastTurn(request=request, outcome=f"{status}: {message}",
@@ -359,7 +404,8 @@ class RobotAgent:
         """每句話一行 JSON（runs/agent/YYYYMMDD.jsonl），事後查 agent 為什麼這樣做。"""
         d = Path(self.cfg["log_dir"])
         d.mkdir(parents=True, exist_ok=True)
-        rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "dry_run": self.s.dry_run, **r.model_dump()}
+        rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "dry_run": self.s.dry_run,
+               "rules": getattr(self, "rules_hash", None), **r.model_dump()}
         with open(d / f"{time.strftime('%Y%m%d')}.jsonl", "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 

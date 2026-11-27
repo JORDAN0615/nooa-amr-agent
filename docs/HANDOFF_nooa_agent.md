@@ -141,6 +141,14 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 - ⚠️ 還沒在真車上跑過。建議第一次用 `--dry-run`。
 - `operator_agent.py`（CodeAct、含手臂工具、接假後端）是舊雛形，之後比較 CodeAct 時再用。
 
+### 行為規則 AGENT.md（2026-11-27）
+
+- **`robot/AGENT.md`**：agent 的行為規則（「走回來」回哪裡、不確定就問、不要動、找東西怎麼描述、回報方式）。每句話都重讀、交給規劃模型，**改 md 不用改程式**。安全規則仍在程式（`validate()`、後端），md 只是讓模型知道。
+- 起因：「再次走到藍色水壺旁邊後 再走回來」第 2 步逾時。206 的 `/metrics` 顯示那次輸出 6295 token、78 s（正常 100～400 token）；NOOA viewer（localhost:5001 的 `/api/trace?session_id=...`）看到模型的思考內容 2.3 萬字都在糾結「走回來是回哪裡」——因為給它的資訊裡沒有「這句話開始時的位置」，最後還選了錯的位置（上一句的結束點，差 0.47 m）。
+- 修正：harness 每句話開始時記下位置（`request_start`）放進 Observation；`go_to_pose` 的座標必須是 `request_start`、`earlier_turns[i].ended_at`（5 cm 內）或操作員親口說的數字，否則執行前擋下；每一步記 `decide_s`；jsonl 記 AGENT.md 版本（`rules` 雜湊）。
+- **改完 AGENT.md 就跑檢查清單**：`uv run python -m robot.test.eval_agent_rules`（真 deepseek、假車，8 條常用指令，結果在 `runs/agent_eval/`）。第一版 8/8 通過，每步最久 5.6 s；「走到水壺再走回來」12.9 s。
+- 查模型為什麼慢：206 的 `http://172.17.5.206:8080/metrics`（最近 12 個請求的 token 數、耗時），本機 NOOA viewer 的 trace 有每次的思考內容和輸出。
+
 ## 7. 待辦
 
 1. 真車上再跑一次對著紙箱的完整 agent 測試。車子會動，Jordan 要在現場。
