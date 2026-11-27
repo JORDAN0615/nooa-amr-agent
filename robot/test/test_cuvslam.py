@@ -1,7 +1,7 @@
 """cuVSLAM 定位（收到 cuVGL 提示後）相關的測試：慢、被打斷會卡死、卡住要交給人。
 
 假 Perceptor 照真車行為：一次處理一個提示、沒有逾時；定位途中收到 set_slam_pose 就永遠卡住。
-執行：uv run python -m robot.test_cuvslam
+執行：uv run python -m robot.test.test_cuvslam
 """
 import asyncio
 

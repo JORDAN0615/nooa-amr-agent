@@ -1,6 +1,6 @@
 """「看到東西就走過去」的測試（假 Perceptor 送彩色、深度、CameraInfo、/tf_static；模型換成照劇本回答的假的）。
 
-執行：uv run python -m robot.test_object_nav
+執行：uv run python -m robot.test.test_object_nav
 """
 import asyncio
 import math

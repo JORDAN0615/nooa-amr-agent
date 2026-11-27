@@ -3,7 +3,7 @@
 重現 2026-11-27 Grounding DINO 在真車照片上的錯：分數最高的是「floor」整片地板、手臂上的白色圓筒，
 真正的水壺分數反而較低。篩選規則和深度要把錯的刷掉。
 
-執行：uv run python -m robot.test_object_detector
+執行：uv run python -m robot.test.test_object_detector
 """
 import asyncio
 import json

@@ -1,6 +1,6 @@
 """Ros2Backend 對假 rosbridge 的測試（不用 LLM、不用真機）。
 
-執行：uv run python -m robot.test_ros2_backend
+執行：uv run python -m robot.test.test_ros2_backend
 """
 import asyncio
 import math

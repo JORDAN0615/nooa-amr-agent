@@ -1,6 +1,6 @@
 """Agent 接手重新定位的測試（假 Perceptor；模型換成照劇本回答的假決策者，不用真的 LLM、不用真車）。
 
-執行：uv run python -m robot.test_recovery_agent
+執行：uv run python -m robot.test.test_recovery_agent
 """
 import asyncio
 import math

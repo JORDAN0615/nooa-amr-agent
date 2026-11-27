@@ -1,6 +1,6 @@
 """自動重新定位的測試（假 Perceptor，不用 LLM、不用真車）。
 
-執行：uv run python -m robot.test_relocalization
+執行：uv run python -m robot.test.test_relocalization
 """
 import asyncio
 import math

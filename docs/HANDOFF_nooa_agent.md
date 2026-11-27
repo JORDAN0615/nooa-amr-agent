@@ -57,7 +57,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 | `object_nav.py` | **看到東西就走過去**：`ObjectLocator`（模型框物體）→ `Ros2Backend.capture_rgbd()`（彩色＋深度＋CameraInfo＋拍照當下位置，動了就不算）→ 彩色框換算到深度圖（內參不同、左右差 2.4 cm）→ `geometry.py` 算 map 座標 → 檢查（看得到、有深度、0.4–5 m、離地高度合理、在範圍內）→ `navigate_pose`。每次在 `runs/object_images/` 留照片、框和 JSON |
 | `geometry.py` | 像素＋深度 → 相機 → 車子 → map → 停車點（純數學） |
 | `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機（彩色、深度、CameraInfo、`/tf_static`） |
-| `test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
 
 ## 4. 定位修復怎麼運作
 

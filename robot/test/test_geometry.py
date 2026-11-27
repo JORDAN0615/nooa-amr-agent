@@ -1,6 +1,6 @@
 """geometry.py 的單元測試（純數學，不用 ROS、不用 LLM）。
 
-執行：uv run python -m robot.test_geometry
+執行：uv run python -m robot.test.test_geometry
 """
 import math
 

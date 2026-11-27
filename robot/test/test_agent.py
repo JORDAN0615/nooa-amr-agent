@@ -1,6 +1,6 @@
 """操作員 agent 的測試：假 Perceptor + 假偵測服務 + 照劇本回答的規劃器（不用 LLM、不用真車）。
 
-執行：uv run python -m robot.test_agent
+執行：uv run python -m robot.test.test_agent
 """
 import asyncio
 import json

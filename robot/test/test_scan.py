@@ -1,6 +1,6 @@
 """擺頭重新定位的測試（假 Perceptor，不用真的 LLM、不用真車）。
 
-執行：uv run python -m robot.test_scan
+執行：uv run python -m robot.test.test_scan
 """
 import asyncio
 import math
