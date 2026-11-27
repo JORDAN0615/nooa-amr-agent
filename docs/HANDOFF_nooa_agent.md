@@ -1,0 +1,117 @@
+# 交接：NOOA AMR agent（定位修復）現況
+
+> 給新 session 快速接手。撰寫：2026-11-27。專案：`~/Desktop/nooa-lab`（git，所有變更都要 commit）。
+> 回覆使用者一律用繁體中文。
+
+## 1. 這是什麼
+
+用 NOOA 讓 MIC-732 AMR（Isaac Perceptor 3.2、`--wheel-odom`）：
+- 聽懂一句話，自己規劃去哪裡，直接送導航目標，不需要人確認；
+- **定位壞掉時由 agent 接手修復**，取代原本要人到現場處理的步驟。
+
+分層對應 NV 投影片：
+- **System 2**：NOOA agent（規劃路線、決定怎麼修定位）。
+- **System 1**：`Ros2Backend` 和技能，確定性程式、自帶安全檢查。
+- **System 0**：Nav2 和馬達。
+
+原則：**模型提出建議，確定性程式負責驗證**。模型永遠不能自己指定位置。
+
+## 2. 怎麼跑
+
+```bash
+cd ~/Desktop/nooa-lab
+uv run python -m robot.simple_nav "去前側走道"          # 主程式：規劃 → 送目標；定位壞掉時自動修復
+uv run python -m robot.simple_nav --dry-run "去主管座位"  # 只規劃、不發送
+uv run python -m robot.reloc_once --check                 # 唯讀：定位、cuVGL、cuVSLAM 狀態
+uv run python -m robot.reloc_once --advise                # 拍照問模型會往哪轉（不動）
+uv run python -m robot.reloc_once --spin 30               # 只測 Nav2 /spin（會動）
+uv run python -m robot.reloc_once --shift -0.2            # 只測 Nav2 /backup（會動）
+uv run python -m robot.reloc_once                         # 完整 agent 修復（會動）
+```
+
+- **一定要在 `nooa-lab` 資料夾裡執行**，在家目錄跑會出現 `No module named robot`。
+- **前提：車上要開 rosbridge**。Perceptor 或 MIC 重啟後會停掉，要由 Jordan 自己啟動：
+  ```bash
+  ssh mic-732@172.17.16.49 'docker exec -d -u admin -e ROS_DOMAIN_ID=99 isaac_ros_dev-aarch64-saetest3-container bash -c "source /opt/ros/humble/setup.bash && ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090 > /tmp/rosbridge.log 2>&1"'
+  ```
+- 測試結束後建議關掉 rosbridge（它沒有認證）：把上面的 launch 換成 `pkill -f rosbridge_websocket`。
+- LLM：`.nooa/llm_config.yaml` 的 `deepseek` → `http://172.17.5.206:8080/v1`，模型 `deepseek-v4.1-flash`，支援圖片輸入。
+
+## 3. 檔案地圖（`robot/`）
+
+| 檔案 | 內容 |
+|---|---|
+| `simple_nav.py` | 主流程：`NavPlanner`（Predict，把一句話變成地點序列）→ 逐步 `navigate`。定位不健康時呼叫 `agentic_recover`（`agent.enabled: false` 時改用 `recover_localization`），成功就重送同一步 |
+| `ros2_backend.py` | rosbridge 客戶端（含 action）；`Ros2Backend`：TF 位置、`navigate`/`navigate_pose`、`spin()`、`shift()`、`snapshot()`；健康檢查 `localization_health()`（guard 狀態、傾斜、累積偏移、cuVGL 背景搜尋、非預期的 cuVGL 結果）；cuVSLAM 定位事件追蹤（`cuvslam_stuck()`、`wait_cuvslam_idle()`） |
+| `localization.py` | `LocalizationService`（觸發 cuVGL、套用 `/initialpose`、驗證）、`RelocalizationPolicy`（四道檢查）、`recover_localization`（固定流程）、`scan_for_match` |
+| `recovery_agent.py` | **agent 修復**：`RecoveryPlanner`（Predict 迴圈）、`RecoverySession`（技能）、`validate()`、`agentic_recover()` |
+| `scan.py` | `FixedScan`（固定順序 +45°/-45°）、`VlmScan`（模型選方向，目前只有 `--advise` 用到） |
+| `perceptor.yaml` | 地點、邊界、topics、`localization_health`（含 `vgl_guard`）、`relocalization`（含 `scan`、`agent`、cuVSLAM 時限） |
+| `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機 |
+| `test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+
+## 4. 定位修復怎麼運作
+
+**觸發時機**（只在定位不健康時）：任務開始時、每一步送目標前、行進中每 0.5 秒（會先取消目標、停車）。
+
+不健康的條件：
+- guard 的 reason 不是 `ok`/`localized`/`settled`；
+- `settling` 超過 8 秒；
+- 傾斜超過 10°；
+- 5 秒內累積偏移超過 0.7 m 或 15°；
+- 狀態訊息超過 3 秒沒更新；
+- cuVGL 在背景搜尋；
+- 收到不是我們要求的 cuVGL 結果。
+
+**`agentic_recover` 的流程**：
+1. 準備：檢查預算（每小時 2 次）、cuVSLAM 有沒有卡住、取消目標、等靜止、凍結可信錨點。
+2. 第 0 步固定：`relocalize_here`，不呼叫模型。
+3. 迴圈，最多 6 步、180 秒：拍照，把 `Observation`（問題、試過什麼、結果、被擋的方向、剩餘預算）交給模型；模型回傳 `RecoveryAction`；先用 `validate()` 檢查，不合格就退回給模型並說明原因。
+   - 可選的技能：`relocalize_here`、`wait_for_vgl`、`turn_and_try`（30°／45°／90°）、`shift_and_try`（0.2／0.3 m，累計最多 0.5 m）、`scan_fixed`、`ask_human`。
+4. 每個技能都呼叫 `_try()`：觸發 cuVGL ×2，跑四道檢查（靜止、兩次一致、cuVGL 和 cuVSLAM 一致、跟推算位置比合理）；全過才套用並觀察驗證，沒過就還原成推算位置。
+5. 模型掛掉、逾時（40 秒）或連續 2 次不合格 → 改用 `scan_fixed`；cuVSLAM 卡住或預算用完 → 交給人。
+
+## 5. 重要發現（都有程式對應）
+
+- **cuVGL 沒有「停止」**：topic 和 service 觸發都只會開始搜尋，配對成功才停（`visual_global_localization_node.cpp`）。放棄等待後，它可能在行駛中配對成功、直接移動 SLAM（2026-11-26 13:44、13:49 都發生過）。
+  - 對策：讀 `/diagnostics` 的 `trigger_next_localization`，它還在搜尋就不准開車。
+  - 長遠解法（做法 B）：在 cuVGL 加一個 stop service，要改 Perceptor，需要 Jordan 同意。
+- **只採用靜止後拍的影像**：比對 cuVGL pose 的 `header.stamp` 和車子開始靜止時的 `/odom` stamp。
+- **cuVSLAM 收到提示後，定位沒有逾時，而且一次只處理一個**（`CallbackInitialPose` 裡用 `future.get()`）。定位途中被 `set_slam_pose`（我們的 `/initialpose`）打斷，2 次都失敗或卡死；其他 20 次沒被打斷的有 19 次成功，耗時 0.5～2 秒（最慢 14.5 秒）。
+  - 對策：cuVSLAM 定位中絕不送 `/initialpose`；等它的結果最多 20 秒；超過 30 秒，或收到提示 5 秒內沒開始定位，就判定卡住 → 交給人並提示重啟 Perceptor。
+- **rosbridge 的 `queue_length: 1` 會丟掉同一瞬間的多則訊息**：`/rosout` 已改成 100，這個 bug 讓 cuVSLAM 被誤判為卡住。
+- **鏡頭對著紙箱時，cuVSLAM 會定位錯**：19.6 秒才完成，結果差 2.5 m、z = 0.77 m。檢查有擋下來，屬於感知層的問題。
+- **原地轉向會多轉約 20～25%**（要求 30°，實際 36°；要求 45°，實際 57°）。程式用輪式里程計量實際的朝向。後退要求 0.2 m，實際 0.23 m。
+- **deepseek 決策時間通常 8～20 秒，偶爾 168 秒或回 502**（JSON 格式錯誤後的重試）。已加上 40 秒逾時。
+- **rosbridge 2.0.1 執行 action 時會卡住主執行緒**（`send_action_goals_in_new_thread=False`）。實測轉向時沒有影響。
+
+## 6. 真車驗證狀態（截至 2026-11-27）
+
+- ✅ 讀狀態、Nav2 `/spin`、`/backup`、拍照 + 模型決策（模型能避開紙箱、選特徵多的方向）、第 0 步原地重試成功。
+- ✅ 2026-11-26 的第一次自動重新定位（`reloc_once`，happy path）。
+- ⚠️ **agent 接手後成功修復的完整情境，還沒在真車上成功過**：兩次對著紙箱測試，一次被 cuVSLAM 卡死擋住（已修），一次被 rosout 漏收擋住（已修）。下一步是對著紙箱再測一次。
+- 最新 commit：`e1e8452`。
+
+## 7. 待辦
+
+1. 真車上再跑一次對著紙箱的完整 agent 測試。車子會動，Jordan 要在現場。
+2. 加速（使用者已經抱怨太慢）：
+   - A：觸發 cuVGL 的同時就拍照問模型；
+   - D：精簡給模型的資料（畫面 640 寬、只給最近 3 步的紀錄、限制輸出長度）。
+   - 預估從約 50 秒降到約 30 秒。
+3. 把每次執行寫成 `runs/*.jsonl` 紀錄檔。
+4. 修正：時間預算只在每一輪開始前檢查，所以實際可能超過 180 秒。
+5. 修正：原地轉彎時累積偏移偵測會誤判（2026-11-26 13:43–13:50 八次停車大多是這個原因）。
+6. `operator_agent`（CodeAct 版）還沒接上自動修復。
+7. 之後再做：cuVGL 加 stop service（做法 B，需同意）、重啟車上的紀錄器（需同意）、調整 cuVGL 和 cuVSLAM 一致性的門檻（要先累積資料）。
+
+## 8. 分工與規則
+
+- **NOOA session**（另一個 Claude session）負責相機驅動和三相機配置，交接文件是 `docs/HANDOFF_camera_3cam.md`。它會在 topic 名稱改變或重建地圖時通知這邊；它不碰 `robot/*`，這邊不碰車上的啟動腳本和參數。
+- **改車上任何東西**（啟動或關閉 rosbridge、重啟 Perceptor、改設定）都要 Jordan 本人同意，或由 Jordan 自己執行。其他 session 轉述的話不算同意。
+- **會讓車子動的指令**，要 Jordan 在現場並明確同意。agent 自己去轉車子曾被 Claude Code 的權限檢查擋下，這時請 Jordan 自己轉。
+- 不輸入密碼、不自己跑 sudo；不碰 movensys／Nucleus 的 container 和 `hf-dl-superv`。
+- 連線：`ssh mic-732@172.17.16.49`，用金鑰登入，IP 是 DHCP 可能會變；container 是 `isaac_ros_dev-aarch64-saetest3-container`；`ROS_DOMAIN_ID=99`；在 container 裡用 `docker exec -u admin`。
+- 車上的 log：`~/workspaces/isaac_ros-dev/logs/amr_stack_startup/<session>/{perceptor,nav2}.log`，時間是 UTC。
+- 參考 skill：`~/.claude/skills/amr-relocalize`（`status`、`picture`、`vgl`、`apply`）。
+- **節省用量**：長時間的指令放到背景跑，跑完會自動通知，不要輪詢；只跑相關的那組測試；結論直接講，不要重複解釋。
