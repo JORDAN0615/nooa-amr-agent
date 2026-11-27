@@ -122,7 +122,12 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
   ```
   sky 是共用機器（GPU 常被別人用到 75～95%），只碰 `~/nooa_detect/`。
 - **`capture_rgbd` 現在也存深度**（`*_depth.bin` + `*_rgbd.json`），`object_nav.load_capture()` 讀回來可以離線重跑。今天那兩張沒有深度，之後的都有。
-- **搬到 AMR**：同一個 `detect_server.py` 跑在 Perceptor image 另開的 container（不動 Perceptor container），`detector.url` 改成車子；要在 Orin 上量延遲和 cuVSLAM 有沒有受影響。NanoOWL 在 Jetson 上可以直接用它自己的 build 指令（有 trtexec）；若要再試，用 patch16 版本對小東西比較好。每一步要 Jordan 本人同意。
+- **已搬到 AMR（2026-11-27）**：獨立 container `nooa-detector`（用 Perceptor 的 image `isaac_ros_dev-aarch64-saetest3`，GPU、host network；**沒碰 Perceptor container**）。套件裝在車上 `~/nooa_detect/pylib`（transformers 4.57.3、tokenizers 0.22.1、huggingface_hub 0.36.2，torch 用 image 內建 2.5），模型快取在 `~/nooa_detect/hf`。實測 Orin 每張約 1.2 s（第一次 3.3 s），框跟 sky 一樣；連跑 12 張 cuVSLAM「影格間隔過大」警告沒有增加。container 是 `--restart no`，車子重開後要重啟（需 Jordan 同意）：
+  ```bash
+  ssh mic-732@172.17.16.49 'docker start nooa-detector && docker exec -d nooa-detector bash -c "MODEL=IDEA-Research/grounding-dino-tiny PORT=8095 python3 detect_server.py > /work/detect_server.log 2>&1"'
+  ```
+  移除：`docker rm -f nooa-detector && rm -rf ~/nooa_detect`。之後可以試 fp16 或 TensorRT 加速。
+- **原本的計畫（搬到 AMR）**：同一個 `detect_server.py` 跑在 Perceptor image 另開的 container（不動 Perceptor container），`detector.url` 改成車子；要在 Orin 上量延遲和 cuVSLAM 有沒有受影響。NanoOWL 在 Jetson 上可以直接用它自己的 build 指令（有 trtexec）；若要再試，用 patch16 版本對小東西比較好。每一步要 Jordan 本人同意。
 - **連續跟隨（之後）**：要做成車上的 ROS 2 node（偵測 → 追蹤 → 用影像時間戳查 TF → 平滑 → Nav2 跟隨模式的目標更新），不能從 Mac 經 WiFi 做。
 
 ## 7. 待辦

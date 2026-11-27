@@ -192,7 +192,7 @@ object_nav:
   # 框物體用偵測模型（detector/detect_server.py，Grounding DINO）。關掉或連不到網址時改回只用 VLM。
   detector:
     enabled: true
-    url: http://172.17.5.205:8095   # sky（GPU 伺服器）；之後搬到 AMR 上只改這裡
+    url: http://172.17.16.49:8095   # AMR 上的 nooa-detector container（約 1.2 s／張）；備用：sky http://172.17.5.205:8095（約 0.25 s）
     threshold: 0.25
     timeout_s: 10
     max_area_frac: 0.4               # 框超過畫面 40% 就不是我們要找的東西（例如「floor」）
