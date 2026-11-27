@@ -53,7 +53,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 | `object_nav.py` | **看到東西就走過去**：`ObjectLocator`（模型框物體）→ `Ros2Backend.capture_rgbd()`（彩色＋深度＋CameraInfo＋拍照當下位置，動了就不算）→ 彩色框換算到深度圖（內參不同、左右差 2.4 cm）→ `geometry.py` 算 map 座標 → 檢查（看得到、有深度、0.4–5 m、離地高度合理、在範圍內）→ `navigate_pose`。每次在 `runs/object_images/` 留照片、框和 JSON |
 | `geometry.py` | 像素＋深度 → 相機 → 車子 → map → 停車點（純數學） |
 | `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機（彩色、深度、CameraInfo、`/tf_static`） |
-| `test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+| `test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
 
 ## 4. 定位修復怎麼運作
 
@@ -103,6 +103,27 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 - ⚠️ **還沒在真車上跑過**。第一次先用不加 `--go` 的版本，看 `runs/object_images/*_box.jpg` 和 JSON 的座標對不對，再加 `--go`。
 - 真車上待確認：深度圖 encoding（程式支援 16UC1／32FC1）、經 WiFi 抓一張深度圖要多久（`capture_timeout_s: 8`）、`/tf_static` 有沒有相機 frame（沒有就用 `camera.color_mount`／`depth_mount`）。
 - 目前只看前鏡頭當下的畫面；看不到就直接回報，不會自己轉頭找。
+
+### 框物體改用偵測模型（2026-11-27）
+
+- **原因**：deepseek 直接回答框座標很不準（真車照片：遠處水壺框到下方 80 px 的地板，近的回答找不到）。
+- **現在**：`object_nav.detector.enabled: true` → `DetectorLocator`：sky（172.17.5.205:8095）上的 Grounding DINO tiny 服務（`detector/detect_server.py`）列候選框 → 丟掉標籤不對、框太大、沒深度、距離／高度不合理、說「地上的」卻離地 > 0.5 m 的 → 剩一個直接用，剩多個才請 VLM（`CandidatePicker`）看編號圖挑。英文描述自己拆位置詞（不給 DINO，否則它會框整片地板）；中文才花一次模型呼叫翻譯。偵測服務連不到 → 清楚的錯誤；把 `enabled` 關掉就回到只用 VLM。
+- **兩張真車照片的比較**（`vlm_test/dino_eval.py`、`vlm_test/nanoowl_eval.py`，結果圖在 `runs/object_images/*_dino.jpg`）：
+
+  | | 近的水壺 | 遠的水壺（十幾 px） | 每張 |
+  |---|---|---|---|
+  | deepseek | 說找不到 | 框到地板 | 8～20 s |
+  | Grounding DINO tiny/base | 每次都框到，差 1～2 px | 6 次中 5 次框到；但分數最高的常是地板或手臂白色圓筒 → 靠篩選 | 0.13～0.2 s（sky，共用 GPU） |
+  | NanoOWL（OWL-ViT B/32 + TensorRT） | 框到但分數 0.025（幾乎是雜訊） | 沒框到 | 4～11 ms |
+
+- **sky 上的東西**：`~/nooa_detect/`（獨立 uv venv：torch 2.11 cu130、transformers 4.57、TensorRT 10.15、NanoOWL、torch2trt）。DINO 服務用 `nohup` 跑在 GPU 0，log 在 `~/nooa_detect/detect_server.log`；sky 重開後要重啟：
+  ```bash
+  ssh sky 'cd ~/nooa_detect && MODEL=IDEA-Research/grounding-dino-tiny PORT=8095 CUDA_VISIBLE_DEVICES=0 nohup .venv/bin/python detect_server.py > detect_server.log 2>&1 &'
+  ```
+  sky 是共用機器（GPU 常被別人用到 75～95%），只碰 `~/nooa_detect/`。
+- **`capture_rgbd` 現在也存深度**（`*_depth.bin` + `*_rgbd.json`），`object_nav.load_capture()` 讀回來可以離線重跑。今天那兩張沒有深度，之後的都有。
+- **搬到 AMR**：同一個 `detect_server.py` 跑在 Perceptor image 另開的 container（不動 Perceptor container），`detector.url` 改成車子；要在 Orin 上量延遲和 cuVSLAM 有沒有受影響。NanoOWL 在 Jetson 上可以直接用它自己的 build 指令（有 trtexec）；若要再試，用 patch16 版本對小東西比較好。每一步要 Jordan 本人同意。
+- **連續跟隨（之後）**：要做成車上的 ROS 2 node（偵測 → 追蹤 → 用影像時間戳查 TF → 平滑 → Nav2 跟隨模式的目標更新），不能從 Mac 經 WiFi 做。
 
 ## 7. 待辦
 

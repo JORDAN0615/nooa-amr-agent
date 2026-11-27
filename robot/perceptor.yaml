@@ -189,6 +189,15 @@ object_nav:
   locate_timeout_s: 60
   capture_timeout_s: 8      # 深度圖沒壓縮約 1.8 MB，WiFi 上要幾秒
   image_dir: runs/object_images
+  # 框物體用偵測模型（detector/detect_server.py，Grounding DINO）。關掉或連不到網址時改回只用 VLM。
+  detector:
+    enabled: true
+    url: http://172.17.5.205:8095   # sky（GPU 伺服器）；之後搬到 AMR 上只改這裡
+    threshold: 0.25
+    timeout_s: 10
+    max_area_frac: 0.4               # 框超過畫面 40% 就不是我們要找的東西（例如「floor」）
+    floor_max_height_m: 0.5          # 說「地上的」時，物體表面中心離地最多多高
+    pick_timeout_s: 40               # 剩好幾個候選時，VLM 挑一個最多等多久（逾時用分數最高的）
 
 # Nav2 behavior server 的 action（之後做「小幅微調」nudge 工具用）：✔ 都在
 #   /spin  /drive_on_heading  /backup  /wait

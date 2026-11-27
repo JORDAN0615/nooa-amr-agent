@@ -26,7 +26,7 @@ from nooa.strategies import PredictStrategy
 from nooa.unifiedllm import get_llm_client
 
 from robot.backend import RobotError
-from robot.object_nav import LlmLocator, go_to_object
+from robot.object_nav import go_to_object, make_locator
 from robot.localization import LocalizationService, RelocalizationPolicy, recover_localization
 from robot.ros2_backend import Ros2Backend
 from robot.recovery_agent import LlmDecider, agentic_recover
@@ -156,7 +156,7 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
                             print(f"  第 {i} 步 找「{s.object}」：要等走到前一步才能拍照，dry-run 不算")
                             continue
                         try:                       # 車子不動：只拍照、算座標
-                            fix = await go_to_object(robot, LlmLocator(llm), s.object, go=False)
+                            fix = await go_to_object(robot, make_locator(robot.cfg, llm), s.object, go=False)
                             g = fix.goal
                             print(f"  第 {i} 步 {s.object}: x={g.x:.2f}, y={g.y:.2f}, yaw={g.yaw_deg:.0f}°")
                         except RobotError as e:
@@ -175,7 +175,7 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
             #    唯一例外：因為定位不健康而停車時，自動重新定位成功後重試同一步（每步最多一次）。
             async def run_step(s) -> None:
                 if s.object:
-                    await go_to_object(robot, LlmLocator(llm), s.object)
+                    await go_to_object(robot, make_locator(robot.cfg, llm), s.object)
                 elif s.place:
                     await robot.navigate(s.place)
                 elif s.x is not None and s.y is not None:

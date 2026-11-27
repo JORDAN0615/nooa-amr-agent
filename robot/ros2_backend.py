@@ -888,6 +888,11 @@ class Ros2Backend:
         w, h = depth["width"], depth["height"]
         if len(arr) < w * h:
             raise RobotError(f"Depth image is truncated ({len(arr)} of {w * h} pixels).")
+        # 深度和相機參數也存下來：之後可以不用車子、離線重跑框和換算（robot.object_nav.load_capture）
+        (out / f"{stamp}_depth.bin").write_bytes(arr.tobytes())
+        (out / f"{stamp}_rgbd.json").write_text(json.dumps({
+            "color": color_path.name, "depth": f"{stamp}_depth.bin", "typecode": arr.typecode, "width": w,
+            "height": h, "scale": scale, "color_info": cinfo, "depth_info": dinfo, "robot": p1}))
         return {"color_path": color_path, "depth": {"data": arr, "width": w, "height": h, "scale": scale},
                 "color_info": cinfo, "depth_info": dinfo, "robot": p1}
 

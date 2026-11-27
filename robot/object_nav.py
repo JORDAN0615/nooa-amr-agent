@@ -5,7 +5,12 @@
     uv run python -m robot.object_nav --url ws://127.0.0.1:9090 --go "red box"   # 假 Perceptor
 
 分層（跟 recovery_agent 一樣：模型提出，確定性程式驗證）：
-  System 2  ObjectLocator（NOOA Predict）：看彩色畫面，回答物體的框（像素）或「看不到」。
+  框物體（兩種，設定檔 object_nav.detector.enabled 選）：
+    偵測模型（預設）：Grounding DINO 服務（detector/detect_server.py）列出所有候選框 → 這裡用規則和深度
+      篩掉不合理的（標籤不對、框太大、沒深度、太遠、說「地上的」卻離地太高）→ 剩一個就用；
+      剩好幾個才請 VLM（CandidatePicker）看編號圖挑一個。VLM 框座標很不準（2026-11-27 框到旁邊 80 px
+      的地板），DINO 框得準（差 1～2 px）但不知道要哪一個，所以分工。
+    只用 VLM：ObjectLocator（NOOA Predict）直接回答框，偵測服務連不到時的備用。
   System 1  這裡的確定性程式：
               ① 車子停著時拍一組彩色、深度、CameraInfo，並記下拍照當下的位置（前後比對，動了就不算）
               ② 框 → 深度圖上的對應區域（兩個鏡頭內參不同、左右差 2.4 cm，要換算）→ 框中央深度的中位數
@@ -20,10 +25,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import math
 import os
+import re
 import sys
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,7 +49,9 @@ from robot.geometry import (CameraIntrinsics, CameraMount, Pose2D, base_pose_to_
 
 DEFAULTS = {"standoff_m": 0.6, "min_range_m": 0.4, "max_range_m": 5.0, "min_height_m": -0.3,
             "max_height_m": 2.5, "min_box_px": 8, "locate_timeout_s": 60, "capture_timeout_s": 8,
-            "image_dir": "runs/object_images"}
+            "image_dir": "runs/object_images",
+            "detector": {"enabled": False, "url": "", "threshold": 0.25, "timeout_s": 10, "max_area_frac": 0.4,
+                         "floor_max_height_m": 0.5, "pick_timeout_s": 40}}
 
 
 # ── System 2：在畫面上找東西 ─────────────────────────────────────
@@ -69,6 +79,169 @@ class LlmLocator:
 
     async def locate(self, image_path: Path, target: str, width: int, height: int) -> Target:
         return await ObjectLocator(llm=self.llm).locate(Image.from_file(str(image_path)), target, width, height)
+
+
+# ── 偵測模型 + 挑選 ──────────────────────────────────────────────
+class ParsedQuery(BaseModel):
+    noun: str = Field(description="Short English noun phrase for an object detector, with color or other "
+                                  "visual attributes but WITHOUT location words, e.g. 'blue water bottle'.")
+    on_floor: bool = Field(description="True if the request says the object is on the floor / ground.")
+
+
+class QueryParser(Agent):
+    """You turn an operator's description of an object into a query for an object detector."""
+
+    @strategy(PredictStrategy())
+    async def parse(self, request: str) -> ParsedQuery:
+        """`request` may be in Chinese or English (e.g. '地上的藍色水壺'). Return the English noun phrase and
+        whether it must be on the floor."""
+        ...
+
+
+_FLOOR = re.compile(r"\b(?:that is |which is |lying |standing )?(?:on|at) the (?:floor|ground)\b", re.I)
+
+
+async def parse_query(text: str, llm) -> ParsedQuery:
+    """英文就自己拆（不用花一次模型呼叫）；有中文才問模型翻譯。位置詞不能給 DINO：
+    'water bottle on the floor' 會讓它把整片地板也框出來，而且分數最高。"""
+    if text.isascii():
+        on_floor = bool(_FLOOR.search(text))
+        noun = _FLOOR.sub("", text).strip(" .,")
+        return ParsedQuery(noun=noun or text, on_floor=on_floor)
+    if llm is None:
+        raise RobotError(f"Describe the object in English for the detector (got {text!r}).")
+    return await QueryParser(llm=llm).parse(text)
+
+
+class Pick(BaseModel):
+    index: int | None = Field(description="Number of the box that is the requested object, or null if none is.")
+    reason: str
+
+
+class CandidatePicker(Agent):
+    """You choose which detected object a robot operator means."""
+
+    @strategy(PredictStrategy())
+    async def pick(self, image: Image, request: str, candidates: list[dict]) -> Pick:
+        """`image` is the robot's front camera with numbered boxes drawn on it. `candidates` lists each box's
+        number, detector label and score, distance from the robot and height above the floor (meters).
+        Return the number of the box that best matches `request`, or null if none of them is it."""
+        ...
+
+
+def _post_json(url: str, obj: dict, timeout: float) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(obj).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+class DetectorLocator:
+    """偵測服務列候選框 → 規則 + 深度篩選 → 還剩多個才請 VLM 挑。"""
+
+    def __init__(self, url: str, llm=None):
+        self.url, self.llm = url.rstrip("/"), llm
+        self.last: dict = {}                       # 最近一次的候選與篩選理由（存檔用）
+
+    async def detect(self, image_path: Path, noun: str, threshold: float, timeout: float) -> dict:
+        body = {"image_b64": base64.b64encode(Path(image_path).read_bytes()).decode(), "query": noun,
+                "threshold": threshold}
+        try:
+            return await asyncio.to_thread(_post_json, self.url + "/detect", body, timeout)
+        except Exception as e:
+            raise RobotError(f"Object detector at {self.url} did not answer ({e!r}).") from e
+
+    async def pick(self, image_path: Path, request: str, cands: list[dict], timeout: float) -> int | None:
+        """回傳 cands 的索引；沒有模型、模型掛掉或逾時就回傳分數最高的（cands 已依分數排序）。"""
+        if self.llm is None:
+            return 0
+        drawn = Path(image_path).with_name(Path(image_path).stem + "_cands.jpg")
+        try:
+            from PIL import Image as PImage, ImageDraw
+            im = PImage.open(image_path).convert("RGB")
+            d = ImageDraw.Draw(im)
+            for i, c in enumerate(cands, 1):
+                d.rectangle([round(v) for v in c["box"]], outline=(255, 0, 0), width=3)
+                d.text((c["box"][0] + 3, max(0, c["box"][1] - 14)), str(i), fill=(255, 0, 0))
+            im.save(drawn)
+            info = [{"number": i, "label": c["label"], "score": c["score"], "distance_m": c["distance_m"],
+                     "height_m": c["height_m"]} for i, c in enumerate(cands, 1)]
+            p = await asyncio.wait_for(CandidatePicker(llm=self.llm).pick(Image.from_file(str(drawn)), request, info),
+                                       timeout)
+        except Exception as e:
+            self.last["pick"] = f"picker failed ({e!r}); using the highest score"
+            return 0
+        self.last["pick"] = p.model_dump()
+        if p.index is None:
+            return None
+        if not 1 <= p.index <= len(cands):
+            self.last["pick"]["note"] = "index out of range; using the highest score"
+            return 0
+        return p.index - 1
+
+    async def find(self, cap: dict, target: str, backend, cfg: dict, log=print) -> "ObjectFix":
+        dc = {**DEFAULTS["detector"], **cfg.get("detector", {})}
+        q = await parse_query(target, self.llm)
+        resp = await self.detect(cap["color_path"], q.noun, dc["threshold"], dc["timeout_s"])
+        log(f"[object] 偵測「{q.noun}」{'（地上）' if q.on_floor else ''}：{len(resp['boxes'])} 個框（{resp.get('ms')} ms）")
+        words = set(q.noun.lower().split())
+        area = resp["width"] * resp["height"]
+        kept, rejected = [], []
+        for b in resp["boxes"]:
+            x1, y1, x2, y2 = b["box"]
+            why = None
+            if not words & set(str(b["label"]).lower().split()):
+                why = f"label '{b['label']}' is not the object"
+            elif (x2 - x1) * (y2 - y1) > dc["max_area_frac"] * area:
+                why = "box covers too much of the image"
+            else:
+                try:
+                    fix = locate_in_map(cap, target, Target(found=True, bbox=b["box"], reason=b["label"]),
+                                        backend, cfg)
+                except RobotError as e:
+                    why = str(e)
+                else:
+                    if q.on_floor and fix.object_base[2] > dc["floor_max_height_m"]:
+                        why = f"{fix.object_base[2]:.2f} m above the floor, but it should be on the floor"
+            if why:
+                rejected.append({**b, "why": why})
+            else:
+                kept.append({**b, "fix": fix, "distance_m": round(math.hypot(*fix.object_base[:2]), 2),
+                             "height_m": round(fix.object_base[2], 2)})
+        for r in rejected:
+            log(f"[object]   ✗ {r['label']} {[round(v) for v in r['box']]} {r['score']}: {r['why']}")
+        self.last = {"query": q.model_dump(), "kept": [{k: v for k, v in c.items() if k != "fix"} for c in kept],
+                     "rejected": rejected}
+        if not kept:
+            raise RobotError(f"Cannot find '{target}' ({q.noun}) in the front camera: "
+                             + ("; ".join(f"{r['label']}: {r['why']}" for r in rejected) or "nothing detected"))
+        i = 0 if len(kept) == 1 else await self.pick(cap["color_path"], target, kept, dc["pick_timeout_s"])
+        if i is None:
+            raise RobotError(f"None of the {len(kept)} detected candidates is '{target}': "
+                             f"{self.last['pick'].get('reason')}")
+        c = kept[i]
+        log(f"[object]   ✓ 選 {c['label']} {[round(v) for v in c['box']]} {c['score']}，"
+            f"{c['distance_m']} m、離地 {c['height_m']} m" + (f"（{len(kept)} 個候選，VLM 挑）" if len(kept) > 1 else ""))
+        fix = c["fix"]
+        fix.reason = f"detector {c['label']} {c['score']}" + (f"; picked: {self.last['pick']}" if len(kept) > 1 else "")
+        return fix
+
+
+def load_capture(meta_path: str | Path) -> dict:
+    """讀回 capture_rgbd 存的一組（*_rgbd.json），格式跟 capture_rgbd 的回傳值一樣，用來離線重跑。"""
+    import array
+    m = Path(meta_path)
+    meta = json.loads(m.read_text())
+    arr = array.array(meta["typecode"])
+    arr.frombytes((m.parent / meta["depth"]).read_bytes())
+    return {"color_path": m.parent / meta["color"], "color_info": meta["color_info"],
+            "depth_info": meta["depth_info"], "robot": meta["robot"],
+            "depth": {"data": arr, "width": meta["width"], "height": meta["height"], "scale": meta["scale"]}}
+
+
+def make_locator(cfg: dict, llm):
+    """設定檔有開偵測服務就用它，否則只用 VLM。"""
+    dc = {**DEFAULTS["detector"], **cfg.get("object_nav", {}).get("detector", {})}
+    return DetectorLocator(dc["url"], llm) if dc["enabled"] and dc["url"] else LlmLocator(llm)
 
 
 # ── System 1：幾何 ──────────────────────────────────────────────
@@ -182,12 +355,15 @@ def locate_in_map(cap: dict, target: str, t: Target, backend, cfg: dict) -> Obje
                      cap["color_path"], t.reason)
 
 
-def _save(fix: ObjectFix | None, cap: dict, target: str, t: Target | None, error: str | None) -> None:
+def _save(fix: ObjectFix | None, cap: dict, target: str, t: Target | None, error: str | None,
+          detector: dict | None = None) -> None:
     """每次都留下照片旁邊的 JSON（和畫好框的圖，有 Pillow 時），事後查為什麼走錯／沒走。"""
     p = Path(cap["color_path"])
     rec = fix.summary() if fix else {"target": target, "image": str(p),
                                      "model": t.model_dump() if t else None}
     rec["error"] = error
+    if detector:
+        rec["detector"] = detector
     p.with_suffix(".json").write_text(json.dumps(rec, ensure_ascii=False, indent=1))
     if not (t and t.bbox):
         return
@@ -209,18 +385,23 @@ async def go_to_object(backend, locator, target: str, go: bool = True, log=print
     log(f"[object] 拍照：{cap['color_path']}，車子在 ({cap['robot']['x']:.2f}, {cap['robot']['y']:.2f}, "
         f"{cap['robot']['yaw']:.0f}°)")
     t = fix = None
+    extra = lambda: getattr(locator, "last", None)
     try:
-        try:
-            t = await asyncio.wait_for(locator.locate(cap["color_path"], target, c["width"], c["height"]),
-                                       cfg["locate_timeout_s"])
-        except asyncio.TimeoutError as e:
-            raise RobotError(f"The model did not answer within {cfg['locate_timeout_s']} s.") from e
-        log(f"[object] 模型：found={t.found} bbox={t.bbox}（{t.reason}）")
-        fix = locate_in_map(cap, target, t, backend, cfg)
+        if hasattr(locator, "find"):                      # 偵測模型 + 篩選 + 挑選
+            fix = await locator.find(cap, target, backend, cfg, log)
+            t = Target(found=True, bbox=list(fix.bbox), reason=fix.reason)
+        else:                                             # 只用 VLM 框
+            try:
+                t = await asyncio.wait_for(locator.locate(cap["color_path"], target, c["width"], c["height"]),
+                                           cfg["locate_timeout_s"])
+            except asyncio.TimeoutError as e:
+                raise RobotError(f"The model did not answer within {cfg['locate_timeout_s']} s.") from e
+            log(f"[object] 模型：found={t.found} bbox={t.bbox}（{t.reason}）")
+            fix = locate_in_map(cap, target, t, backend, cfg)
     except RobotError as e:
-        _save(None, cap, target, t, str(e))
+        _save(None, cap, target, t, str(e), extra())
         raise
-    _save(fix, cap, target, t, None)
+    _save(fix, cap, target, t, None, extra())
     s = fix.summary()
     log(f"[object] {target}：深度 {s['depth_m']} m，車子座標 {s['object_base']}，map {s['object_map']}；"
         f"停車點 {s['goal']}")
@@ -243,7 +424,7 @@ async def main(target: str, url: str | None, go: bool) -> None:
             await robot.start_nvblox()
             await asyncio.sleep(1.2)
             try:
-                fix = await go_to_object(robot, LlmLocator(llm), target, go=go)
+                fix = await go_to_object(robot, make_locator(robot.cfg, llm), target, go=go)
             except RobotError as e:
                 print("❌", e)
                 return
