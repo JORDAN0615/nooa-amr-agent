@@ -93,7 +93,7 @@ class LocalizationService:
     async def start(self) -> None:
         if not self.be.vgl_guard.get("enabled"):   # 有開 vgl_guard 時，backend 已經在追蹤 cuVSLAM 的定位事件
             self.ros.on_message("/rosout", self.be._on_rosout)
-        await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log")
+        await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log", queue_length=100)
         self.ros.on_message(self.t["vgl_pose"], lambda m: self._vgl.append((time.monotonic(), m)))
         await self.ros.subscribe(self.t["vgl_pose"], "geometry_msgs/msg/PoseWithCovarianceStamped")
         self.ros.on_message(self.t["wheel_odom"], lambda m: setattr(self, "_odom", m))

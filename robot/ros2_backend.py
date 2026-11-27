@@ -116,11 +116,13 @@ class RosbridgeClient:
             await asyncio.sleep(0.2)   # 讓訂閱端有時間配對，避免第一則訊息掉掉
         await self._send({"op": "publish", "topic": topic, "msg": msg})
 
-    async def subscribe(self, topic: str, msg_type: str, throttle_ms: int = 0) -> None:
+    async def subscribe(self, topic: str, msg_type: str, throttle_ms: int = 0, queue_length: int = 1) -> None:
+        """queue_length=1：rosbridge 每次只送最新一則，同一瞬間的多則訊息會被丟掉。
+        /rosout 這種一次來好幾行的 topic 要開大（2026-11-27 cuVSLAM 的 Trying to localize 就這樣被丟掉）。"""
         if topic in self._subscribed:
             return
         await self._send({"op": "subscribe", "topic": topic, "type": msg_type,
-                          "throttle_rate": throttle_ms, "queue_length": 1})
+                          "throttle_rate": throttle_ms, "queue_length": queue_length})
         self._subscribed.add(topic)
 
     def on_message(self, topic: str, fn) -> None:
@@ -286,7 +288,7 @@ class Ros2Backend:
             await self.ros.subscribe(self.vgl_guard["pose_topic"], "geometry_msgs/msg/PoseWithCovarianceStamped")
             # cuVSLAM 的定位事件只出現在 /rosout（Trying to localize / Successfully localized / Failed）
             self.ros.on_message("/rosout", self._on_rosout)
-            await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log")
+            await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log", queue_length=100)
 
     # ── cuVGL 背景搜尋 ──────────────────────────────────────────
     def _on_diagnostics(self, msg: dict) -> None:
@@ -357,7 +359,8 @@ class Ros2Backend:
             if e["start"] >= since - 0.5 and e["hint"] is not None \
                     and math.dist(e["hint"], hint_xy) < 0.05:
                 return e
-        return None
+        # 萬一「Trying to localize」那行沒收到：退而求其次，用這之後第一個結束的定位
+        return next((e for e in self._loc_events if e["hint"] is None and e["start"] >= since - 0.5), None)
 
     def _on_vgl_pose(self, msg: dict) -> None:
         self._vgl_pose_times.append(time.monotonic())
