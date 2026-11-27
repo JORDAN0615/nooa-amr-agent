@@ -307,10 +307,13 @@ def _args(a: RecoveryAction) -> dict:
     return {k: v for k, v in a.model_dump(exclude={"skill", "reason"}).items() if v is not None}
 
 
-async def agentic_recover(backend, svc, policy, decider, log=print, problem: str = "") -> RelocResult:
+async def agentic_recover(backend, svc, policy, decider, log=print, problem: str = "",
+                          use_hourly_budget: bool = True) -> RelocResult:
     """定位不健康時呼叫。agent 一步一步想辦法；成功回 accepted=True，否則已還原並停著，等人處理。
-    decider：有 async decide(Observation, image_path) -> RecoveryAction 的物件（LlmDecider，或測試用的假的）。"""
-    if not policy.budget_left():
+    decider：有 async decide(Observation, image_path) -> RecoveryAction 的物件（LlmDecider，或測試用的假的）。
+    use_hourly_budget：沒人下指令、程式自己修的時候（simple_nav）用「每小時最多幾次」，修太多次就逼人來看。
+      操作員 agent 傳 False：它有人在下指令，改用「每句話最多幾次」（robot/agent.py）。"""
+    if use_hourly_budget and not policy.budget_left():
         raise RobotError("Auto-relocalization budget used up for this hour; a person must relocalize.")
     s = RecoverySession(backend, svc, policy, log)
     ac = s.acfg

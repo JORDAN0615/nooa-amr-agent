@@ -146,7 +146,7 @@ relocalization:
   plausible_deg_per_m: 2.0
   verify_watch_s: 10          # 套用後觀察幾秒
   verify_tol_m: 0.15
-  max_auto_per_window: 2      # 一小時內最多自動重新定位幾次
+  max_auto_per_window: 2      # 一小時內最多自動重新定位幾次（只用在沒人下指令的 simple_nav；agent 改用 operator.max_recoveries_per_request）
   budget_window_s: 3600
   topics:
     vgl_trigger: /visual_localization/trigger_localization
@@ -160,6 +160,7 @@ operator:
   decide_timeout_s: 60      # 每一步決策最多等多久；逾時就停下來回報（不會自己亂動）
   max_invalid: 2            # 模型連續給出不合格的決定幾次就停
   max_retries_same: 1       # 同一個失敗的動作最多再試幾次
+  max_recoveries_per_request: 2   # 每句話最多修幾次定位（操作員要求的＋開車途中自動的）；不用每小時額度
   log_dir: runs/agent       # 每句話一行 JSON
 
 # 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。

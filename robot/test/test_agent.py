@@ -181,7 +181,7 @@ async def main():
             from robot.localization import LocalizationService, RelocalizationPolicy
             from robot.recovery_agent import RecoveryAction
             rc = be.cfg["relocalization"]
-            rc.update(verify_watch_s=1, vgl_timeout_s=1.5, max_auto_per_window=99)
+            rc.update(verify_watch_s=1, vgl_timeout_s=1.5, max_auto_per_window=0)   # 每小時額度「已用完」
             rc["scan"].update(settle_s=0.3, vgl_timeout_s=1.5)
             rc["agent"].update(image_dir="runs/test_recovery_images", time_budget_s=60)
             svc = LocalizationService(be)
@@ -207,7 +207,27 @@ async def main():
             assert r.steps[0].skill == "relocalize" and r.steps[0].ok, r.steps[0]
             assert "re-localized at" in r.steps[0].result and r.final["localization_ok"], (r.steps[0], r.final)
             assert Rec.calls == 0, "fixed at step 0 (try again in place): the recovery model is not needed"
-            print("  ✅「重新定位」→ relocalize 技能 → 修復 agent 原地重試就修好 → 回報新位置、定位健康")
+            print("  ✅「重新定位」→ relocalize 技能 → 修復 agent 原地重試就修好 → 回報新位置、定位健康"
+                  "（每小時額度設成 0 也照修：agent 不用每小時額度）")
+
+            # 10b. 每句話的上限：同一句話修過就不能再修；下一句話再要求就可以
+            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            await asyncio.sleep(1.2)
+            class BreakAgain(Script):                    # 第一次修好後定位又壞掉，再要求修一次
+                async def next_action(self, obs, rules=""):
+                    if len(self.seen) == 1:
+                        fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+                        while be.localization_health()["ok"]:
+                            await asyncio.sleep(0.1)
+                    return await super().next_action(obs, rules)
+            ag1 = RobotAgent(rskills, BreakAgain(A("relocalize"), A("relocalize"), A("finish", message="x")),
+                             {**cfg, "max_recoveries_per_request": 1}, log)
+            r = await ag1.handle("重新定位")
+            assert r.steps[0].ok and "already tried 1 times" in r.steps[1].result, r.steps
+            ag1.planner = Script(A("relocalize"), A("finish", message="ok"))
+            r = await ag1.handle("再重新定位一次")
+            assert r.steps[0].ok, r.steps[0]
+            print("  ✅ 每句話最多修 N 次（這裡設 1）：同一句話第二次被擋；下一句話再要求就照修")
 
             # 11. 修不好 → 錯誤附試過什麼和候選位置；同一句話不准再試，agent 改成問人
             fake.vgl_match_if = lambda f: False

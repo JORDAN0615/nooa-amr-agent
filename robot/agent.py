@@ -46,6 +46,7 @@ from robot.object_nav import go_to_object, make_locator
 from robot.recovery_agent import LlmDecider, agentic_recover
 
 AGENT_DEFAULTS = {"max_steps": 8, "decide_timeout_s": 60, "max_invalid": 2, "max_retries_same": 1,
+                  "max_recoveries_per_request": 2,
                   "log_dir": "runs/agent", "rules_path": str(Path(__file__).with_name("AGENT.md"))}
 
 
@@ -156,6 +157,10 @@ class RobotSkills:
         self.locator = locator or make_locator(backend.cfg, llm)
         self.dry_run = dry_run
         self.decider = recovery_decider or LlmDecider(llm)   # 修復 agent 的 System 2（測試時換成照劇本的）
+        # 每句話最多修幾次定位（操作員要求的 + 開車途中自動的）。RobotAgent 每句話開始時歸零。
+        # 不用「每小時」額度：有人在下指令，下一句要求再修就該可以修；要防的是同一句話裡無限次呼叫。
+        self.recoveries = 0
+        self.max_recoveries = AGENT_DEFAULTS["max_recoveries_per_request"]
 
     def state(self) -> dict:
         loc = self.be.localization()
@@ -168,8 +173,13 @@ class RobotSkills:
         if self.svc is None or self.policy is None:
             raise RobotError("Automatic re-localization is not available in this run "
                              "(dry-run, or relocalization is disabled in perceptor.yaml).")
-        self.log(f"[agent] 交給修復 agent（{problem}）")
-        r = await agentic_recover(self.be, self.svc, self.policy, self.decider, log=self.log, problem=problem)
+        if self.recoveries >= self.max_recoveries:
+            raise RobotError(f"Already tried re-localization {self.recoveries} times for this request; "
+                             "a person must check the robot (they can ask again in a new request).")
+        self.recoveries += 1
+        self.log(f"[agent] 交給修復 agent（第 {self.recoveries} 次，{problem}）")
+        r = await agentic_recover(self.be, self.svc, self.policy, self.decider, log=self.log, problem=problem,
+                                  use_hourly_budget=False)
         self.log(("[agent] ✅ 已重新定位：" if r.accepted else "[agent] ❌ 重新定位失敗：") + r.reason)
         return r
 
@@ -300,6 +310,9 @@ def validate(a: OperatorAction, skills: RobotSkills, history: list[StepRecord], 
             return "relocalize already failed for this request; a person must help (use ask_operator)"
         if any(h.skill == "relocalize" and h.ok for h in history) and skills.be.localization_health().get("ok"):
             return "localization was already fixed and is healthy now"
+        if skills.recoveries >= skills.max_recoveries:
+            return (f"re-localization was already tried {skills.recoveries} times for this request; "
+                    "ask the operator")
     same = [h for h in history if h.skill == a.skill and h.args == _args(a) and not h.ok]
     if len(same) > max_retries_same:
         return f"{a.skill} {_args(a)} already failed {len(same)} times; do something else or stop"
@@ -343,6 +356,7 @@ class RobotAgent:
         t0 = time.monotonic()
         c = self.cfg
         self.s.be.new_mission()                          # 每句話重新計算目標上限
+        self.s.recoveries, self.s.max_recoveries = 0, c["max_recoveries_per_request"]   # 修定位的次數也是每句話
         rules, self.rules_hash = load_rules(c["rules_path"])
         st = self.s.state()                              # 這句話開始時的位置：由程式記，不靠模型
         start = {k: st[k] for k in ("x", "y", "yaw_deg", "place")}
