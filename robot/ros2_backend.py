@@ -716,6 +716,14 @@ class Ros2Backend:
                 code = next((s["status"] for s in msg["status_list"] if _goal_key(s) == my_goal), None)
                 if code in _TERMINAL:
                     break
+        except asyncio.CancelledError:
+            # Ctrl-C 或上層取消：程式要結束了，但 Nav2 不知道，會繼續開到目的地。先取消目標再離開。
+            self.log.append(f"nav {label}: interrupted, cancelling goal")
+            try:
+                await asyncio.wait_for(self.cancel(), 3.0)
+            except Exception:
+                pass
+            raise
         finally:
             self.ros.unstream(status_topic, updates)
 
