@@ -8,7 +8,7 @@
 分層（NV 投影片）：
   System 2  OperatorPlanner（NOOA Predict）：每一輪看「指令、目前狀況、做過什麼和結果」，選「一個」技能和參數。
   System 1  RobotSkills 的技能：確定性程式，自帶安全檢查，回傳結構化結果（成功或錯誤訊息）。
-              go_to_place / go_to_pose / look_for / go_to_object / where_am_i / ask_operator / finish
+              go_to_place / go_to_pose / look_for / go_to_object / where_am_i / relocalize / ask_operator / finish
               導航途中定位壞掉 → 技能自己呼叫 agentic_recover（另一個 agent）修好再重試一次；上層不用管。
   System 0  Nav2、馬達。
 
@@ -74,7 +74,8 @@ class Observation(BaseModel):
     dry_run: bool = Field(description="True: nothing will actually move; moves are only planned and checked.")
 
 
-Skill = Literal["go_to_place", "go_to_pose", "look_for", "go_to_object", "where_am_i", "ask_operator", "finish"]
+Skill = Literal["go_to_place", "go_to_pose", "look_for", "go_to_object", "where_am_i", "relocalize",
+                "ask_operator", "finish"]
 
 
 class OperatorAction(BaseModel):
@@ -108,12 +109,19 @@ class OperatorPlanner(Agent):
         - go_to_object(object): find a thing in the front camera and drive to stop in front of it, facing it.
           Things are not named places. The camera only sees what is in front of the robot now.
         - where_am_i(): current position and localization health.
+        - relocalize(): fix the robot's localization (the robot may turn in place or move up to 0.5 m to get a
+          better camera view; safety checks decide whether a new pose is accepted). Use when the operator asks
+          to re-localize / says the robot is lost or its position is wrong, or when robot.localization_ok is
+          false and the request needs look_for (driving skills already try this once by themselves).
+          If it fails, do not call it again for this request; ask the operator. It MOVES the robot: never use
+          it when the operator said not to move (e.g. "不要動", "don't move"); ask the operator instead.
         - ask_operator(message): ask the operator when the request is ambiguous, impossible with these skills,
           or something failed in a way you cannot fix. This ends your turn.
         - finish(message): the request is done (or cannot be done); summarise what actually happened.
         Rules: do the request's parts in order. Do not repeat a skill that already failed the same way more
-        than once. Never drive to places or poses the operator did not ask for. If a skill reports that
-        localization failed or a person must re-localize, stop with ask_operator or finish."""
+        than once. Never drive to places or poses the operator did not ask for, and never use a skill that moves
+        the robot (go_to_*, relocalize) when the operator said not to move. If relocalize (or a driving skill's
+        automatic re-localization) failed, stop with ask_operator or finish; a person must help."""
         ...
 
 
@@ -129,10 +137,12 @@ class LlmPlanner:
 class RobotSkills:
     """agent 能用的技能。每個都回傳一段給模型看的結果；拒絕或失敗就丟 RobotError（訊息原樣給模型）。"""
 
-    def __init__(self, backend, llm=None, svc=None, policy=None, locator=None, dry_run=False, log=print):
+    def __init__(self, backend, llm=None, svc=None, policy=None, locator=None, dry_run=False, log=print,
+                 recovery_decider=None):
         self.be, self.llm, self.svc, self.policy, self.log = backend, llm, svc, policy, log
         self.locator = locator or make_locator(backend.cfg, llm)
         self.dry_run = dry_run
+        self.decider = recovery_decider or LlmDecider(llm)   # 修復 agent 的 System 2（測試時換成照劇本的）
 
     def state(self) -> dict:
         loc = self.be.localization()
@@ -140,19 +150,40 @@ class RobotSkills:
         return {"x": loc["x"], "y": loc["y"], "yaw_deg": loc["yaw_deg"], "place": loc["place"],
                 "localization_ok": h.get("ok"), "localization": h.get("why")}
 
-    async def _relocalize(self) -> bool:
-        """定位不健康：交給修復 agent。成功回 True；失敗時它已還原並停著。"""
+    async def _recover(self, problem: str):
+        """交給修復 agent（recovery_agent.agentic_recover）。回傳 RelocResult；不能修就丟 RobotError。"""
         if self.svc is None or self.policy is None:
-            return False
-        problem = self.be.localization_health().get("why", "")
-        self.log(f"[agent] 定位不健康（{problem}），交給修復 agent")
+            raise RobotError("Automatic re-localization is not available in this run "
+                             "(dry-run, or relocalization is disabled in perceptor.yaml).")
+        self.log(f"[agent] 交給修復 agent（{problem}）")
+        r = await agentic_recover(self.be, self.svc, self.policy, self.decider, log=self.log, problem=problem)
+        self.log(("[agent] ✅ 已重新定位：" if r.accepted else "[agent] ❌ 重新定位失敗：") + r.reason)
+        return r
+
+    async def _relocalize(self) -> bool:
+        """開車途中定位不健康：修一次。成功回 True；失敗時修復 agent 已還原並停著。"""
         try:
-            r = await agentic_recover(self.be, self.svc, self.policy, LlmDecider(self.llm), problem=problem)
+            return (await self._recover(self.be.localization_health().get("why", ""))).accepted
         except RobotError as e:
             self.log(f"[agent] 無法自動重新定位：{e}")
             return False
-        self.log(("[agent] ✅ 已重新定位：" if r.accepted else "[agent] ❌ 重新定位失敗：") + r.reason)
-        return r.accepted
+
+    async def relocalize(self) -> str:
+        """操作員要求、或 agent 判斷需要時重新定位。成功回傳新位置；失敗丟 RobotError（附試過什麼、候選位置）。"""
+        h = self.be.localization_health()
+        if self.dry_run:
+            return (f"[dry-run] would re-localize (localization now: {h.get('why')}); "
+                    "the robot may turn in place or move up to 0.5 m")
+        problem = h.get("why", "") if not h.get("ok") else "the operator says the position is wrong"
+        r = await self._recover(problem)
+        tried = "; ".join(f"{st['skill']} {st.get('args') or ''} → {st['outcome']}" for st in r.scan)
+        if not r.accepted:
+            cands = {k: str(v) for k, v in r.candidates.items()}
+            raise RobotError(f"Re-localization did not succeed: {r.reason}. Tried: {tried}. Candidates: {cands}. "
+                             "The robot is stopped; a person must re-localize it.")
+        loc = self.be.localization()
+        return (f"re-localized at ({loc['x']}, {loc['y']}, {loc['yaw_deg']}°); "
+                f"localization now: {self.be.localization_health().get('why')}. Tried: {tried}")
 
     async def _drive(self, fn, label: str) -> str:
         """導航：定位壞掉就修一次再重試同一個目標；其他錯誤原樣往上丟。"""
@@ -231,6 +262,11 @@ def validate(a: OperatorAction, skills: RobotSkills, history: list[StepRecord], 
     elif a.skill in ("ask_operator", "finish"):
         if not a.message:
             return f"{a.skill} needs `message`"
+    elif a.skill == "relocalize":
+        if any(h.skill == "relocalize" and not h.ok and not h.result.startswith("REJECTED") for h in history):
+            return "relocalize already failed for this request; a person must help (use ask_operator)"
+        if any(h.skill == "relocalize" and h.ok for h in history) and skills.be.localization_health().get("ok"):
+            return "localization was already fixed and is healthy now"
     same = [h for h in history if h.skill == a.skill and h.args == _args(a) and not h.ok]
     if len(same) > max_retries_same:
         return f"{a.skill} {_args(a)} already failed {len(same)} times; do something else or stop"
@@ -248,6 +284,8 @@ async def _run(a: OperatorAction, s: RobotSkills) -> str:
         return await s.go_to_object(a.object)
     if a.skill == "where_am_i":
         return await s.where_am_i()
+    if a.skill == "relocalize":
+        return await s.relocalize()
     raise ValueError(a.skill)
 
 

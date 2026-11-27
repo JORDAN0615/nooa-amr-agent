@@ -148,6 +148,64 @@ async def main():
             fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
             print("  ✅ 定位不健康 → 技能拒絕出發、錯誤訊息給 agent → agent 改成請人處理")
 
+            # 10. relocalize 技能：操作員說「重新定位」→ 修復 agent 修好 → 回報新位置
+            from robot.localization import LocalizationService, RelocalizationPolicy
+            from robot.recovery_agent import RecoveryAction
+            rc = be.cfg["relocalization"]
+            rc.update(verify_watch_s=1, vgl_timeout_s=1.5, max_auto_per_window=99)
+            rc["scan"].update(settle_s=0.3, vgl_timeout_s=1.5)
+            rc["agent"].update(image_dir="runs/test_recovery_images", time_budget_s=60)
+            svc = LocalizationService(be)
+            await svc.start()
+            policy = RelocalizationPolicy(rc)
+            fake.vgl_delay_s = 0.3
+
+            class Rec:                                     # 修復 agent 的決策者：照劇本（這裡直接交給人）
+                calls = 0
+
+                async def decide(self, obs, image_path):
+                    Rec.calls += 1
+                    return RecoveryAction(skill="ask_human", reason="test: nothing distinctive in view")
+
+            rskills = RobotSkills(be, llm=None, svc=svc, policy=policy, log=log, recovery_decider=Rec(),
+                                  locator=DetectorLocator(f"http://127.0.0.1:{DPORT}"))
+            fake.vgl_match_if = lambda f: True
+            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            await asyncio.sleep(1.2)
+            assert not be.localization_health()["ok"]
+            p = Script(A("relocalize"), A("finish", message="已重新定位"))
+            r = await RobotAgent(rskills, p, cfg, log).handle("重新定位")
+            assert r.steps[0].skill == "relocalize" and r.steps[0].ok, r.steps[0]
+            assert "re-localized at" in r.steps[0].result and r.final["localization_ok"], (r.steps[0], r.final)
+            assert Rec.calls == 0, "fixed at step 0 (try again in place): the recovery model is not needed"
+            print("  ✅「重新定位」→ relocalize 技能 → 修復 agent 原地重試就修好 → 回報新位置、定位健康")
+
+            # 11. 修不好 → 錯誤附試過什麼和候選位置；同一句話不准再試，agent 改成問人
+            fake.vgl_match_if = lambda f: False
+            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            await asyncio.sleep(1.2)
+            p = Script(A("relocalize"), A("relocalize"), A("ask_operator", message="修不好，請幫忙"))
+            r = await RobotAgent(rskills, p, cfg, log).handle("你迷路了，修一下")
+            assert not r.steps[0].ok and "did not succeed" in r.steps[0].result and "Tried:" in r.steps[0].result, \
+                r.steps[0]
+            assert "already failed" in r.steps[1].result and r.status == "asked", r.steps
+            assert Rec.calls == 1, Rec.calls
+            print("  ✅ 修不好 → 回報試過什麼、候選位置；同一句話不准再修第二次 → agent 改成問人")
+            # 修完的善後：cuVGL 可能還在背景找，等它停、恢復健康，再讓後面的測試跑
+            fake.vgl_match_if = lambda f: True
+            fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
+            for _ in range(60):
+                if be.localization_health()["ok"]:
+                    break
+                await asyncio.sleep(0.25)
+            be.clear_unexpected_vgl()
+
+            # 12. dry-run：不修、不動，只說會做什麼
+            p = Script(A("relocalize"), A("finish", message="ok"))
+            r = await RobotAgent(dry, p, cfg, log).handle("重新定位")
+            assert "[dry-run] would re-localize" in r.steps[0].result, r.steps[0]
+            print("  ✅ dry-run 的 relocalize 只說會做什麼，不動")
+
             # 9. 每句話一行 JSON 紀錄
             lines = [json.loads(l) for f in sorted(__import__("pathlib").Path("runs/test_agent").glob("*.jsonl"))
                      for l in f.read_text().splitlines()]

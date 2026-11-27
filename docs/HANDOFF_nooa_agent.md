@@ -47,7 +47,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 
 | 檔案 | 內容 |
 |---|---|
-| `agent.py` | **操作員 agent（主入口）**：`OperatorPlanner`（Predict，每輪選一個技能）→ `validate()`（地點存在、座標在範圍、同一失敗動作最多重試一次）→ `RobotSkills`（`go_to_place`／`go_to_pose`／`look_for`／`go_to_object`／`where_am_i`；導航途中定位壞掉自動呼叫 `agentic_recover` 再重試一次）。`ask_operator`／`finish` 結束一句話。`RobotAgent.turns` 記住前面的指令和結束位置。模型掛掉就停（不亂動）。每句話寫進 `runs/agent/YYYYMMDD.jsonl`。設定在 `perceptor.yaml` 的 `operator` |
+| `agent.py` | **操作員 agent（主入口）**：`OperatorPlanner`（Predict，每輪選一個技能）→ `validate()`（地點存在、座標在範圍、同一失敗動作最多重試一次）→ `RobotSkills`（`go_to_place`／`go_to_pose`／`look_for`／`go_to_object`／`where_am_i`／`relocalize`（操作員說「重新定位／你迷路了」時呼叫修復 agent；修不好附試過什麼和候選位置，同一句話不准再試；dry-run 只說會做什麼；操作員說「不要動」時禁止）；導航途中定位壞掉自動呼叫 `agentic_recover` 再重試一次）。`ask_operator`／`finish` 結束一句話。`RobotAgent.turns` 記住前面的指令和結束位置。模型掛掉就停（不亂動）。每句話寫進 `runs/agent/YYYYMMDD.jsonl`。設定在 `perceptor.yaml` 的 `operator` |
 | `simple_nav.py` | 主流程：`NavPlanner`（Predict，把一句話變成地點序列）→ 逐步 `navigate`。定位不健康時呼叫 `agentic_recover`（`agent.enabled: false` 時改用 `recover_localization`），成功就重送同一步 |
 | `ros2_backend.py` | rosbridge 客戶端（含 action）；`Ros2Backend`：TF 位置、`navigate`/`navigate_pose`、`spin()`、`shift()`、`snapshot()`；健康檢查 `localization_health()`（guard 狀態、傾斜、累積偏移、cuVGL 背景搜尋、非預期的 cuVGL 結果）；cuVSLAM 定位事件追蹤（`cuvslam_stuck()`、`wait_cuvslam_idle()`） |
 | `localization.py` | `LocalizationService`（觸發 cuVGL、套用 `/initialpose`、驗證）、`RelocalizationPolicy`（四道檢查）、`recover_localization`（固定流程）、`scan_for_match` |
