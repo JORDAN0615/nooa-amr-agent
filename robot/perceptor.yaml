@@ -174,6 +174,21 @@ camera:
   depth_info: /front_upper_window/depth/camera_info
   depth_frame: front_upper_window_depth_optical_frame
   base_frame: base_link
+  # /tf_static 沒有相機 frame 時才用（水平朝前）：base_link 上的 (x, y, z)
+  color_mount: [0.249, -0.024, 0.101]
+  depth_mount: [0.249, 0.000, 0.101]
+
+# 看到東西就走過去（robot/object_nav.py）：彩色 + 深度 → 物體在 map 的座標 → 停在前面、面向它
+object_nav:
+  standoff_m: 0.6           # 停在物體表面前多遠（車子內切半徑 0.33 m）
+  min_range_m: 0.4          # 深度可信的距離範圍（Orbbec 太近、太遠都不準）
+  max_range_m: 5.0
+  min_height_m: -0.3        # 物體表面中心離地高度的合理範圍（超過代表框或深度錯）
+  max_height_m: 2.5
+  min_box_px: 8
+  locate_timeout_s: 60
+  capture_timeout_s: 8      # 深度圖沒壓縮約 1.8 MB，WiFi 上要幾秒
+  image_dir: runs/object_images
 
 # Nav2 behavior server 的 action（之後做「小幅微調」nudge 工具用）：✔ 都在
 #   /spin  /drive_on_heading  /backup  /wait

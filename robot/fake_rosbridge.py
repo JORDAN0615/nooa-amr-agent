@@ -71,6 +71,25 @@ class FakePerceptor:
         self.shift_blocked_if = lambda distance_m: False      # Nav2 /drive_on_heading、/backup 會撞 → 中止
         self.shifts: list[float] = []       # 收到的直線移動（m，正值前進）
         self.image_jpeg = b"\xff\xd8\xff\xe0fakejpeg\xff\xd9"
+        # 深度相機（Orbbec 的縮小版，640x360）：彩色和深度內參不同、左右差 2.4 cm，跟真車一樣沒對齊
+        self.cam_w, self.cam_h = 640, 360
+        self.color_k = (306.0, 306.0, 318.5, 181.8)      # fx, fy, cx, cy
+        self.depth_k = (311.7, 311.7, 317.5, 180.25)
+        self.color_mount = (0.249, -0.024, 0.101)
+        self.depth_mount = (0.249, 0.0, 0.101)
+        self.depth_moving = False                        # True：拍照時讓車子動一下（測「動了就不算」）
+        self.set_depth(lambda u, v: 2000)
+
+    def set_depth(self, fn) -> None:
+        """fn(u, v) -> 深度（公釐，0 = 沒有值），u, v 是深度圖的像素。"""
+        import array
+        a = array.array("H", (int(fn(u, v)) for v in range(self.cam_h) for u in range(self.cam_w)))
+        self.depth_b64 = __import__("base64").b64encode(a.tobytes()).decode()
+
+    def _camera_info(self, k) -> dict:
+        fx, fy, cx, cy = k
+        return {"header": {"stamp": _now_stamp()}, "width": self.cam_w, "height": self.cam_h,
+                "k": [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]}
 
     async def broadcast(self, topic: str, msg: dict) -> None:
         for ws, topics in list(self.clients.items()):
@@ -192,7 +211,25 @@ class FakePerceptor:
                                                "pose": {"pose": {"position": {"x": ob[0], "y": ob[1], "z": 0.0}}},
                                                "twist": {"twist": {"linear": {"x": self.v, "y": 0.0, "z": 0.0},
                                                                    "angular": {"x": 0.0, "y": 0.0, "z": self.w}}}})
-            if "/front_upper_window/color/image_raw/compressed" in set().union(*self.clients.values()):
+            subs = set().union(*self.clients.values())
+            if "/tf_static" in subs:
+                q = (-0.5, 0.5, -0.5, 0.5)                # base_link → optical：標準旋轉、水平朝前
+                await self.broadcast("/tf_static", {"transforms": [
+                    {"header": {"frame_id": "base_link", "stamp": {"sec": 0, "nanosec": 0}}, "child_frame_id": f,
+                     "transform": {"translation": dict(zip("xyz", m)), "rotation": dict(zip("xyzw", q))}}
+                    for f, m in (("front_upper_window_color_optical_frame", self.color_mount),
+                                 ("front_upper_window_depth_optical_frame", self.depth_mount))]})
+            if "/front_upper_window/color/camera_info" in subs:
+                await self.broadcast("/front_upper_window/color/camera_info", self._camera_info(self.color_k))
+            if "/front_upper_window/depth/camera_info" in subs:
+                await self.broadcast("/front_upper_window/depth/camera_info", self._camera_info(self.depth_k))
+            if "/front_upper_window/depth/image_raw" in subs:
+                if self.depth_moving:
+                    self.yaw += 5.0
+                await self.broadcast("/front_upper_window/depth/image_raw", {
+                    "header": {"stamp": _now_stamp()}, "width": self.cam_w, "height": self.cam_h,
+                    "encoding": "16UC1", "is_bigendian": 0, "step": self.cam_w * 2, "data": self.depth_b64})
+            if "/front_upper_window/color/image_raw/compressed" in subs:
                 import base64
                 await self.broadcast("/front_upper_window/color/image_raw/compressed", {
                     "header": {"stamp": _now_stamp()}, "format": "jpeg",

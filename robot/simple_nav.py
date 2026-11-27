@@ -26,6 +26,7 @@ from nooa.strategies import PredictStrategy
 from nooa.unifiedllm import get_llm_client
 
 from robot.backend import RobotError
+from robot.object_nav import LlmLocator, go_to_object
 from robot.localization import LocalizationService, RelocalizationPolicy, recover_localization
 from robot.ros2_backend import Ros2Backend
 from robot.recovery_agent import LlmDecider, agentic_recover
@@ -38,6 +39,7 @@ class Step(BaseModel):
     x: float | None = None        # 只有使用者明確給座標時才填
     y: float | None = None
     yaw_deg: float | None = None
+    object: str | None = None     # 前鏡頭看得到的東西（例如 "cardboard box"）：拍照 + 深度算出位置，停在它前面
 
 
 class Plan(BaseModel):
@@ -57,13 +59,20 @@ class NavPlanner(Agent):
         names the same location; similar-sounding is not enough.
         Use x, y, yaw_deg only when the operator gives explicit coordinates (yaw 0 = +x / east,
         counter-clockwise positive; default 0 if not given).
-        If the request mentions a place that is not in `places`, return no steps and say why."""
+        If the operator asks to go to a THING (an object such as a box, chair or cart) rather than a place,
+        and it is not one of `places`, use a step with only `object` set to a short English description
+        of it (e.g. "brown cardboard box"); the robot looks for it in its front camera and stops in front
+        of it. Steps after an object step are fine (e.g. go to the box, then back to dock).
+        If the request mentions a place that is not in `places` and is not a visible thing, return no
+        steps and say why."""
         ...
 
 
 # ── orchestration：固定流程，一般 Python ──────────────────────────────
 def resolve(robot, step: Step) -> tuple[str, float, float, float]:
     """把一個步驟換成 (名稱, x, y, yaw)，用跟 Ros2Backend 一樣的規則檢查，但不送出。"""
+    if step.object:
+        raise RobotError("object steps are located from the camera at run time")
     if step.place:
         if step.place not in robot.places:
             raise RobotError(f"Unknown place '{step.place}'. Allowed places: {list(robot.places)}.")
@@ -142,6 +151,18 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
                 print("目前位置：", robot.localization())
                 print("[dry-run] 以下目標會送給 Nav2（這次沒有送）：")
                 for i, s in enumerate(plan.steps, 1):
+                    if s.object:
+                        if i > 1:
+                            print(f"  第 {i} 步 找「{s.object}」：要等走到前一步才能拍照，dry-run 不算")
+                            continue
+                        try:                       # 車子不動：只拍照、算座標
+                            fix = await go_to_object(robot, LlmLocator(llm), s.object, go=False)
+                            g = fix.goal
+                            print(f"  第 {i} 步 {s.object}: x={g.x:.2f}, y={g.y:.2f}, yaw={g.yaw_deg:.0f}°")
+                        except RobotError as e:
+                            print(f"  第 {i} 步會被拒絕：{e}")
+                            break
+                        continue
                     try:
                         name, x, y, yaw = resolve(robot, s)
                         print(f"  第 {i} 步 {name}: x={x}, y={y}, yaw={yaw}°（frame {robot.cfg['frame_id']}）")
@@ -153,7 +174,9 @@ async def go(request: str, url: str | None = None, dry_run: bool = False) -> Non
             # 3. 逐步發給 Perceptor；任何一步失敗就停，不讓 LLM 臨場發揮。
             #    唯一例外：因為定位不健康而停車時，自動重新定位成功後重試同一步（每步最多一次）。
             async def run_step(s) -> None:
-                if s.place:
+                if s.object:
+                    await go_to_object(robot, LlmLocator(llm), s.object)
+                elif s.place:
                     await robot.navigate(s.place)
                 elif s.x is not None and s.y is not None:
                     await robot.navigate_pose(s.x, s.y, s.yaw_deg or 0.0)

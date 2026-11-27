@@ -265,6 +265,7 @@ class Ros2Backend:
         self._vgl_unexpected: tuple[float, dict] | None = None   # 不是我們要求的 cuVGL 結果
         self._loc_events: list[dict] = []           # cuVSLAM 定位事件：start / hint / end / ok / xy
         self._vgl_pose_times: deque = deque(maxlen=50)
+        self._static3d: dict[str, tuple[str, dict]] = {}   # child -> (parent, geometry_msgs/Transform)；相機安裝位置用
 
     # ── 連線 ────────────────────────────────────────────────────
     async def connect(self) -> None:
@@ -275,7 +276,7 @@ class Ros2Backend:
         # 車子在 map 的位置用 TF 組（跟 Nav2 看到的一致）；/tf 每則訊息都要處理，所以不 throttle
         self.ros.on_message(self.tf_cfg["topic"], self._on_tf)
         await self.ros.subscribe(self.tf_cfg["topic"], "tf2_msgs/msg/TFMessage")
-        self.ros.on_message("/tf_static", lambda m: self.tf.update(m, static=True))
+        self.ros.on_message("/tf_static", self._on_tf_static)
         await self.ros.subscribe("/tf_static", "tf2_msgs/msg/TFMessage")
         await self.ros.subscribe(self.t["nav_status"], "action_msgs/msg/GoalStatusArray")
         if self.health_cfg.get("enabled", True):
@@ -795,6 +796,100 @@ class Ros2Backend:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(raw)
         return path
+
+    # ── 相機安裝位置（/tf_static，完整 3D）────────────────────────
+    def _on_tf_static(self, msg: dict) -> None:
+        self.tf.update(msg, static=True)
+        for tf in msg.get("transforms", []):
+            self._static3d[tf["child_frame_id"].lstrip("/")] = (tf["header"]["frame_id"].lstrip("/"), tf["transform"])
+
+    def static_transform(self, target: str, source: str) -> dict | None:
+        """target → source 的 3D 靜態 TF（geometry_msgs/Transform 格式）；沿 /tf_static 的 parent 往上組。
+        TfBuffer 只有平面，相機往下傾的角度會被丟掉，所以相機安裝位置要用這個。找不到回 None。"""
+        from robot.geometry import _quat_mul, _rotate
+        t, q = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)
+        frame = source
+        for _ in range(20):
+            if frame == target:
+                return {"translation": dict(zip("xyz", t)), "rotation": dict(zip("xyzw", q))}
+            link = self._static3d.get(frame)
+            if link is None:
+                return None
+            parent, tr = link
+            pt, pr = tr["translation"], tr["rotation"]
+            pq = (pr["x"], pr["y"], pr["z"], pr["w"])
+            rx, ry, rz = _rotate(t, pq)                 # parent←frame ∘ frame←source
+            t, q = (pt["x"] + rx, pt["y"] + ry, pt["z"] + rz), _quat_mul(pq, q)
+            frame = parent
+        return None
+
+    async def capture_rgbd(self, out_dir: str | Path, timeout: float = 8.0) -> dict:
+        """車子停著時拍一組：彩色 JPEG、深度圖、兩者的 CameraInfo，以及拍照當下車子在 map 的位置。
+
+        深度圖沒壓縮（1280x720 16-bit 約 1.8 MB），只在這裡訂閱一下，拿到一張就取消。
+        拍照前後都讀一次位置，差太多代表車子在動（或定位在跳），這組不能用。
+        回傳 {"color_path", "depth": {"data", "width", "height", "scale"}, "color_info", "depth_info",
+              "robot": {x, y, yaw(度)}}；depth["data"] 是 array（每列 width 個值，乘 scale = 公尺）。"""
+        import array
+        cam = self.cfg["camera"]
+        p0 = self._pose()
+        if p0 is None:
+            raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}).")
+        subs = [(cam["color_image"], "sensor_msgs/msg/CompressedImage", 0),
+                (cam["depth_image"], "sensor_msgs/msg/Image", 1000),
+                (cam["color_info"], "sensor_msgs/msg/CameraInfo", 1000),
+                (cam["depth_info"], "sensor_msgs/msg/CameraInfo", 1000)]
+        waits = [asyncio.create_task(self.ros.wait_message(t, timeout)) for t, _, _ in subs]
+        await asyncio.sleep(0)                          # 先登記等待，再訂閱，才不會漏掉第一則
+        for t, typ, thr in subs:
+            await self.ros.subscribe(t, typ, throttle_ms=thr)
+        try:
+            color, depth, cinfo, dinfo = await asyncio.gather(*waits)
+        except asyncio.TimeoutError as e:
+            missing = [t for (t, _, _), w in zip(subs, waits) if not w.done() or w.exception()]
+            raise RobotError(f"No camera data on {missing} within {timeout:.0f} s.") from e
+        finally:
+            for w in waits:
+                w.cancel()
+            for t, _, _ in subs:
+                await self.ros.unsubscribe(t)
+        # 用比最後一張影像還新的 TF 再讀一次位置，才看得到拍照期間有沒有動
+        got = time.monotonic()
+        while time.monotonic() - got < 1.0:
+            lt = self.tf.link_time(self.tf_cfg["base_frame"])
+            if lt is not None and lt > got:
+                break
+            await asyncio.sleep(0.02)
+        p1 = self._pose()
+        if p1 is None or math.dist((p0["x"], p0["y"]), (p1["x"], p1["y"])) > 0.03 \
+                or abs((p1["yaw"] - p0["yaw"] + 180) % 360 - 180) > 1.0:
+            raise RobotError("The robot moved (or its pose jumped) while taking the picture; "
+                             "it must stand still for object localization.")
+
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+        data = color["data"]
+        color_path = out / f"{stamp}_color.jpg"
+        color_path.write_bytes(base64.b64decode(data) if isinstance(data, str) else bytes(data))
+
+        enc = depth["encoding"].upper()
+        raw = depth["data"]
+        raw = base64.b64decode(raw) if isinstance(raw, str) else bytes(raw)
+        if enc in ("16UC1", "MONO16"):
+            arr, scale = array.array("H"), 0.001           # 公釐
+        elif enc == "32FC1":
+            arr, scale = array.array("f"), 1.0             # 公尺
+        else:
+            raise RobotError(f"Unsupported depth encoding {depth['encoding']!r}.")
+        arr.frombytes(raw[: len(raw) // arr.itemsize * arr.itemsize])
+        if depth.get("is_bigendian"):
+            arr.byteswap()
+        w, h = depth["width"], depth["height"]
+        if len(arr) < w * h:
+            raise RobotError(f"Depth image is truncated ({len(arr)} of {w * h} pixels).")
+        return {"color_path": color_path, "depth": {"data": arr, "width": w, "height": h, "scale": scale},
+                "color_info": cinfo, "depth_info": dinfo, "robot": p1}
 
     async def cancel(self) -> None:
         """Cancel every active Nav2 goal (zero goal_id + zero stamp = cancel all)."""

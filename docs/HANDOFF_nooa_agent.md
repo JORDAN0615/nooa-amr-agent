@@ -27,6 +27,9 @@ uv run python -m robot.reloc_once --advise                # 拍照問模型會�
 uv run python -m robot.reloc_once --spin 30               # 只測 Nav2 /spin（會動）
 uv run python -m robot.reloc_once --shift -0.2            # 只測 Nav2 /backup（會動）
 uv run python -m robot.reloc_once                         # 完整 agent 修復（會動）
+uv run python -m robot.object_nav "紙箱"                  # 拍照＋深度算出紙箱座標和停車點（不動）
+uv run python -m robot.object_nav --go "紙箱"             # 算完走到紙箱前 0.6 m、面向它（會動）
+uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃器會產生 object 步驟
 ```
 
 - **一定要在 `nooa-lab` 資料夾裡執行**，在家目錄跑會出現 `No module named robot`。
@@ -47,8 +50,10 @@ uv run python -m robot.reloc_once                         # 完整 agent 修復�
 | `recovery_agent.py` | **agent 修復**：`RecoveryPlanner`（Predict 迴圈）、`RecoverySession`（技能）、`validate()`、`agentic_recover()` |
 | `scan.py` | `FixedScan`（固定順序 +45°/-45°）、`VlmScan`（模型選方向，目前只有 `--advise` 用到） |
 | `perceptor.yaml` | 地點、邊界、topics、`localization_health`（含 `vgl_guard`）、`relocalization`（含 `scan`、`agent`、cuVSLAM 時限） |
-| `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機 |
-| `test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+| `object_nav.py` | **看到東西就走過去**：`ObjectLocator`（模型框物體）→ `Ros2Backend.capture_rgbd()`（彩色＋深度＋CameraInfo＋拍照當下位置，動了就不算）→ 彩色框換算到深度圖（內參不同、左右差 2.4 cm）→ `geometry.py` 算 map 座標 → 檢查（看得到、有深度、0.4–5 m、離地高度合理、在範圍內）→ `navigate_pose`。每次在 `runs/object_images/` 留照片、框和 JSON |
+| `geometry.py` | 像素＋深度 → 相機 → 車子 → map → 停車點（純數學） |
+| `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機（彩色、深度、CameraInfo、`/tf_static`） |
+| `test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
 
 ## 4. 定位修復怎麼運作
 
@@ -91,6 +96,13 @@ uv run python -m robot.reloc_once                         # 完整 agent 修復�
 - ✅ 2026-11-26 的第一次自動重新定位（`reloc_once`，happy path）。
 - ⚠️ **agent 接手後成功修復的完整情境，還沒在真車上成功過**：兩次對著紙箱測試，一次被 cuVSLAM 卡死擋住（已修），一次被 rosout 漏收擋住（已修）。下一步是對著紙箱再測一次。
 - 最新 commit：`e1e8452`。
+
+## 6b. 走到物體前（object_nav，2026-11-27 新增）
+
+- 假 Perceptor 上全部通過；規劃器（deepseek）能把「走到紙箱前面，再回 home」變成 `[{object: cardboard box}, {place: home}]`。
+- ⚠️ **還沒在真車上跑過**。第一次先用不加 `--go` 的版本，看 `runs/object_images/*_box.jpg` 和 JSON 的座標對不對，再加 `--go`。
+- 真車上待確認：深度圖 encoding（程式支援 16UC1／32FC1）、經 WiFi 抓一張深度圖要多久（`capture_timeout_s: 8`）、`/tf_static` 有沒有相機 frame（沒有就用 `camera.color_mount`／`depth_mount`）。
+- 目前只看前鏡頭當下的畫面；看不到就直接回報，不會自己轉頭找。
 
 ## 7. 待辦
 
