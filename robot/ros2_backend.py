@@ -23,6 +23,7 @@ from collections import deque
 import itertools
 import json
 import math
+import re
 import time
 from pathlib import Path
 
@@ -260,6 +261,8 @@ class Ros2Backend:
         self._vgl_diag_at: float | None = None
         self._vgl_expected = False                  # LocalizationService 觸發時設成 True
         self._vgl_unexpected: tuple[float, dict] | None = None   # 不是我們要求的 cuVGL 結果
+        self._loc_events: list[dict] = []           # cuVSLAM 定位事件：start / hint / end / ok / xy
+        self._vgl_pose_times: deque = deque(maxlen=50)
 
     # ── 連線 ────────────────────────────────────────────────────
     async def connect(self) -> None:
@@ -281,6 +284,9 @@ class Ros2Backend:
             await self.ros.subscribe(self.vgl_guard["diagnostics_topic"], "diagnostic_msgs/msg/DiagnosticArray")
             self.ros.on_message(self.vgl_guard["pose_topic"], self._on_vgl_pose)
             await self.ros.subscribe(self.vgl_guard["pose_topic"], "geometry_msgs/msg/PoseWithCovarianceStamped")
+            # cuVSLAM 的定位事件只出現在 /rosout（Trying to localize / Successfully localized / Failed）
+            self.ros.on_message("/rosout", self._on_rosout)
+            await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log")
 
     # ── cuVGL 背景搜尋 ──────────────────────────────────────────
     def _on_diagnostics(self, msg: dict) -> None:
@@ -291,7 +297,70 @@ class Ros2Backend:
                     self._vgl_searching = kv["trigger_next_localization"] == "Yes"
                     self._vgl_diag_at = time.monotonic()
 
+    # ── cuVSLAM 定位（收到 cuVGL 提示後）───────────────────────────
+    # visual_slam_node.cpp 的 CallbackInitialPose 用 future.get() 等定位結果，沒有逾時；
+    # 等待期間新的提示只能排隊。2026-11-26 16:37–16:38 兩次定位途中被 set_slam_pose 打斷
+    # （我們送 /initialpose 還原位置），一次 43 s 才失敗、一次卡死，之後再也不處理任何提示。
+    # 同一天其他 20 次沒被打斷的定位，19 次在 0.5–2 s（最慢 14.5 s）成功。
+    def _on_rosout(self, m: dict) -> None:
+        if m.get("name") != "visual_slam_node":
+            return
+        msg, now = m.get("msg", ""), time.monotonic()
+        if msg.startswith("Trying to localize"):
+            mm = re.search(r"around \[([-\d.]+), ([-\d.]+)", msg)
+            self._loc_events.append({"start": now, "hint": (float(mm.group(1)), float(mm.group(2))) if mm else None,
+                                     "end": None, "ok": None, "xy": None})
+            del self._loc_events[:-50]
+            return
+        ok = msg.startswith("Successfully localized at")
+        if ok or msg.startswith("Failed to localize"):
+            ev = next((e for e in self._loc_events if e["end"] is None), None)
+            if ev is None:                  # 連上之前就開始的定位：補一筆，至少知道它結束了
+                ev = {"start": now, "hint": None, "end": None, "ok": None, "xy": None}
+                self._loc_events.append(ev)
+            ev["end"], ev["ok"] = now, ok
+            mm = re.search(r"\{([-\d.]+), ([-\d.]+)", msg) if ok else None
+            ev["xy"] = (float(mm.group(1)), float(mm.group(2))) if mm else None
+
+    def cuvslam_localizing_s(self) -> float | None:
+        """cuVSLAM 正在定位幾秒了（沒在定位回傳 None）。"""
+        ev = next((e for e in self._loc_events if e["end"] is None), None)
+        return time.monotonic() - ev["start"] if ev else None
+
+    def cuvslam_stuck(self) -> str | None:
+        """cuVSLAM 的定位卡住了嗎？卡住時它不會再處理任何 cuVGL 提示，只能重啟 Perceptor。"""
+        c = self.cfg.get("relocalization", {})
+        busy = self.cuvslam_localizing_s()
+        if busy is not None and busy > c.get("cuvslam_stuck_s", 30):
+            return (f"cuVSLAM has been localizing for {busy:.0f} s (normally 0.5-2 s) and will not take "
+                    "new hints; restart Perceptor")
+        if busy is None and self._vgl_pose_times:
+            t = self._vgl_pose_times[-1]
+            started = any(e["start"] >= t - 0.5 for e in self._loc_events)
+            if not started and time.monotonic() - t > c.get("cuvslam_start_s", 5):
+                return ("cuVGL sent a pose but cuVSLAM did not start localizing (it is probably stuck on an "
+                        "earlier hint); restart Perceptor")
+        return None
+
+    async def wait_cuvslam_idle(self, timeout: float) -> bool:
+        """等 cuVSLAM 不在定位。逾時回傳 False。不要在它定位時送 /initialpose（會打斷、可能卡死）。"""
+        end = time.monotonic() + timeout
+        while self.cuvslam_localizing_s() is not None:
+            if time.monotonic() > end:
+                return False
+            await asyncio.sleep(0.1)
+        return True
+
+    def cuvslam_result_for(self, hint_xy: tuple[float, float], since: float) -> dict | None:
+        """找「用這個提示」做的定位結果（cuVSLAM 依序處理排隊的提示，所以要對應提示座標）。"""
+        for e in self._loc_events:
+            if e["start"] >= since - 0.5 and e["hint"] is not None \
+                    and math.dist(e["hint"], hint_xy) < 0.05:
+                return e
+        return None
+
     def _on_vgl_pose(self, msg: dict) -> None:
+        self._vgl_pose_times.append(time.monotonic())
         if not self._vgl_expected:
             self._vgl_unexpected = (time.monotonic(), msg)
             self.log.append("cuVGL published a pose nobody here asked for")

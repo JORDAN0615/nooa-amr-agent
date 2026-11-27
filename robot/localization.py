@@ -86,13 +86,13 @@ class LocalizationService:
         self.cfg = backend.cfg["relocalization"]
         self.t = self.cfg["topics"]
         self.ros = backend.ros
-        self._rosout: deque = deque(maxlen=500)
         self._vgl: list[tuple[float, dict]] = []
         self._odom: dict | None = None
         self.dropped_vgl: list[dict] = []    # 因為影像是轉動中拍的而不採用的 cuVGL 結果
 
     async def start(self) -> None:
-        self.ros.on_message("/rosout", lambda m: self._rosout.append((time.monotonic(), m)))
+        if not self.be.vgl_guard.get("enabled"):   # 有開 vgl_guard 時，backend 已經在追蹤 cuVSLAM 的定位事件
+            self.ros.on_message("/rosout", self.be._on_rosout)
         await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log")
         self.ros.on_message(self.t["vgl_pose"], lambda m: self._vgl.append((time.monotonic(), m)))
         await self.ros.subscribe(self.t["vgl_pose"], "geometry_msgs/msg/PoseWithCovarianceStamped")
@@ -145,6 +145,10 @@ class LocalizationService:
         self._vgl.clear()
         self.be.expect_vgl(True)
         if publish:
+            # cuVSLAM 一次只處理一個提示、沒有逾時；還在處理上一個時再觸發，新提示只會排隊
+            stuck = self.be.cuvslam_stuck()
+            if stuck or not await self.be.wait_cuvslam_idle(self.cfg.get("cuvslam_stuck_s", 30)):
+                raise RobotError(f"Not triggering cuVGL: {stuck or 'cuVSLAM is still localizing'}.")
             await self.ros.publish(self.t["vgl_trigger"], "geometry_msgs/msg/PoseWithCovarianceStamped", {
                 "header": {"frame_id": "map", "stamp": {"sec": 0, "nanosec": 0}},
                 "pose": {"pose": {"position": {"x": 0.0, "y": 0.0, "z": 0.0},
@@ -175,20 +179,27 @@ class LocalizationService:
         t_vgl, m = hit
         p = m["pose"]["pose"]
         pose = Pose(x=p["position"]["x"], y=p["position"]["y"], yaw_deg=quaternion_to_yaw(p["orientation"]))
-        # cuVSLAM 會拿 VGL 的結果當提示自己再定位一次，log 會出現 Successfully localized at {x, y, z}
+        # cuVSLAM 會拿 VGL 的結果當提示自己再定位一次：Trying to localize ... around [x, y] → Successfully
+        # localized at {x, y} 或 Failed。一般 0.5–2 s，最慢見過 14.5 s，所以等到有結果為止（上限 cuvslam_confirm_timeout_s）。
         xy = None
-        end = time.monotonic() + 6.0
-        while time.monotonic() < end and xy is None:
-            for t, log in list(self._rosout):
-                if t >= t_vgl - 0.05 and log.get("name") == "visual_slam_node":
-                    mm = re.search(r"Successfully localized at \{([-\d.]+), ([-\d.]+)", log.get("msg", ""))
-                    if mm:
-                        xy = (float(mm.group(1)), float(mm.group(2)))
+        end = time.monotonic() + self.cfg.get("cuvslam_confirm_timeout_s", 20)
+        while time.monotonic() < end:
+            ev = self.be.cuvslam_result_for((pose.x, pose.y), t_vgl)
+            if ev is not None and ev["end"] is not None:
+                xy = ev["xy"] if ev["ok"] else None
+                break
+            if ev is None and self.be.cuvslam_stuck():
+                break                          # 它卡在別的提示上，不會處理這個
             await asyncio.sleep(0.05)
         return VglResult(pose=pose, cuvslam_xy=xy, seconds=round(t_vgl - t0, 2))
 
     # ── 套用 ──
     async def apply(self, pose: Pose) -> None:
+        """送 /initialpose（guard 會直接套用並呼叫 set_slam_pose）。
+        cuVSLAM 正在定位時絕不送：set_slam_pose 打斷它，它可能永遠卡住（2026-11-26 16:38）。"""
+        if not await self.be.wait_cuvslam_idle(self.cfg.get("cuvslam_stuck_s", 30)):
+            raise RobotError("Not applying a pose: cuVSLAM is still localizing and interrupting it can hang it. "
+                             f"{self.be.cuvslam_stuck() or ''}")
         msg = {"header": {"frame_id": "map", "stamp": {"sec": 0, "nanosec": 0}},
                "pose": {"pose": {"position": {"x": pose.x, "y": pose.y, "z": 0.0},
                                  "orientation": yaw_to_quaternion(pose.yaw_deg)},
@@ -280,6 +291,9 @@ async def recover_localization(backend, svc: LocalizationService, policy: Reloca
     shadow：只記錄「模型會怎麼選」的策略，不影響動作（用來比較固定順序和模型）。"""
     if not policy.budget_left():
         raise RobotError("Auto-relocalization budget used up for this hour; a person must relocalize.")
+    stuck = backend.cuvslam_stuck()
+    if stuck:
+        raise RobotError(f"Cannot relocalize: {stuck}.")
     if svc.goal_active():
         await backend.cancel()
     still = await svc.wait_still()
@@ -375,11 +389,15 @@ async def _recover(backend, svc, policy, log, still, scan, shadow) -> RelocResul
             return RelocResult(accepted=True, applied=last, candidates=cands, gates=gates,
                                reason=f"applied cuVGL pose {last}", scan=steps)
     # 不通過：cuVGL 可能已經自動改了位置，主動還原到推算位置，然後交給人
-    if dead_pose:
-        await svc.apply(dead_pose)
-        log(f"[reloc] 檢查未通過，已還原到推算位置 {dead_pose}")
     failed = ", ".join(g.name for g in gates if not g.passed)
     reason = f"checks failed: {failed}; restored dead-reckoned pose, a person must confirm"
+    if dead_pose:
+        try:
+            await svc.apply(dead_pose)
+            log(f"[reloc] 檢查未通過，已還原到推算位置 {dead_pose}")
+        except RobotError as e:
+            reason = f"checks failed: {failed}; could NOT restore the dead-reckoned pose ({e}), a person must confirm"
+            log(f"[reloc] ⚠️ 沒有還原：{e}")
     if backend.vgl_searching():
         reason += ("; cuVGL is STILL searching in the background and cannot be stopped: keep the robot "
                    "still (driving is refused until it finishes), or restart Perceptor")

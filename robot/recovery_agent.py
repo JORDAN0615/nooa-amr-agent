@@ -156,10 +156,14 @@ class RecoverySession:
                 self.applied = last
                 return Attempt(accepted=True, matched=True, gates=gates, summary=f"accepted cuVGL pose {last}")
         failed = [f"{g.name} ({g.detail})" for g in gates if not g.passed]
-        # cuVGL 配對時可能已經自動移動了位置：還原到推算位置，讓下一步從乾淨的狀態開始
-        if dead_pose:
-            await self.svc.apply(dead_pose)
         summary = ("no cuVGL match" if not matched else "matched but rejected") + ": " + "; ".join(failed)
+        # cuVGL 配對時可能已經自動移動了位置：還原到推算位置，讓下一步從乾淨的狀態開始。
+        # apply 會先等 cuVSLAM 定位結束，不會打斷它
+        if dead_pose:
+            try:
+                await self.svc.apply(dead_pose)
+            except RobotError as e:
+                summary += f"; could not restore dead-reckoned pose: {e}"
         if self.svc.dropped_vgl:
             summary += f"; dropped {len(self.svc.dropped_vgl)} results from images taken while moving"
         return Attempt(accepted=False, matched=matched, gates=gates, summary=summary)
@@ -319,9 +323,15 @@ async def agentic_recover(backend, svc, policy, decider, log=print, problem: str
     svc.dropped_vgl.clear()
     policy.history.append(time.monotonic())
     try:
+        stuck = backend.cuvslam_stuck()
+        if stuck:
+            return s.result(False, f"{stuck}; handing over to a person", steps)
         _dead(backend, s.cands, log)
         # 第 0 步固定：人來處理時第一件事也是「原地再試一次」，不用花一次模型呼叫
-        att = await s.relocalize_here()
+        try:
+            att = await s.relocalize_here()
+        except RobotError as e:
+            att = Attempt(accepted=False, matched=False, gates=[], summary=f"error: {e}")
         steps.append(StepRecord(step=0, skill="relocalize_here", args={}, reason="first try, no model needed",
                                 outcome=att.summary))
         log(f"[agent] 第 0 步 relocalize_here → {att.summary}")
@@ -331,6 +341,9 @@ async def agentic_recover(backend, svc, policy, decider, log=print, problem: str
         invalid = 0
         fallback_used = False
         for i in range(1, ac["max_steps"] + 1):
+            stuck = backend.cuvslam_stuck()
+            if stuck:                                     # 什麼方法都需要 cuVSLAM 確認：卡住就別再試
+                return s.result(False, f"{stuck}; handing over to a person", steps)
             left = int(t_end - time.monotonic())
             if left <= 0:
                 return s.result(False, "time budget used up; handing over to a person", steps)
@@ -371,7 +384,10 @@ async def agentic_recover(backend, svc, policy, decider, log=print, problem: str
                 log(f"[agent] 第 {i} 步 ask_human：{a.reason}")
                 return s.result(False, f"agent handed over to a person: {a.reason}", steps)
             log(f"[agent] 第 {i} 步 {a.skill} {_args(a)}（{source}）：{a.reason}")
-            att = await _run(a, s)
+            try:
+                att = await _run(a, s)
+            except RobotError as e:                        # 例如 cuVSLAM 卡住、不能觸發或不能套用
+                att = Attempt(accepted=False, matched=False, gates=[], summary=f"error: {e}")
             steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=f"[{source}] {a.reason}",
                                     outcome=att.summary))
             log(f"[agent]   → {att.summary}")

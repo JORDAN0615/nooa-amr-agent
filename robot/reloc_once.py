@@ -38,7 +38,9 @@ async def main():
             print("目前位置：", svc.current_pose(), "｜推算位置：", be.dead_reckoned_pose() and
                   {k: round(v, 2) for k, v in be.dead_reckoned_pose()["pose"].items()})
             print("車子在動：", svc.moving(), "｜導航目標執行中：", svc.goal_active(),
-                  "｜cuVGL 在背景找：", be.vgl_searching())
+                  "｜cuVGL 在背景找：", be.vgl_searching(),
+                  "｜cuVSLAM：", be.cuvslam_stuck() or ("定位中 %.0f s" % be.cuvslam_localizing_s()
+                                                    if be.cuvslam_localizing_s() is not None else "閒置／未知"))
             if "--check" in sys.argv:
                 return
             cfg = be.cfg["relocalization"]

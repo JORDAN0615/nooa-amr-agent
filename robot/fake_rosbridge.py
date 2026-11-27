@@ -49,6 +49,14 @@ class FakePerceptor:
         self.vgl_respond = True
         self.vgl_slam_log = True
         self.cuvslam_offset = (0.03, 0.0)   # cuVSLAM 重新定位結果跟 VGL 的差
+        self.cuvslam_delay_s = 0.3          # cuVSLAM 定位要多久
+        self.cuvslam_hang_on_interrupt = True   # 定位途中被 set_slam_pose 打斷就永遠卡住（真車 16:38 的情況）
+        self.cuvslam_responsive = True      # False：收到提示也不開始（模擬連上之前就卡住）
+        self.cuvslam_busy = False
+        self.cuvslam_hung = False
+        self._cv_queue: list = []
+        self._cv_worker = None
+        self._cv_interrupted = False
         # 跟真的 cuVGL 一樣：觸發後一直找，找到才停，沒有停止的方法；找的時候在 /diagnostics 發 Yes
         self.vgl_delay_s = 0.5              # 觸發後幾秒配對成功（vgl_respond=False 時永遠找不到）
         self.vgl_searching = False
@@ -127,12 +135,37 @@ class FakePerceptor:
         await self.broadcast("/visual_localization/pose", {"header": {"frame_id": "map", "stamp": _now_stamp(-self.vgl_stamp_lag_s)}, "pose": {"pose": {
             "position": {"x": x, "y": y, "z": 0.0},
             "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(h / 2), "w": math.cos(h / 2)}}}})
-        await asyncio.sleep(0.3)
-        if self.vgl_slam_log:
-            cx, cy = x + self.cuvslam_offset[0], y + self.cuvslam_offset[1]
-            await self.broadcast("/rosout", {"name": "visual_slam_node",
-                                             "msg": f"Successfully localized at {{{cx:.6f}, {cy:.6f}, 0.000000}}"})
         self.set_reported(x, y, h)          # guard 在 rebase 視窗內直接接受 → 位置被改掉
+        # 真的 launch 把 /visual_localization/pose 接到 cuVSLAM 的 initial_pose：它排隊、一次處理一個
+        self._cv_queue.append((x, y))
+        if not self._cv_worker or self._cv_worker.done():
+            self._cv_worker = asyncio.create_task(self._cuvslam_worker())
+
+    async def _cuvslam_worker(self) -> None:
+        """模擬 visual_slam_node 的 CallbackInitialPose：future.get() 沒有逾時。
+        定位途中收到 set_slam_pose（我們送 /initialpose）時，cuvslam_hang_on_interrupt=True 就永遠卡住。"""
+        while self._cv_queue:
+            if not self.cuvslam_responsive:
+                await asyncio.sleep(0.1)
+                continue
+            x, y = self._cv_queue.pop(0)
+            self.cuvslam_busy, self._cv_interrupted = True, False
+            await self.broadcast("/rosout", {"name": "visual_slam_node", "msg":
+                f"Trying to localize in map '/maps/cuvslam_map' around [{x:.6f}, {y:.6f}, 0.000000]"})
+            t_end = time.monotonic() + self.cuvslam_delay_s
+            while time.monotonic() < t_end:
+                await asyncio.sleep(0.05)
+            if self._cv_interrupted and self.cuvslam_hang_on_interrupt:
+                self.cuvslam_hung = True
+                while True:                  # 跟真車一樣：再也不處理任何提示
+                    await asyncio.sleep(3600)
+            if self.vgl_slam_log:
+                cx, cy = x + self.cuvslam_offset[0], y + self.cuvslam_offset[1]
+                msg = f"Successfully localized at {{{cx:.6f}, {cy:.6f}, 0.000000}}"
+            else:
+                msg = "Failed to localize in map. Error 3"
+            self.cuvslam_busy = False
+            await self.broadcast("/rosout", {"name": "visual_slam_node", "msg": msg})
 
     async def publish_status(self) -> None:
         await self.broadcast("/navigate_to_pose/_action/status", {"status_list": [
@@ -250,6 +283,8 @@ class FakePerceptor:
                     elif m["topic"] == "/visual_localization/trigger_localization":
                         self.trigger_vgl()
                     elif m["topic"] == "/initialpose":
+                        if self.cuvslam_busy:
+                            self._cv_interrupted = True      # guard 會呼叫 set_slam_pose
                         pp = m["msg"]["pose"]["pose"]
                         q = pp["orientation"]
                         self.set_reported(pp["position"]["x"], pp["position"]["y"], 2 * math.atan2(q["z"], q["w"]))

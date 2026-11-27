@@ -98,6 +98,13 @@ relocalization:
   vgl_repeats: 2              # 連續觸發 cuVGL 幾次
   vgl_timeout_s: 20
   vgl_search_wait_s: 60       # 第一次逾時後，車子停著再等 cuVGL 找完多久（它不能被叫停）
+  # cuVSLAM 收到 cuVGL 提示後會自己定位一次，沒有逾時、一次一個（visual_slam_node.cpp CallbackInitialPose）。
+  # 2026-11-26：沒被打斷的 20 次中 19 次 0.5–2 s 成功（最慢 14.5 s）；定位途中被 set_slam_pose 打斷的 2 次
+  # 一次 43 s 失敗、一次卡死。所以：等它的結果最多 cuvslam_confirm_timeout_s；它在定位時絕不送 /initialpose；
+  # 超過 cuvslam_stuck_s 或收到提示 cuvslam_start_s 內沒開始定位，就判定卡住（只能重啟 Perceptor）。
+  cuvslam_confirm_timeout_s: 20
+  cuvslam_stuck_s: 30
+  cuvslam_start_s: 5
   # 擺頭重新定位：原地朝向配對不到時，轉向別的方向再試。
   #   轉 → 停 → 靜止 settle_s → 觸發 cuVGL，只收「靜止之後拍的影像」算出的結果（看 header.stamp）。
   #   cuVGL 不能叫停，轉動中可能配對成功並移動 SLAM；那種結果不採用，最後一定會套用 VGL 或推算位置蓋掉。
