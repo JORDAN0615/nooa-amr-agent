@@ -1,0 +1,52 @@
+"""找東西 skill：前鏡頭找物體、走到物體前。真正做事的是 robot/object_nav.py（偵測、深度、停車點）。"""
+from __future__ import annotations
+
+import math
+from typing import Annotated
+
+from pydantic import Field
+
+from robot.object_nav import go_to_object
+from robot.skills.base import RobotSkill, tool
+
+OBJECT = Field(description="short ENGLISH description of a thing, e.g. 'water bottle on the floor'.")
+
+
+class Objects(RobotSkill):
+    """Find things (box, bottle, chair...) with the front camera, and drive to them. Things are not named
+    places.
+
+    - `object` must be a short English noun phrase with visual attributes: "blue water bottle",
+      "red chair", "cardboard box".
+    - Add where it is only if the operator said so: "water bottle on the floor", "cup on the table".
+    - The camera only sees what is in front of the robot now. If the thing is not found, report that;
+      do not search by driving around unless asked.
+    """
+
+    name = "objects"
+    title = "Finding things"
+
+    @tool(moving=False)
+    async def look_for(self, object: Annotated[str, OBJECT]) -> str:
+        """Look with the front camera for a thing and report where it is, without moving. Use when the
+        operator only asks whether/where something is."""
+        fix = await go_to_object(self.be, self.ctx.locator, object, go=False, log=self.ctx.log)
+        s = fix.summary()
+        return (f"found '{object}' {math.hypot(*fix.object_base[:2]):.2f} m away ({fix.object_base[0]:.2f} m "
+                f"ahead, {fix.object_base[1]:+.2f} m left), {fix.object_base[2]:.2f} m above the floor, at map "
+                f"{tuple(s['object_map'])}; image {fix.image}")
+
+    @tool(moving=True)
+    async def go_to_object(self, object: Annotated[str, OBJECT]) -> str:
+        """Find a thing in the front camera and drive to stop in front of it, facing it."""
+        if self.ctx.dry_run:
+            fix = await go_to_object(self.be, self.ctx.locator, object, go=False, log=self.ctx.log)
+            g = fix.goal
+            return f"[dry-run] found '{object}'; would stop at ({g.x:.2f}, {g.y:.2f}, {g.yaw_deg:.0f}°) facing it"
+        holder = {}
+
+        async def once():
+            holder["fix"] = await go_to_object(self.be, self.ctx.locator, object, go=True, log=self.ctx.log)
+        r = await self.ctx.drive(once, f"'{object}'")
+        g = holder["fix"].goal
+        return f"{r}: stopped at ({g.x:.2f}, {g.y:.2f}, {g.yaw_deg:.0f}°) facing it"

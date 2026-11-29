@@ -1,0 +1,134 @@
+"""機器人 agent 的 skills（照 NOOA 官方定義：skill = 一個領域的使用規則＋它的 tools）。
+
+    navigation.py    導航        go_to_place、go_to_pose
+    objects.py       找東西      look_for、go_to_object
+    localization.py  定位        where_am_i、relocalize
+    people.py        跟隨人      list_people、follow_person
+
+這個檔案把所有 skill 的 tools 收集成一張表（CATALOG：tool 名稱 → 定義），agent 靠名稱呼叫。
+加一個 tool：在對應的 skill 類別裡加一個 @tool 方法（見 base.py）；加一個 skill：新檔案＋加進 SKILLS。
+
+這裡的程式只是給 agent 用的外殼；真正做事的在 ros2_backend.py、object_nav.py、parking.py、
+follow_core.py、recovery_agent.py，沒有因為拆分而改變。
+"""
+from __future__ import annotations
+
+from robot.backend import RobotError
+from robot.object_nav import make_locator
+from robot.recovery_agent import LlmDecider, agentic_recover
+from robot.skills.base import RobotSkill, ToolSpec, Turn, tool
+from robot.skills.localization import Localization
+from robot.skills.navigation import Navigation, pose_source
+from robot.skills.objects import Objects
+from robot.skills.people import People
+
+SKILLS: list[type[RobotSkill]] = [Navigation, Objects, Localization, People]
+
+
+def _catalog() -> dict[str, ToolSpec]:
+    out: dict[str, ToolSpec] = {}
+    for cls in SKILLS:
+        for t in cls.tool_specs():
+            if t.name in out:
+                raise TypeError(f"tool {t.name!r} is defined in both {out[t.name].skill} and {t.skill}")
+            out[t.name] = t
+    return out
+
+
+CATALOG = _catalog()
+MOVING_TOOLS = tuple(n for n, t in CATALOG.items() if t.moving)
+
+
+def skills_guide() -> str:
+    """給規劃模型看的 # Skills 段落：每個 skill 的規則和 tools（從程式產生，跟實作不會對不上）。"""
+    return "# Skills\n\nEach skill has usage rules and tools. Choose tools only from this list.\n\n" + \
+        "\n\n".join(cls.guide() for cls in SKILLS)
+
+
+class RobotSkills:
+    """agent 的執行環境：後端、模型、dry_run、log，所有 skill 共用的開車與修定位，以及 tool 表。
+    每個 tool 回傳一段給模型看的結果；拒絕或失敗就丟 RobotError（訊息原樣給模型）。"""
+
+    def __init__(self, backend, llm=None, svc=None, policy=None, locator=None, dry_run=False, log=print,
+                 recovery_decider=None, max_recoveries: int = 2):
+        self.be, self.llm, self.svc, self.policy, self.log = backend, llm, svc, policy, log
+        self.locator = locator or make_locator(backend.cfg, llm)
+        self.dry_run = dry_run
+        self.decider = recovery_decider or LlmDecider(llm)   # 修復 agent 的 System 2（測試時換成照劇本的）
+        # 每句話最多修幾次定位（操作員要求的 + 開車途中自動的）。RobotAgent 每句話開始時歸零。
+        # 不用「每小時」額度：有人在下指令，下一句要求再修就該可以修；要防的是同一句話裡無限次呼叫。
+        self.recoveries = 0
+        self.max_recoveries = max_recoveries
+        self.skills: dict[str, RobotSkill] = {cls.name: cls(self) for cls in SKILLS}
+
+    # ── tool 表 ──────────────────────────────────────────────────
+    def tool(self, name: str):
+        """名稱 → 綁好 skill 的 tool 方法。"""
+        return getattr(self.skills[CATALOG[name].skill], name)
+
+    def __getattr__(self, name: str):
+        # 讓 skills.go_to_place(...)、skills.follow_person(...) 這種寫法照樣能用
+        if name in CATALOG and "skills" in self.__dict__:
+            return self.tool(name)
+        raise AttributeError(name)
+
+    def check(self, name: str, args: dict, turn: Turn) -> str | None:
+        """執行前檢查：必填參數、該 skill 的 check_<tool>。不能執行就回傳原因。"""
+        spec = CATALOG[name]
+        missing = [p.name for p in spec.params if p.required and
+                   (args.get(p.name) is None or (isinstance(args[p.name], str) and not args[p.name].strip()))]
+        if missing:
+            return f"{name} needs {' and '.join(missing)}"
+        return self.skills[spec.skill].check(name, args, turn)
+
+    async def call(self, name: str, args: dict) -> str:
+        spec = CATALOG[name]
+        return await self.tool(name)(**{p.name: args[p.name] for p in spec.params if args.get(p.name) is not None})
+
+    # ── 共用 ─────────────────────────────────────────────────────
+    def state(self) -> dict:
+        loc = self.be.localization()
+        h = self.be.localization_health()
+        return {"x": loc["x"], "y": loc["y"], "yaw_deg": loc["yaw_deg"], "place": loc["place"],
+                "localization_ok": h.get("ok"), "localization": h.get("why")}
+
+    async def recover(self, problem: str):
+        """交給修復 agent（recovery_agent.agentic_recover）。回傳 RelocResult；不能修就丟 RobotError。"""
+        if self.svc is None or self.policy is None:
+            raise RobotError("Automatic re-localization is not available in this run "
+                             "(dry-run, or relocalization is disabled in perceptor.yaml).")
+        if self.recoveries >= self.max_recoveries:
+            raise RobotError(f"Already tried re-localization {self.recoveries} times for this request; "
+                             "a person must check the robot (they can ask again in a new request).")
+        self.recoveries += 1
+        self.log(f"[agent] 交給修復 agent（第 {self.recoveries} 次，{problem}）")
+        r = await agentic_recover(self.be, self.svc, self.policy, self.decider, log=self.log, problem=problem,
+                                  use_hourly_budget=False)
+        self.log(("[agent] ✅ 已重新定位：" if r.accepted else "[agent] ❌ 重新定位失敗：") + r.reason)
+        return r
+
+    async def _relocalize_once(self) -> bool:
+        """開車途中定位不健康：修一次。成功回 True；失敗時修復 agent 已還原並停著。"""
+        try:
+            return (await self.recover(self.be.localization_health().get("why", ""))).accepted
+        except RobotError as e:
+            self.log(f"[agent] 無法自動重新定位：{e}")
+            return False
+
+    async def drive(self, fn, label: str) -> str:
+        """導航：定位壞掉就修一次再重試同一個目標；其他錯誤原樣往上丟。"""
+        try:
+            await fn()
+        except RobotError as e:
+            if "ocalization" not in str(e) or self.be.localization_health()["ok"]:
+                raise
+            if not await self._relocalize_once():
+                raise RobotError(f"{e} Automatic re-localization did not succeed; a person must re-localize "
+                                 "the robot before it can drive again.") from e
+            await fn()
+            return f"arrived at {label} (after automatic re-localization)"
+        return f"arrived at {label}"
+
+
+__all__ = ["CATALOG", "MOVING_TOOLS", "SKILLS", "RobotSkill", "RobotSkills", "ToolSpec", "Turn", "pose_source",
+           "skills_guide", "tool"]

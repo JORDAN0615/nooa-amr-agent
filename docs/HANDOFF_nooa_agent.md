@@ -47,7 +47,8 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 
 | 檔案 | 內容 |
 |---|---|
-| `agent.py` | **操作員 agent（主入口）**：`OperatorPlanner`（Predict，每輪選一個技能）→ `validate()`（地點存在、座標在範圍、同一失敗動作最多重試一次）→ `RobotSkills`（`go_to_place`／`go_to_pose`／`look_for`／`go_to_object`／`where_am_i`／`relocalize`（操作員說「重新定位／你迷路了」時呼叫修復 agent；agent 不用每小時額度，改成每句話最多修 `operator.max_recoveries_per_request`＝2 次（含開車途中自動的），下一句話再要求可以再修；修不好附試過什麼和候選位置，同一句話不准再試；dry-run 只說會做什麼；操作員說「不要動」時禁止）；導航途中定位壞掉自動呼叫 `agentic_recover` 再重試一次）。`ask_operator`／`finish` 結束一句話。`RobotAgent.turns` 記住前面的指令和結束位置。模型掛掉就停（不亂動）。每句話寫進 `runs/agent/YYYYMMDD.jsonl`。設定在 `perceptor.yaml` 的 `operator` |
+| `agent.py` | **操作員 agent（主入口，harness）**：`OperatorPlanner`（Predict，每輪選一個 tool）→ `validate()`（必填參數＋各 tool 的 `check_<tool>`＋同一失敗動作最多重試一次）→ `RobotSkills.call()`。`ask_operator`／`finish` 結束一句話；執行中說「停」中斷（`request_stop()`）。`RobotAgent.turns` 記住前面的指令和結束位置。模型掛掉就停（不亂動）。每句話寫進 `runs/agent/YYYYMMDD.jsonl`。設定在 `perceptor.yaml` 的 `operator` |
+| `skills/` | **agent 的 skills**（照 NOOA 官方定義：skill = 一個領域的規則＋它的 tools，`nooa.Skill` 子類別，docstring 是規則、`@tool` 方法是 tools）：`navigation.py`（go_to_place、go_to_pose）、`objects.py`（look_for、go_to_object）、`localization.py`（where_am_i、relocalize：交給修復 agent，每句話最多 `operator.max_recoveries_per_request`＝2 次）、`people.py`（list_people、follow_person）。`__init__.py` 自動收集成 tool 表（`CATALOG`），給模型的 `# Skills` 說明、模型回答的欄位都從這裡產生；`RobotSkills` 是共用的執行環境（後端、dry_run、開車時定位壞掉自動修一次再重試）。**加 tool 只要在 skill 類別加一個 `@tool` 方法**，寫法見 `skills/base.py` |
 | `simple_nav.py` | 主流程：`NavPlanner`（Predict，把一句話變成地點序列）→ 逐步 `navigate`。定位不健康時呼叫 `agentic_recover`（`agent.enabled: false` 時改用 `recover_localization`），成功就重送同一步 |
 | `ros2_backend.py` | rosbridge 客戶端（含 action）；`Ros2Backend`：TF 位置、`navigate`/`navigate_pose`、`spin()`、`shift()`、`snapshot()`；健康檢查 `localization_health()`（guard 狀態、傾斜、累積偏移、cuVGL 背景搜尋、非預期的 cuVGL 結果）；cuVSLAM 定位事件追蹤（`cuvslam_stuck()`、`wait_cuvslam_idle()`） |
 | `localization.py` | `LocalizationService`（觸發 cuVGL、套用 `/initialpose`、驗證）、`RelocalizationPolicy`（四道檢查）、`recover_localization`（固定流程）、`scan_for_match` |
@@ -59,7 +60,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 | `parking.py` | 物體周圍找停車點：Nav2 global costmap 上車身外框放得下（跟 Smac 一樣只看 lethal＋未知），再用 `/compute_path_to_pose` 確認開得到 |
 | `follow_core.py` | **跟隨人的規則**（純 Python，車上節點和假車共用同一份）：目標放在人後方 1 m、太近不前進、跟丟／沒 keepalive／時間到／定位壞／超出範圍就結束 |
 | `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機（彩色、深度、CameraInfo、`/tf_static`） |
-| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_parking`、`test_follow`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_parking`、`test_follow`、`test_skills`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
 
 ## 4. 定位修復怎麼運作
 
@@ -153,7 +154,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 
 ### 行為規則 AGENT.md（2026-11-27）
 
-- **`robot/AGENT.md`**：agent 的行為規則（「走回來」回哪裡、不確定就問、不要動、找東西怎麼描述、回報方式）。每句話都重讀、交給規劃模型，**改 md 不用改程式**。安全規則仍在程式（`validate()`、後端），md 只是讓模型知道。
+- **`robot/AGENT.md`**：跨領域的行為規則（不確定就問、不要動、照順序、回報方式）；各領域的規則（「走回來」回哪裡、找東西怎麼描述、跟隨人）在 `robot/skills/*.py` 的 docstring，跟 AGENT.md 一起交給模型（2026-11-29 拆分）。每句話都重讀、交給規劃模型，**改 md 不用改程式**。安全規則仍在程式（`validate()`、後端），md 只是讓模型知道。
 - 起因：「再次走到藍色水壺旁邊後 再走回來」第 2 步逾時。206 的 `/metrics` 顯示那次輸出 6295 token、78 s（正常 100～400 token）；NOOA viewer（localhost:5001 的 `/api/trace?session_id=...`）看到模型的思考內容 2.3 萬字都在糾結「走回來是回哪裡」——因為給它的資訊裡沒有「這句話開始時的位置」，最後還選了錯的位置（上一句的結束點，差 0.47 m）。
 - 修正：harness 每句話開始時記下位置（`request_start`）放進 Observation；`go_to_pose` 的座標必須是 `request_start`、`earlier_turns[i].ended_at`（5 cm 內）或操作員親口說的數字，否則執行前擋下；每一步記 `decide_s`；jsonl 記 AGENT.md 版本（`rules` 雜湊）。
 - **改完 AGENT.md 就跑檢查清單**：`uv run python -m robot.test.eval_agent_rules`（真 deepseek、假車，8 條常用指令，結果在 `runs/agent_eval/`）。第一版 8/8 通過，每步最久 5.6 s；「走到水壺再走回來」12.9 s。
