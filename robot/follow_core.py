@@ -1,0 +1,228 @@
+"""跟隨人的核心邏輯：純 Python，不依賴 ROS，也不 import robot 裡的其他東西。
+
+車上的 person_follower 節點（car/nooa_follow/person_follower_node.py）和假機器人（fake_rosbridge.py）
+用的是同一份程式，所以 Mac 上的測試驗的就是車上會跑的邏輯。
+
+輸入（每 0.1 s 一次）：
+  - 現在的時間（秒，單調遞增）
+  - 車子在 map 的位置 (x, y, yaw 弧度)
+  - 看到的人：{編號: Person(map x, y, 看到的時間)}。編號來自 yolo_ros 的追蹤器（BoT-SORT）。
+  - 定位是否健康
+輸出：Tick(state, goal, done, reason)
+  - goal 不是 None → 發到 Nav2 跟隨行為樹的 /goal_update
+  - done → 結束：車上節點取消 Nav2 任務，車子停下
+
+安全規則（都寫死在這裡，不交給模型）：
+  - 離人不到 min_dist_m（或已經在 standoff_m 內）→ 不前進，原地轉向面對他
+  - 目標超過 lost_timeout_s 沒看到 → 結束（lost），回報最後看到的位置
+  - Mac 超過 keepalive_timeout_s 沒送 keepalive（agent 當掉、斷線）→ 結束
+  - 超過 max_duration_s、定位不健康、目標點超出 bounds → 結束
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+DEFAULTS = {
+    "standoff_m": 1.0,            # 停在人後方多遠（沿著「車子→人」的連線）
+    "min_dist_m": 0.8,            # 比這個近就不前進
+    "lost_timeout_s": 3.0,        # 目標多久沒看到算跟丟
+    "max_duration_s": 300.0,      # 一次最多跟多久（agent 可以要求更短，不能更長）
+    "keepalive_timeout_s": 3.0,   # Mac 多久沒送 keepalive 就停
+    "max_start_dist_m": 8.0,      # 開始時目標太遠就不跟（深度不準、多半認錯人）
+    "goal_update_min_m": 0.15,    # 目標點移動超過這個才發新的（少讓 Nav2 重新規劃）
+    "goal_update_min_deg": 15.0,
+    "speed_limit_mps": 0.4,       # 跟隨時的車速上限（車上節點發 Nav2 /speed_limit）
+    "bounds": None,               # {"x_min", "x_max", "y_min", "y_max"}：目標點不能超出
+}
+
+# 結束狀態（done = True）
+TERMINAL = ("stopped", "lost", "timeout", "localization", "out_of_bounds", "keepalive", "nav_failed", "not_found")
+STATES = ("idle", "following", "holding", "searching") + TERMINAL
+
+
+@dataclass
+class Person:
+    id: int
+    x: float          # map
+    y: float
+    t: float          # 看到的時間（影像時間戳，跟 now 同一個時鐘）
+
+
+@dataclass
+class Goal:
+    x: float
+    y: float
+    yaw: float        # 弧度
+
+    def far_from(self, other: "Goal | None", min_m: float, min_deg: float) -> bool:
+        if other is None:
+            return True
+        d_yaw = abs((math.degrees(self.yaw - other.yaw) + 180) % 360 - 180)
+        return math.dist((self.x, self.y), (other.x, other.y)) >= min_m or d_yaw >= min_deg
+
+
+@dataclass
+class Tick:
+    state: str
+    goal: Goal | None = None      # 不是 None：發到 /goal_update
+    done: bool = False
+    reason: str = ""
+
+
+def base_to_map(px: float, py: float, robot: tuple[float, float, float]) -> tuple[float, float]:
+    """base_link 座標 (前 +x、左 +y) → map 座標。robot 要是「拍照當下」的位置。"""
+    rx, ry, ryaw = robot
+    c, s = math.cos(ryaw), math.sin(ryaw)
+    return rx + c * px - s * py, ry + s * px + c * py
+
+
+def follow_goal(robot: tuple[float, float, float], person: tuple[float, float], standoff: float,
+                min_dist: float) -> tuple[Goal, bool]:
+    """回傳 (目標, 是否在前進)。目標在「車子→人」連線上、離人 standoff，車頭朝向人。
+    已經比 standoff（或 min_dist）近：目標就是車子現在的位置，只轉向面對人（不前進）。"""
+    dx, dy = person[0] - robot[0], person[1] - robot[1]
+    d = math.hypot(dx, dy)
+    yaw = math.atan2(dy, dx) if d > 1e-6 else robot[2]
+    if d <= max(standoff, min_dist):
+        return Goal(robot[0], robot[1], yaw), False
+    k = (d - standoff) / d
+    return Goal(robot[0] + dx * k, robot[1] + dy * k, yaw), True
+
+
+def _in_bounds(x: float, y: float, b: dict | None) -> bool:
+    return not b or (b["x_min"] <= x <= b["x_max"] and b["y_min"] <= y <= b["y_max"])
+
+
+@dataclass
+class FollowController:
+    cfg: dict = field(default_factory=dict)
+    state: str = "idle"
+    req: str | None = None
+    target: int | None = None
+    reason: str = ""
+    started: float = 0.0
+    max_s: float = 0.0
+    standoff: float = 1.0
+    last_keepalive: float = 0.0
+    last_seen: float = 0.0
+    last_person: Person | None = None
+    last_goal: Goal | None = None
+    last_dist: float | None = None
+    goals_sent: int = 0
+
+    def __post_init__(self):
+        self.cfg = {**DEFAULTS, **(self.cfg or {})}
+
+    @property
+    def done(self) -> bool:
+        return self.state in TERMINAL
+
+    @property
+    def active(self) -> bool:
+        return self.state in ("following", "holding", "searching")
+
+    def _end(self, state: str, reason: str) -> Tick:
+        self.state, self.reason = state, reason
+        return Tick(state, None, True, reason)
+
+    # ── 指令 ─────────────────────────────────────────────────────
+    def start(self, now: float, req: str, target: int, people: dict[int, Person],
+              robot: tuple[float, float, float], max_s: float | None = None,
+              standoff: float | None = None) -> Tick:
+        c = self.cfg
+        self.req, self.target, self.started, self.last_keepalive = req, int(target), now, now
+        self.max_s = min(float(max_s or c["max_duration_s"]), c["max_duration_s"])
+        self.standoff = max(float(standoff or c["standoff_m"]), c["min_dist_m"])
+        self.last_goal, self.last_dist, self.goals_sent = None, None, 0
+        p = people.get(self.target)
+        if p is None or now - p.t > c["lost_timeout_s"]:
+            seen = sorted(i for i, q in people.items() if now - q.t <= c["lost_timeout_s"])
+            self.last_person = None
+            return self._end("not_found", f"person {self.target} is not in view now (in view: {seen or 'nobody'})")
+        d = math.dist((robot[0], robot[1]), (p.x, p.y))
+        if d > c["max_start_dist_m"]:
+            self.last_person = p
+            return self._end("not_found", f"person {self.target} is {d:.1f} m away, farther than "
+                                          f"{c['max_start_dist_m']:.0f} m; too far to follow reliably")
+        self.state, self.reason, self.last_seen, self.last_person = "following", "", p.t, p
+        return Tick("following")
+
+    def keepalive(self, now: float, req: str) -> None:
+        if req == self.req:
+            self.last_keepalive = now
+
+    def stop(self, reason: str = "stopped by the operator") -> Tick:
+        if self.active:
+            return self._end("stopped", reason)
+        return Tick(self.state, None, self.done, self.reason)
+
+    def nav_failed(self, reason: str) -> Tick:
+        if self.active:
+            return self._end("nav_failed", f"Nav2 stopped following: {reason}")
+        return Tick(self.state, None, self.done, self.reason)
+
+    # ── 每 0.1 s ────────────────────────────────────────────────
+    def step(self, now: float, robot: tuple[float, float, float], people: dict[int, Person],
+             localization_ok: bool = True, localization_why: str = "") -> Tick:
+        if not self.active:
+            return Tick(self.state, None, self.done, self.reason)
+        c = self.cfg
+        if now - self.last_keepalive > c["keepalive_timeout_s"]:
+            return self._end("keepalive", f"no keepalive from the operator side for "
+                                          f"{now - self.last_keepalive:.1f} s (agent stopped or disconnected)")
+        if now - self.started > self.max_s:
+            return self._end("timeout", f"followed for {self.max_s:.0f} s (the time limit)")
+        if not localization_ok:
+            return self._end("localization", f"localization is not healthy ({localization_why or 'unknown'})")
+        p = people.get(self.target)
+        fresh = p is not None and p.t > self.last_seen - 1e-9 and now - p.t <= c["lost_timeout_s"]
+        if fresh:
+            self.last_seen, self.last_person = p.t, p
+        if now - self.last_seen > c["lost_timeout_s"]:
+            lp = self.last_person
+            return self._end("lost", f"lost person {self.target}: not seen for {now - self.last_seen:.1f} s "
+                                     f"(last seen at map ({lp.x:.2f}, {lp.y:.2f}))")
+        lp = self.last_person
+        self.last_dist = math.dist((robot[0], robot[1]), (lp.x, lp.y))
+        if not fresh:
+            self.state = "searching"           # 短暫沒看到：保留上一個目標，不發新的
+            return Tick("searching")
+        goal, moving = follow_goal(robot, (lp.x, lp.y), self.standoff, c["min_dist_m"])
+        if moving and not _in_bounds(goal.x, goal.y, c["bounds"]):
+            return self._end("out_of_bounds", f"person {self.target} went outside the allowed area "
+                                              f"(goal ({goal.x:.2f}, {goal.y:.2f}) is out of {c['bounds']})")
+        self.state = "following" if moving else "holding"
+        if not goal.far_from(self.last_goal, c["goal_update_min_m"], c["goal_update_min_deg"]):
+            return Tick(self.state)
+        self.last_goal = goal
+        self.goals_sent += 1
+        return Tick(self.state, goal)
+
+    # ── 給 Mac 看的 JSON ─────────────────────────────────────────
+    def status(self, now: float) -> dict:
+        lp = self.last_person
+        return {"req": self.req, "state": self.state, "target_id": self.target, "reason": self.reason,
+                "elapsed_s": round(now - self.started, 1) if self.req else 0.0,
+                "dist_m": None if self.last_dist is None else round(self.last_dist, 2),
+                "last_seen_s_ago": round(now - self.last_seen, 1) if lp else None,
+                "person": None if lp is None else {"x": round(lp.x, 2), "y": round(lp.y, 2)},
+                "goal": None if self.last_goal is None else
+                {"x": round(self.last_goal.x, 2), "y": round(self.last_goal.y, 2),
+                 "yaw_deg": round(math.degrees(self.last_goal.yaw), 1)},
+                "goals_sent": self.goals_sent}
+
+
+def people_report(now: float, robot: tuple[float, float, float], people: dict[int, Person],
+                  max_age_s: float) -> dict:
+    """/follow_person/people 的內容：最近看到的人，map 位置、距離、在車子的哪個方向（+ 左、- 右）。"""
+    out = []
+    for i, p in sorted(people.items()):
+        if now - p.t > max_age_s:
+            continue
+        dx, dy = p.x - robot[0], p.y - robot[1]
+        bearing = (math.degrees(math.atan2(dy, dx) - robot[2]) + 180) % 360 - 180
+        out.append({"id": i, "x": round(p.x, 2), "y": round(p.y, 2), "dist_m": round(math.hypot(dx, dy), 2),
+                    "bearing_deg": round(bearing, 0), "seen_s_ago": round(now - p.t, 1)})
+    return {"frame": "map", "robot": {"x": round(robot[0], 2), "y": round(robot[1], 2),
+                                      "yaw_deg": round(math.degrees(robot[2]), 1)}, "people": out}

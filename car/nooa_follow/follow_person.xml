@@ -1,0 +1,30 @@
+<!--
+  Nav2 跟隨人用的行為樹（根據 Nav2 Humble 的 follow_point.xml 改的）。
+  只送一次 NavigateToPose（behavior_tree 指到這個檔案），之後 GoalUpdater 一直讀 /goal_update
+  換目標，不會自己結束（KeepRunningUntilFailure），要停就取消這個任務。
+
+  跟官方範本的差別：
+    - 不用 TruncatePath：person_follower 自己把目標放在人後方 standoff_m，也會在太近時改成「原地面對他」。
+    - 每秒重新規劃 2 次（官方 1 次）。
+
+  ⚠ 還沒在車上驗證（2026-11-29 AMR 連不上）。上車前要確認：
+    1. 車上 Nav2 有 GoalUpdater、ComputePathToPose、FollowPath、RateController、KeepRunningUntilFailure 這些 BT 節點
+       （bt_navigator 的 plugin_lib_names）。
+    2. planner_id / controller_id 跟車上 planner_server、controller_server 的名稱一樣（下面先用 Nav2 預設
+       GridBased / FollowPath）。
+    3. GoalUpdater 預設訂閱 goal_update；名稱不同時改 person_follower 的 goal_update_topic 參數。
+-->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <PipelineSequence name="FollowPerson">
+      <RateController hz="2.0">
+        <GoalUpdater input_goal="{goal}" output_goal="{updated_goal}">
+          <ComputePathToPose goal="{updated_goal}" path="{path}" planner_id="GridBased"/>
+        </GoalUpdater>
+      </RateController>
+      <KeepRunningUntilFailure>
+        <FollowPath path="{path}" controller_id="FollowPath"/>
+      </KeepRunningUntilFailure>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>

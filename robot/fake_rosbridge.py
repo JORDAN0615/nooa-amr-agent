@@ -12,6 +12,9 @@
     /rosout「Successfully localized」，並像 guard 一樣直接把 map 位置改成 VGL 的結果
   - /initialpose：把 map 位置設成收到的值（guard 的 Pose estimate）
   - /odom：輪子里程（含速度，給「是否靜止」用）
+  - 跟隨人（車上 person_follower 節點的替身，用同一份 robot/follow_core.py）：
+    self.people = {編號: (map x, y)} 就是「追蹤器看到的人」；/follow_person/cmd 收指令，
+    車子往 follow_core 算出的目標開，發 /follow_person/status、/follow_person/people
 
 執行：uv run python -m robot.fake_rosbridge   （ws://localhost:9090）
 """
@@ -26,13 +29,16 @@ import uuid as uuidlib
 
 import websockets
 
+from robot.follow_core import FollowController, Person, people_report
+
 
 class FakePerceptor:
     def __init__(self, drive_speed: float = 5.0, tracking: bool = True, nodes=None):
         self.x, self.y, self.yaw = 0.0, 0.0, 0.0
         self.speed = drive_speed            # 模擬速度（m/s），測試時開快一點
         self.tracking = tracking
-        self.nodes = nodes if nodes is not None else ["/nvblox_node", "/bt_navigator", "/visual_slam_node"]
+        self.nodes = nodes if nodes is not None else ["/nvblox_node", "/bt_navigator", "/visual_slam_node",
+                                                      "/person_follower"]
         self.goals: dict[tuple, int] = {}   # uuid -> status
         # global costmap：map 座標的長方形障礙物 (x1, y1, x2, y2)；costmap 會往外加 inscribed 一圈（值 99）
         self.obstacles: list[tuple[float, float, float, float]] = []
@@ -85,6 +91,60 @@ class FakePerceptor:
         self.depth_mount = (0.249, 0.0, 0.101)
         self.depth_moving = False                        # True：拍照時讓車子動一下（測「動了就不算」）
         self.set_depth(lambda u, v: 2000)
+        # 跟隨人
+        self.people: dict[int, tuple[float, float]] = {}
+        self.follow = FollowController()
+        self.follower_alive = True          # False：車上節點當掉（不回狀態）
+        self.follow_cmds: list[dict] = []
+        self.follow_goals: list = []        # 發到 /goal_update 的目標
+        self._follow_goal = None
+        self._follow_state = None
+
+    # ── 跟隨人 ──
+    def _people_now(self) -> dict:
+        now = time.monotonic()
+        return {i: Person(i, x, y, now) for i, (x, y) in self.people.items()}
+
+    def on_follow_cmd(self, c: dict) -> None:
+        self.follow_cmds.append(c)
+        if not self.follower_alive:
+            return
+        now = time.monotonic()
+        if c["cmd"] == "follow":
+            self.follow.stop("replaced by a new follow command")
+            self._follow_goal = None
+            self.follow.start(now, c["req"], c["id"], self._people_now(), self.reported_pose(),
+                              c.get("max_s"), c.get("standoff_m"))
+        elif c["cmd"] == "keepalive":
+            self.follow.keepalive(now, c["req"])
+        elif c["cmd"] == "stop" and c.get("req") == self.follow.req:
+            self.follow.stop()
+        asyncio.create_task(self.broadcast("/follow_person/status", {"data": json.dumps(self.follow.status(now))}))
+
+    async def follow_tick(self) -> None:
+        now = time.monotonic()
+        ok = self.health["reason"] == "ok" and self.health["localized"] == "True"
+        tk = self.follow.step(now, self.reported_pose(), self._people_now(), ok, self.health["reason"])
+        if tk.goal is not None:
+            self.follow_goals.append(tk.goal)
+            self._follow_goal = tk.goal
+        if self.follow.active and self._follow_goal is not None:   # 模擬 Nav2 跟隨行為樹：往最新的目標開
+            g = self._follow_goal
+            d = math.dist((self.x, self.y), (g.x, g.y))
+            step = min(d, self.speed * 0.1)
+            if d > 1e-6:
+                self.x += (g.x - self.x) / d * step
+                self.y += (g.y - self.y) / d * step
+            self.v = step / 0.1
+            self.yaw = math.degrees(g.yaw)
+        elif self._follow_goal is not None:
+            self._follow_goal, self.v = None, 0.0
+        if self.follow.state != self._follow_state or self._tick % 5 == 0:
+            self._follow_state = self.follow.state
+            await self.broadcast("/follow_person/status", {"data": json.dumps(self.follow.status(now))})
+        if self._tick % 5 == 0:
+            rep = people_report(now, self.reported_pose(), self._people_now(), 3.0)
+            await self.broadcast("/follow_person/people", {"data": json.dumps(rep)})
 
     def set_depth(self, fn) -> None:
         """fn(u, v) -> 深度（公釐，0 = 沒有值），u, v 是深度圖的像素。"""
@@ -248,6 +308,8 @@ class FakePerceptor:
                                                                    "angular": {"x": 0.0, "y": 0.0, "z": self.w}}}})
             subs = set().union(*self.clients.values())
             self._tick = getattr(self, "_tick", 0) + 1
+            if self.follower_alive:
+                await self.follow_tick()
             if "/global_costmap/costmap" in subs and self.costmap_alive and self._tick % 5 == 1:
                 await self.broadcast("/global_costmap/costmap", self.costmap_msg())
             if "/tf_static" in subs:
@@ -362,6 +424,8 @@ class FakePerceptor:
                     if m["topic"] == "/goal_pose":
                         key = tuple(uuidlib.uuid4().bytes)
                         asyncio.create_task(self.run_goal(key, m["msg"]))
+                    elif m["topic"] == "/follow_person/cmd":
+                        self.on_follow_cmd(json.loads(m["msg"]["data"]))
                     elif m["topic"] == "/visual_localization/trigger_localization":
                         self.trigger_vgl()
                     elif m["topic"] == "/initialpose":

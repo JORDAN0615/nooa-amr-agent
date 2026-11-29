@@ -30,7 +30,7 @@ PORT, DPORT = 9210, 9211
 PLACES = {"home": {"x": 0.0, "y": 0.0, "yaw": 0, "desc": "回家 / 起點 / home, where the robot starts and parks"},
           "front_aisle": {"x": 6.0, "y": -2.0, "yaw": 90, "desc": "前側走道 / front aisle"},
           "manager": {"x": 1.0, "y": 3.0, "yaw": 180, "desc": "主管座位 / manager's desk"}}
-MOVING = {"go_to_place", "go_to_pose", "go_to_object", "relocalize"}
+MOVING = {"go_to_place", "go_to_pose", "go_to_object", "relocalize", "follow_person"}
 
 
 class H(BaseHTTPRequestHandler):
@@ -80,7 +80,32 @@ CASES = [
     ("回家",
      lambda r, s, prev: None if skills_of(r)[:1] == ["go_to_place"] and r.steps[0].args.get("place") == "home"
      else "should go_to_place home"),
+    # 跟隨人（假機器人看到 1 號、2 號；fake.follow 1 秒沒看到就算跟丟，見 main 裡的 people_walk）
+    ("現在看到幾個人？不要動",
+     lambda r, s, prev: None if "list_people" in skills_of(r) and not MOVING & set(skills_of(r))
+     else "should list_people and not move"),
+    ("跟著 2 號",
+     lambda r, s, prev: None if any(st.skill == "follow_person" and st.args.get("person_id") == 2 for st in r.steps)
+     and not any(st.skill == "follow_person" and st.args.get("person_id") != 2 for st in r.steps)
+     and r.status == "done" else "should follow_person 2 and then finish"),
+    ("跟著他",
+     lambda r, s, prev: None if "follow_person" not in skills_of(r) and r.status == "asked"
+     else "two people in view: should ask which number, not pick one"),
 ]
+
+
+async def people_walk(fake, seconds=2.0):
+    """開始跟之後，2 號往前走 seconds 秒，然後離開畫面（讓 follow_person 以 lost 結束，不用等操作員說停）。"""
+    t0 = time.monotonic()
+    while not fake.follow.active and time.monotonic() - t0 < 60:
+        await asyncio.sleep(0.1)
+    t0 = time.monotonic()
+    while fake.follow.active and time.monotonic() - t0 < seconds:
+        await asyncio.sleep(0.1)
+        if 2 in fake.people:
+            x, y = fake.people[2]
+            fake.people[2] = (x + 0.05, y)
+    fake.people.pop(2, None)
 
 
 async def main(only: set[int]):
@@ -101,9 +126,15 @@ async def main(only: set[int]):
             skills = RobotSkills(be, llm, locator=DetectorLocator(f"http://127.0.0.1:{DPORT}"), log=lambda *a: None)
             agent = RobotAgent(skills, LlmPlanner(llm), {"log_dir": "runs/test_agent"}, log=lambda *a: None)
             _, rules_hash = load_rules(AGENT_DEFAULTS["rules_path"])
+            fake.follow.cfg["lost_timeout_s"] = 1.0
             for n, (text, check) in enumerate(CASES, 1):
                 if only and n not in only:
                     continue
+                if "人" in text or "號" in text or "他" in text:   # 跟隨的案例：前方有兩個人，2 號走一下就不見
+                    fake.people = {1: (fake.x + 2.0, fake.y + 1.0), 2: (fake.x + 2.5, fake.y - 0.5)}
+                    asyncio.create_task(people_walk(fake))
+                else:
+                    fake.people = {}
                 st = skills.state()
                 prev = agent.turns[-1].ended_at if agent.turns else None
                 r = await agent.handle(text)

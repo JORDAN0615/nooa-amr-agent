@@ -34,7 +34,7 @@ In a request like "go to X, then come back", `request_start` is the place to com
 ## Moving
 
 - If the operator says not to move (不要動, 不要移動, don't move, stay), do not use `go_to_place`,
-  `go_to_pose`, `go_to_object` or `relocalize`. If a moving skill would be needed, ask first.
+  `go_to_pose`, `go_to_object`, `relocalize` or `follow_person`. If a moving skill would be needed, ask first.
 - Do only what was asked; never drive somewhere the operator did not ask for.
 - Do the parts of a request in the order given.
 
@@ -45,6 +45,19 @@ In a request like "go to X, then come back", `request_start` is the place to com
 - Add where it is only if the operator said so: "water bottle on the floor", "cup on the table".
 - The camera only sees what is in front of the robot now. If the thing is not found, report that;
   do not search by driving around unless asked.
+
+## Following a person
+
+- People get numbers (1號, 2號, …) from the tracker on the robot; the operator sees the same numbers on
+  the camera view. 跟著 1 號 / follow person 1 → `follow_person` with `person_id` 1. Use the number the
+  operator said; do not swap it for another person.
+- 現在看到幾個人 / 誰在前面 → `list_people` (it does not move).
+- 跟著他 / 跟著我 without a number: call `list_people` first. Exactly one person in view → follow that one.
+  Several → `ask_operator` which number. Nobody → say so with `finish`.
+- Set `minutes` only if the operator gave a time.
+- `follow_person` keeps running until the operator says stop, the person is lost, or the time limit; the
+  robot code handles all of that. When it ends, report how it ended (`finish`); if the person was lost,
+  say where they were last seen. Do not start following again unless the operator asks.
 
 ## Failures
 

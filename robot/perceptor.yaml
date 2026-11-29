@@ -173,6 +173,18 @@ operator:
 required_nodes:
   nvblox: /nvblox_node     # ✔
   nav2: /bt_navigator      # ✔
+  follower: /person_follower   # car/nooa_follow（跟隨人）；還沒上車（2026-11-29）
+
+# 跟隨人（robot/agent.py 的 follow_person 技能 ↔ 車上 car/nooa_follow/person_follower_node.py）。
+# 偵測、編號、深度轉座標都在車上（yolo_ros），Mac 只送指令、收狀態；安全規則在車上的 follow_core.py。
+follow:
+  cmd_topic: /follow_person/cmd         # std_msgs/String JSON：follow / keepalive / stop
+  status_topic: /follow_person/status   # std_msgs/String JSON：state、reason、距離…
+  people_topic: /follow_person/people   # std_msgs/String JSON：看到的人（編號、map 位置、距離、方向）
+  keepalive_s: 1.0          # 每幾秒送一次 keepalive（車上超過 3 s 沒收到就停）
+  start_timeout_s: 3.0      # 送出 follow 後幾秒內要收到回應
+  status_timeout_s: 3.0     # 跟隨中多久沒收到狀態就送 stop、回報錯誤
+  max_minutes: 5            # agent 一次最多能要求跟多久（車上 max_duration_s 也是 300）
 
 # 看圖定位（A 方法）用的相機。Orbbec 相機 front_upper_window，彩色和深度是不同感測器：
 #   彩色 1280x720  K: fx=611.99 fy=612.11 cx=637.01 cy=363.62（有輕微畸變）

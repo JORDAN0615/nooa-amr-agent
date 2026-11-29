@@ -57,8 +57,9 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 | `object_nav.py` | **看到東西就走過去**：`ObjectLocator`（模型框物體）→ `Ros2Backend.capture_rgbd()`（彩色＋深度＋CameraInfo＋拍照當下位置，動了就不算）→ 彩色框換算到深度圖（內參不同、左右差 2.4 cm）→ `geometry.py` 算 map 座標 → 檢查（看得到、有深度、0.4–5 m、離地高度合理、在範圍內）→ `navigate_pose`。每次在 `runs/object_images/` 留照片、框和 JSON |
 | `geometry.py` | 像素＋深度 → 相機 → 車子 → map → 停車點（純數學） |
 | `parking.py` | 物體周圍找停車點：Nav2 global costmap 上車身外框放得下（跟 Smac 一樣只看 lethal＋未知），再用 `/compute_path_to_pose` 確認開得到 |
+| `follow_core.py` | **跟隨人的規則**（純 Python，車上節點和假車共用同一份）：目標放在人後方 1 m、太近不前進、跟丟／沒 keepalive／時間到／定位壞／超出範圍就結束 |
 | `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機（彩色、深度、CameraInfo、`/tf_static`） |
-| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_parking`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_parking`、`test_follow`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
 
 ## 4. 定位修復怎麼運作
 
@@ -158,7 +159,27 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 - **改完 AGENT.md 就跑檢查清單**：`uv run python -m robot.test.eval_agent_rules`（真 deepseek、假車，8 條常用指令，結果在 `runs/agent_eval/`）。第一版 8/8 通過，每步最久 5.6 s；「走到水壺再走回來」12.9 s。
 - 查模型為什麼慢：206 的 `http://172.17.5.206:8080/metrics`（最近 12 個請求的 token 數、耗時），本機 NOOA viewer 的 trace 有每次的思考內容和輸出。
 
+## 6d. 跟隨人（2026-11-29，Mac 端完成，還沒上車）
+
+- Demo：Foxglove 上看到車上追蹤器標的「1 號、2 號」，跟 agent 說「跟著 1 號」，車子一直跟著那個人，說「停」就停。
+- **分工**：看（偵測 person、BoT-SORT 編號、深度轉 3D）用現成的 **yolo_ros 4.7.1（Python 版）**，`target_frame=base_link`；
+  動（選人、map 座標、Nav2 跟隨行為樹、安全規則）全部自己寫。不用新版 C++ yolo_ros（Jetson 要自己編 ONNX Runtime）。
+- **車上**（`car/nooa_follow/`，未部署）：`person_follower_node.py` 把 base_link 位置用**影像時間戳**轉到 map
+  （yolo_ros 查 TF 用最新時間，轉彎時會偏），用 `follow_core.py` 決定目標，送一次 NavigateToPose
+  （`behavior_tree=follow_person.xml`，GoalUpdater 讀 `/goal_update`），之後只更新目標；結束就取消、解除 `/speed_limit`。
+  上車步驟和要確認的事在 `car/nooa_follow/README.md`。
+- **Mac ↔ 車上**：`/follow_person/{cmd,status,people}`，都是 JSON `std_msgs/String`（rosbridge 不用裝 yolo_msgs）。
+  Mac 每秒送 keepalive，車上 3 s 沒收到就自己停（agent 當掉、WiFi 斷了也會停）。
+- **agent**：`list_people`（不動）、`follow_person(person_id, minutes?)`（會動，上限 `follow.max_minutes`）；
+  AGENT.md 加「跟隨人」規則（沒說編號、看到不只一個人 → 問）。互動模式執行中輸入「停」可以中斷任何技能
+  （`RobotAgent.request_stop()`；Nav2 目標或跟隨都會取消）。
+- 測試：`uv run python -m robot.test.test_follow`（規則＋假車上節點＋說停／Ctrl-C／定位壞／節點沒回應）；
+  `eval_agent_rules` 第 9–11 條是跟隨的指令。
+
 ## 7. 待辦
+
+0. 跟隨人上車（AMR 連得上之後，見 `car/nooa_follow/README.md`）：先只讀確認 Hawk topic、Nav2 BT 節點、GPU；
+   裝 yolo_ros、轉 TensorRT（要同意）；看編號穩不穩；Jordan 在現場低速試跟。BoT-SORT 編號常換的話，再加 map 上的編號保持。
 
 1. 真車上再跑一次對著紙箱的完整 agent 測試。車子會動，Jordan 要在現場。
 2. 加速（使用者已經抱怨太慢）：

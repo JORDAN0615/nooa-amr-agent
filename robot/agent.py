@@ -8,7 +8,9 @@
 分層（NV 投影片）：
   System 2  OperatorPlanner（NOOA Predict）：每一輪看「指令、目前狀況、做過什麼和結果」，選「一個」技能和參數。
   System 1  RobotSkills 的技能：確定性程式，自帶安全檢查，回傳結構化結果（成功或錯誤訊息）。
-              go_to_place / go_to_pose / look_for / go_to_object / where_am_i / relocalize / ask_operator / finish
+              go_to_place / go_to_pose / look_for / go_to_object / where_am_i / relocalize /
+              list_people / follow_person / ask_operator / finish
+              follow_person：車上的 person_follower（car/nooa_follow）偵測、編號、跟隨；安全規則在車上。
               導航途中定位壞掉 → 技能自己呼叫 agentic_recover（另一個 agent）修好再重試一次；上層不用管。
   System 0  Nav2、馬達。
 
@@ -88,7 +90,9 @@ class Observation(BaseModel):
 
 
 Skill = Literal["go_to_place", "go_to_pose", "look_for", "go_to_object", "where_am_i", "relocalize",
-                "ask_operator", "finish"]
+                "list_people", "follow_person", "ask_operator", "finish"]
+MOVING_SKILLS = ("go_to_place", "go_to_pose", "go_to_object", "relocalize", "follow_person")
+STOP_WORDS = ("停", "停止", "停下", "停下來", "別跟了", "不要跟了", "stop", "halt")
 
 
 class OperatorAction(BaseModel):
@@ -99,6 +103,10 @@ class OperatorAction(BaseModel):
     yaw_deg: float | None = Field(None, description="go_to_pose: heading in degrees (0 = +x, counter-clockwise).")
     object: str | None = Field(None, description="look_for / go_to_object: short ENGLISH description of a thing, "
                                                   "e.g. 'water bottle on the floor'.")
+    person_id: int | None = Field(None, description="follow_person: the person's number from list_people "
+                                                     "(the operator says e.g. '1號' / 'person 1').")
+    minutes: float | None = Field(None, description="follow_person: how long to follow at most, only if the "
+                                                     "operator said so.")
     message: str | None = Field(None, description="ask_operator: the question; finish: a short summary for the "
                                                    "operator (in the operator's language).")
     reason: str = Field(description="One sentence: why this is the right next step.")
@@ -123,6 +131,11 @@ class OperatorPlanner(Agent):
         - go_to_object(object): find a thing in the front camera and drive to stop in front of it, facing it.
           Things are not named places. The camera only sees what is in front of the robot now.
         - where_am_i(): current position and localization health.
+        - list_people(): the people the robot sees now, each with a number (1, 2, ...) given by the tracker on
+          the robot, distance and direction. Does not move.
+        - follow_person(person_id, minutes?): keep following that person until the operator says stop, the
+          person is lost, or the time limit. It MOVES the robot. person_id must be a number the operator said
+          or one from list_people.
         - relocalize(): fix the robot's localization (the robot may turn in place or move up to 0.5 m to get a
           better camera view; safety checks decide whether a new pose is accepted). Use when the operator asks
           to re-localize / says the robot is lost or its position is wrong, or when robot.localization_ok is
@@ -134,7 +147,7 @@ class OperatorPlanner(Agent):
         - finish(message): the request is done (or cannot be done); summarise what actually happened.
         Rules: do the request's parts in order. Do not repeat a skill that already failed the same way more
         than once. Never drive to places or poses the operator did not ask for, and never use a skill that moves
-        the robot (go_to_*, relocalize) when the operator said not to move. If relocalize (or a driving skill's
+        the robot (go_to_*, relocalize, follow_person) when the operator said not to move. If relocalize (or a driving skill's
         automatic re-localization) failed, stop with ask_operator or finish; a person must help."""
         ...
 
@@ -261,6 +274,46 @@ class RobotSkills:
     async def where_am_i(self) -> str:
         return json.dumps(self.state(), ensure_ascii=False)
 
+    async def list_people(self) -> str:
+        """車上追蹤器現在看到的人（編號是 yolo_ros 給的）。不動。"""
+        ps = (await self.be.people())["people"]
+        if not ps:
+            return "no people in view now"
+        return "people in view: " + "; ".join(
+            f"person {p['id']}: {p['dist_m']:.1f} m away, {_side(p['bearing_deg'])}, at map ({p['x']}, {p['y']})"
+            for p in ps)
+
+    async def follow_person(self, person_id: int, minutes: float | None = None) -> str:
+        """一直跟著 person_id，直到操作員說停（RobotAgent 取消這個技能）、跟丟或時間到。"""
+        if self.dry_run:
+            ps = {p["id"]: p for p in (await self.be.people())["people"]}
+            if person_id not in ps:
+                raise RobotError(f"person {person_id} is not in view now (in view: {sorted(ps) or 'nobody'})")
+            return f"[dry-run] would follow person {person_id} (now {ps[person_id]['dist_m']:.1f} m away)"
+        cap = self.be.cfg["follow"]["max_minutes"]
+        max_s = min(minutes or cap, cap) * 60
+        seen = {"state": None}
+
+        def on_status(st: dict) -> None:
+            if st["state"] != seen["state"]:
+                seen["state"] = st["state"]
+                d = st.get("dist_m")
+                self.log(f"[follow] {st['state']}" + (f"（離 {person_id} 號 {d} m）" if d is not None else "")
+                         + (f"：{st['reason']}" if st.get("reason") else ""))
+        st = await self.be.follow_person(person_id, max_s, on_status=on_status)
+        text = (f"followed person {person_id} for {st['elapsed_s']:.0f} s; ended: {st['state']} "
+                f"({st['reason']})")
+        if st["state"] in ("stopped", "lost", "timeout"):  # 正常的結束方式
+            return text
+        raise RobotError(text)
+
+
+def _side(bearing_deg: float) -> str:
+    b = bearing_deg
+    if abs(b) <= 15:
+        return "straight ahead"
+    return f"{abs(b):.0f}° to the {'left' if b > 0 else 'right'}"
+
 
 # ── System 2 迴圈 ────────────────────────────────────────────────
 def _args(a: OperatorAction) -> dict:
@@ -305,6 +358,12 @@ def validate(a: OperatorAction, skills: RobotSkills, history: list[StepRecord], 
     elif a.skill in ("ask_operator", "finish"):
         if not a.message:
             return f"{a.skill} needs `message`"
+    elif a.skill == "follow_person":
+        if a.person_id is None:
+            return "follow_person needs person_id (a number from list_people or one the operator said)"
+        cap = be.cfg.get("follow", {}).get("max_minutes", 5)
+        if a.minutes is not None and not (0 < a.minutes <= cap):
+            return f"minutes must be between 0 and {cap}"
     elif a.skill == "relocalize":
         if any(h.skill == "relocalize" and not h.ok and not h.result.startswith("REJECTED") for h in history):
             return "relocalize already failed for this request; a person must help (use ask_operator)"
@@ -332,6 +391,10 @@ async def _run(a: OperatorAction, s: RobotSkills) -> str:
         return await s.where_am_i()
     if a.skill == "relocalize":
         return await s.relocalize()
+    if a.skill == "list_people":
+        return await s.list_people()
+    if a.skill == "follow_person":
+        return await s.follow_person(a.person_id, a.minutes)
     raise ValueError(a.skill)
 
 
@@ -351,6 +414,29 @@ class RobotAgent:
         self.s, self.planner, self.log = skills, planner, log
         self.cfg = {**AGENT_DEFAULTS, **(cfg or {})}
         self.turns: list[PastTurn] = []
+        self._stop = asyncio.Event()
+
+    def request_stop(self) -> None:
+        """操作員說「停」：中斷正在跑的技能（Nav2 目標取消、跟隨停止），這句話就結束。"""
+        self._stop.set()
+
+    async def _run_stoppable(self, a: OperatorAction) -> str | None:
+        """跑一個技能；操作員說停就取消它並回傳 None。這句話本身被取消（Ctrl-C）時也一定取消技能。"""
+        run = asyncio.ensure_future(_run(a, self.s))
+        stop = asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait({run, stop}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            run.cancel()
+            stop.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            raise
+        if run.done():
+            stop.cancel()
+            return run.result()                           # RobotError 照樣往上丟
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        return None
 
     async def handle(self, request: str) -> TurnResult:
         t0 = time.monotonic()
@@ -363,6 +449,7 @@ class RobotAgent:
         known = {"request_start": start, **{f"earlier_turns[{i}].ended_at": t.ended_at
                                             for i, t in enumerate(self.turns)}}
         steps: list[StepRecord] = []
+        self._stop.clear()
         invalid = 0
         status, message = "stopped", f"used all {c['max_steps']} steps without finishing"
         for i in range(1, c["max_steps"] + 1):
@@ -400,9 +487,15 @@ class RobotAgent:
                 break
             self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)}（想了 {dsec} s）：{a.reason}")
             try:
-                out, ok = await _run(a, self.s), True
+                out, ok = await self._run_stoppable(a), True
             except RobotError as e:
                 out, ok = f"ERROR: {e}", False
+            if out is None:
+                steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
+                                        result="STOPPED by the operator", decide_s=dsec))
+                status, message = "stopped", f"已依照指示停止（{a.skill} 已中斷）。"
+                self.log(f"[agent]   → 操作員要求停止，{a.skill} 已中斷")
+                break
             steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=ok, result=out,
                                     decide_s=dsec))
             self.log(f"[agent]   → {out}")
@@ -453,15 +546,39 @@ async def main(requests: list[str], url: str | None, dry_run: bool) -> None:
             if requests:
                 _print(await agent.handle(" ".join(requests)))
                 return
-            print("輸入指令（空白行結束）" + ("；dry-run：車子不會動" if dry_run else ""))
-            while True:
-                try:
-                    text = (await asyncio.to_thread(input, "> ")).strip()
-                except EOFError:
-                    break
+            print("輸入指令（空白行結束；執行中說「停」可以中斷）" + ("；dry-run：車子不會動" if dry_run else ""))
+            lines: asyncio.Queue = asyncio.Queue()
+
+            async def reader():                          # 執行中也要能讀到「停」
+                while True:
+                    try:
+                        t = await asyncio.to_thread(input, "> ")
+                    except EOFError:
+                        await lines.put(None)
+                        return
+                    await lines.put(t.strip())
+            rd = asyncio.create_task(reader())
+            quit_ = False
+            while not quit_:
+                text = await lines.get()
                 if not text:
                     break
-                _print(await agent.handle(text))
+                turn = asyncio.create_task(agent.handle(text))
+                while not turn.done():
+                    get = asyncio.create_task(lines.get())
+                    done, _ = await asyncio.wait({turn, get}, return_when=asyncio.FIRST_COMPLETED)
+                    if get not in done:
+                        get.cancel()
+                        continue
+                    t = get.result()
+                    if t is None or t.lower() in STOP_WORDS:
+                        quit_ = t is None
+                        agent.request_stop()
+                        print("[agent] 收到「停」，正在停止…")
+                    elif t:
+                        print("（還在執行上一句；說「停」可以中斷）")
+                _print(turn.result())
+            rd.cancel()
     finally:
         await llm.aclose()
 

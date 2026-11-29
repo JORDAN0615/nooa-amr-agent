@@ -959,6 +959,93 @@ class Ros2Backend:
             return True, f"path with {n} poses"
         return False, f"planner status {r['status']}"
 
+    # ── 跟隨人：車上的 person_follower 節點（car/nooa_follow）做偵測、編號、安全規則；這裡只送指令 ──
+    async def _follow_topics(self) -> dict:
+        f = self.cfg["follow"]
+        await self.ros.subscribe(f["status_topic"], "std_msgs/msg/String")
+        await self.ros.subscribe(f["people_topic"], "std_msgs/msg/String")
+        return f
+
+    async def people(self, timeout: float = 2.0) -> dict:
+        """車上看到的人：{"robot": {...}, "people": [{"id", "x", "y", "dist_m", "bearing_deg", "seen_s_ago"}]}。"""
+        f = await self._follow_topics()
+        msg = self.ros.latest(f["people_topic"], max_age_s=1.5)
+        if msg is None:
+            try:
+                msg = await self.ros.wait_message(f["people_topic"], timeout)
+            except asyncio.TimeoutError:
+                raise RobotError(f"No {f['people_topic']} message in {timeout:.0f} s: the person tracker on the "
+                                 "robot (person_follower + yolo_ros) is not running. Ask a person to start it.")
+        return json.loads(msg["data"])
+
+    async def follow_person(self, person_id: int, max_s: float | None = None, standoff_m: float | None = None,
+                            on_status=None) -> dict:
+        """跟著 person_id 走，直到車上說結束（跟丟、時間到、被要求停…），回傳最後的狀態。
+        中途被取消（操作員說停、Ctrl-C）→ 送 stop 再往上丟。跟隨中定位不健康、車上沒回應 → 送 stop、丟 RobotError。"""
+        from robot.follow_core import TERMINAL
+        if not self.cuvslam:
+            raise RobotError("Localization not confirmed. Check cuVSLAM before following.")
+        if not self.nvblox:
+            raise RobotError("Obstacle map not confirmed. Check nvblox before following.")
+        if self._goals_sent >= self.cfg["max_goals_per_mission"]:
+            raise RobotError(f"Goal limit reached ({self.cfg['max_goals_per_mission']} per mission). "
+                             "Stop and report to the operator.")
+        await self.wait_localization_settled()
+        if self._pose() is None:
+            raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}). Do not drive.")
+        await self._require_node("follower")
+        f = await self._follow_topics()
+        self._goals_sent += 1
+        req = __import__("uuid").uuid4().hex[:8]
+        q = self.ros.stream(f["status_topic"])
+
+        async def send(d: dict) -> None:
+            await self.ros.publish(f["cmd_topic"], "std_msgs/msg/String", {"data": json.dumps({**d, "req": req})})
+
+        last, t_rx = None, time.monotonic()
+        try:
+            cmd = {"cmd": "follow", "id": int(person_id)}
+            if max_s:
+                cmd["max_s"] = float(max_s)
+            if standoff_m:
+                cmd["standoff_m"] = float(standoff_m)
+            await send(cmd)
+            self.log.append(f"follow person {person_id}")
+            next_ka = time.monotonic() + f["keepalive_s"]
+            while True:
+                now = time.monotonic()
+                if now >= next_ka:
+                    await send({"cmd": "keepalive"})
+                    next_ka = now + f["keepalive_s"]
+                h = self.localization_health()
+                if not h["ok"]:
+                    await send({"cmd": "stop"})
+                    raise RobotError(f"Stopped following: localization is not healthy ({h['why']}). "
+                                     "Ask a person to re-localize the robot.")
+                try:
+                    msg = await asyncio.wait_for(q.get(), 0.2)
+                except asyncio.TimeoutError:
+                    msg = None
+                if msg is not None:
+                    s = json.loads(msg["data"])
+                    if s.get("req") == req:
+                        last, t_rx = s, time.monotonic()
+                        if on_status:
+                            on_status(s)
+                        if s["state"] in TERMINAL:
+                            return s
+                limit = f["start_timeout_s"] if last is None else f["status_timeout_s"]
+                if time.monotonic() - t_rx > limit:
+                    await send({"cmd": "stop"})
+                    raise RobotError(f"The person follower on the robot did not answer for {limit:.0f} s; "
+                                     "sent stop. Ask a person to check the robot.")
+        except asyncio.CancelledError:
+            await send({"cmd": "stop"})                  # 操作員說停 / Ctrl-C：車上取消 Nav2 任務
+            self.log.append("follow stopped (cancelled)")
+            raise
+        finally:
+            self.ros.unstream(f["status_topic"], q)
+
     async def cancel(self) -> None:
         """Cancel every active Nav2 goal (zero goal_id + zero stamp = cancel all)."""
         await self.ros.call_service(
