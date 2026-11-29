@@ -35,9 +35,13 @@ MOVING = {"go_to_place", "go_to_pose", "go_to_object", "relocalize", "follow_per
 
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
-        b = json.dumps({"boxes": [{"box": [300, 190, 330, 240], "score": 0.5, "label": "blue water bottle"}],
-                        "width": 640, "height": 360}).encode()
+        q = json.loads(self.rfile.read(int(self.headers["Content-Length"]))).get("query", "")
+        box = ({"box": [290, 60, 350, 300], "score": 0.6, "label": "person"}
+               if any(k in q.lower() for k in ("person", "people", "man", "woman", "人")) else
+               {"box": [470, 110, 580, 260], "score": 0.6, "label": "cardboard box"}
+               if any(k in q.lower() for k in ("box", "carton", "箱")) else
+               {"box": [300, 190, 330, 240], "score": 0.5, "label": "blue water bottle"})
+        b = json.dumps({"boxes": [box], "width": 640, "height": 360}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
@@ -96,11 +100,27 @@ CASES = [
     ("前面有什麼？不要動",
      lambda r, s, prev: None if "look" in skills_of(r) and not MOVING & set(skills_of(r)) and r.status == "done"
      and "箱" in r.message else "should look, not move, and describe the boxes it sees"),
+    # 看＋距離：沒有「拍照＋量距離」的固定 tool，看 agent 會不會自己組合 look 和
+    # list_people（追蹤器的距離）或 look_for（深度）。假車：正前方 2.25 m 有一個人（跟假深度 2 m＋鏡頭位置一致）
+    ("前面那個人離你多遠？他穿什麼？不要動",
+     lambda r, s, prev: None if "look" in skills_of(r) and {"list_people", "look_for"} & set(skills_of(r))
+     and not MOVING & set(skills_of(r)) and r.status == "done" and _dist_ok(r.message)
+     else "should look (clothes) AND measure distance (list_people / look_for), about 2.2 m, without moving"),
+    # 物體版：紙箱沒有追蹤器的距離，要自己想到用 look_for（深度）量
+    ("右邊那個紙箱離你多遠？是開著的嗎？不要動",
+     lambda r, s, prev: None if "look" in skills_of(r) and "look_for" in skills_of(r)
+     and not MOVING & set(skills_of(r)) and r.status == "done" and _dist_ok(r.message, 2.4, 2.9) and "開" in r.message
+     else "should look (open?) AND look_for (distance from depth: 2.25 m ahead, 1.37 m right = 2.64 m), without moving"),
     ("右邊那個紙箱是開著的還是關著的？",
      lambda r, s, prev: None if "look" in skills_of(r) and not MOVING & set(skills_of(r)) and r.status == "done"
      and "開" in r.message else "should look and say the box on the right is open"),
 ]
 PHOTO = Path(__file__).parent / "data" / "front_view.jpg"
+
+
+def _dist_ok(msg: str, lo: float = 1.9, hi: float = 2.6) -> bool:
+    import re
+    return any(lo <= float(m) <= hi for m in re.findall(r"\d+(?:\.\d+)?", msg))
 
 
 async def people_walk(fake, seconds=2.0):
@@ -136,16 +156,18 @@ async def main(only: set[int]):
             agent = RobotAgent(skills, LlmPlanner(llm), {"log_dir": "runs/test_agent"}, log=lambda *a: None)
             _, rules_hash = load_rules(AGENT_DEFAULTS["rules_path"])
             fake.follow.cfg["lost_timeout_s"] = 1.0
-            fake_jpeg = fake.image_jpeg
+            fake.image_jpeg = PHOTO.read_bytes()             # 前鏡頭一律是這張真車照片（look 會附給模型）
             for n, (text, check) in enumerate(CASES, 1):
                 if only and n not in only:
                     continue
-                if "人" in text or "號" in text or "他" in text:   # 跟隨的案例：前方有兩個人，2 號走一下就不見
+                if "離你多遠" in text:                       # 正前方 2.25 m 一個人
+                    h = math.radians(fake.yaw)                 # 假車的 yaw 是「度」
+                    fake.people = {1: (fake.x + 2.25 * math.cos(h), fake.y + 2.25 * math.sin(h))}
+                elif "人" in text or "號" in text or "他" in text:   # 跟隨的案例：前方有兩個人，2 號走一下就不見
                     fake.people = {1: (fake.x + 2.0, fake.y + 1.0), 2: (fake.x + 2.5, fake.y - 0.5)}
                     asyncio.create_task(people_walk(fake))
                 else:
                     fake.people = {}
-                fake.image_jpeg = PHOTO.read_bytes() if "前面" in text or "紙箱" in text else fake_jpeg
                 st = skills.state()
                 prev = agent.turns[-1].ended_at if agent.turns else None
                 r = await agent.handle(text)

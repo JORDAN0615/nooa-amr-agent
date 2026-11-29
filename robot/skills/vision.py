@@ -8,6 +8,9 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+from PIL import Image as PILImage
+
+from robot.backend import RobotError
 from robot.skills.base import RobotSkill, tool
 
 
@@ -33,6 +36,11 @@ class Vision(RobotSkill):
         """Take a photo with the front camera now. The photo is attached to your next step."""
         d = Path(self.be.cfg.get("agent_image_dir", "runs/agent_images"))
         p = await self.be.snapshot(d / f"{time.strftime('%Y%m%d_%H%M%S')}_look.jpg")
+        try:                                       # 壞掉的照片（傳輸中斷）不要附給模型：模型伺服器會整個拒絕
+            with PILImage.open(p) as im:
+                im.verify()
+        except Exception as e:
+            raise RobotError(f"the camera photo could not be read ({e}); try look again") from e
         self.ctx.pending_images.append(p)
         st = self.ctx.state()
         return (f"photo taken with the front camera at ({st['x']:.2f}, {st['y']:.2f}), facing {st['yaw_deg']:.0f}°; "

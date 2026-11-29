@@ -197,7 +197,11 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 - 要知道物體**在哪裡**或要走過去，還是用 `look_for` / `go_to_object`（有深度、算座標）；look 不給位置。
 - **坑**：NOOA Predict 只把「單一 `Image` 參數」或 `*images` 附成圖片，**放在 list 裡的不會附**（模型看不到也不會報錯）。
   所以 `OperatorPlanner.next_action(rules, observation, *images)`。
-- 測試：`test_agent` 2c（照片只附一步、不動）；`eval_agent_rules` 12–13 用真車拍的照片 `robot/test/data/front_view.jpg`。
+- `look` 先用 PIL 檢查照片讀得了才附；讀不了就回報錯誤給 agent（壞照片會讓模型伺服器整個拒絕，整句話停掉）。
+- **沒有「拍照＋量距離」的固定 tool**：「前面那個人離你多遠？穿什麼？」agent 自己組合 `list_people`（追蹤器距離）＋`look`；
+  「右邊紙箱離多遠？開著嗎？」自己組合 `look_for`（深度）＋`look`。真模型各跑 5 次都這樣組合。
+- 測試：`test_agent` 2c（照片只附一步、不動、壞照片回報錯誤）；`eval_agent_rules` 12–15 用真車拍的照片
+  `robot/test/data/front_view.jpg`（假車前鏡頭一律是這張）。
 
 ## 7. 待辦
 

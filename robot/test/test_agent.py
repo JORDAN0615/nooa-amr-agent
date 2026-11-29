@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import threading
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from robot.agent import OperatorAction, RobotAgent, RobotSkills
@@ -124,6 +125,7 @@ async def main():
                     self.images = getattr(self, "images", []) + [list(images or [])]
                     return await super().next_action(obs, rules)
             n_goals = len(goals(fake))
+            bad_jpeg, fake.image_jpeg = fake.image_jpeg, (Path(__file__).parent / "data" / "front_view.jpg").read_bytes()
             p = Seeing(A("look"), A("where_am_i"), A("finish", message="前面有一個水壺"))
             r = await RobotAgent(skills, p, cfg, log).handle("前面有什麼？不要動")
             assert [s.skill for s in r.steps] == ["look", "where_am_i", "finish"] and r.status == "done", r.steps
@@ -131,6 +133,11 @@ async def main():
             assert p.images[1][0].read_bytes() == fake.image_jpeg and len(goals(fake)) == n_goals
             assert "attached to your next step" in r.steps[0].result
             print("  ✅ look → 照片只附在下一步給規劃模型（之後不再附）；車子沒動")
+            fake.image_jpeg = bad_jpeg                   # 壞掉的照片：look 回報錯誤給 agent，不附給模型
+            p = Seeing(A("look"), A("finish", message="相機照片壞了"))
+            r = await RobotAgent(skills, p, cfg, log).handle("前面有什麼？")
+            assert not r.steps[0].ok and "could not be read" in r.steps[0].result and p.images == [[], []], r.steps
+            print("  ✅ 照片讀不了 → look 回報錯誤給 agent，不附給模型（模型伺服器不會整個拒絕）")
 
             # 2c. 編出來的座標不准開；操作員親口說的數字可以
             n = len(goals(fake))

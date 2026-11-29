@@ -47,6 +47,8 @@ class Navigation(RobotSkill):
     | explicit coordinates | `go_to_pose` with exactly those numbers |
 
     For `go_to_pose`, copy x, y and yaw_deg exactly from one of these sources. Code checks this.
+    A place name that is not in `places` (e.g. 廚房 when there is no kitchen): use `ask_operator`, name the
+    known places, and ask which one they mean (or whether to add a new place). Do not just `finish`.
     In a request like "go to X, then come back", `request_start` is the place to come back to.
     """
 
