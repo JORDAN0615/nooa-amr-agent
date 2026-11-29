@@ -118,6 +118,20 @@ async def main():
             assert all(s.decide_s is not None for s in r.steps), r.steps
             print("  ✅「去 A 貨架再走回來」→ agent 拿到這句話開始的位置 → 回到原處；AGENT.md 有交給模型；每步記決策時間")
 
+            # 2c. look：拍前鏡頭 → 照片只附在下一步給規劃模型自己看；不會動
+            class Seeing(Script):
+                async def next_action(self, obs, rules="", images=None):
+                    self.images = getattr(self, "images", []) + [list(images or [])]
+                    return await super().next_action(obs, rules)
+            n_goals = len(goals(fake))
+            p = Seeing(A("look"), A("where_am_i"), A("finish", message="前面有一個水壺"))
+            r = await RobotAgent(skills, p, cfg, log).handle("前面有什麼？不要動")
+            assert [s.skill for s in r.steps] == ["look", "where_am_i", "finish"] and r.status == "done", r.steps
+            assert [len(i) for i in p.images] == [0, 1, 0], p.images        # 只有 look 之後那一步有照片
+            assert p.images[1][0].read_bytes() == fake.image_jpeg and len(goals(fake)) == n_goals
+            assert "attached to your next step" in r.steps[0].result
+            print("  ✅ look → 照片只附在下一步給規劃模型（之後不再附）；車子沒動")
+
             # 2c. 編出來的座標不准開；操作員親口說的數字可以
             n = len(goals(fake))
             p = Script(A("go_to_pose", x=1.234, y=-0.777, yaw_deg=0), A("finish", message="x"))

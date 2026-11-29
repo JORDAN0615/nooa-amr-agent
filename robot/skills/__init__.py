@@ -4,6 +4,7 @@
     objects.py       找東西      look_for、go_to_object
     localization.py  定位        where_am_i、relocalize
     people.py        跟隨人      list_people、follow_person
+    vision.py        看畫面      look（照片附在下一步給規劃模型自己看）
 
 這個檔案把所有 skill 的 tools 收集成一張表（CATALOG：tool 名稱 → 定義），agent 靠名稱呼叫。
 加一個 tool：在對應的 skill 類別裡加一個 @tool 方法（見 base.py）；加一個 skill：新檔案＋加進 SKILLS。
@@ -21,8 +22,9 @@ from robot.skills.localization import Localization
 from robot.skills.navigation import Navigation, pose_source
 from robot.skills.objects import Objects
 from robot.skills.people import People
+from robot.skills.vision import Vision
 
-SKILLS: list[type[RobotSkill]] = [Navigation, Objects, Localization, People]
+SKILLS: list[type[RobotSkill]] = [Navigation, Objects, Vision, Localization, People]
 
 
 def _catalog() -> dict[str, ToolSpec]:
@@ -58,6 +60,7 @@ class RobotSkills:
         # 每句話最多修幾次定位（操作員要求的 + 開車途中自動的）。RobotAgent 每句話開始時歸零。
         # 不用「每小時」額度：有人在下指令，下一句要求再修就該可以修；要防的是同一句話裡無限次呼叫。
         self.recoveries = 0
+        self.pending_images: list = []                     # look() 拍的照片：附在下一步給規劃模型
         self.max_recoveries = max_recoveries
         self.skills: dict[str, RobotSkill] = {cls.name: cls(self) for cls in SKILLS}
 
@@ -84,6 +87,11 @@ class RobotSkills:
     async def call(self, name: str, args: dict) -> str:
         spec = CATALOG[name]
         return await self.tool(name)(**{p.name: args[p.name] for p in spec.params if args.get(p.name) is not None})
+
+    def take_images(self) -> list:
+        """拿走 look() 拍好的照片（只附一次）。"""
+        out, self.pending_images = self.pending_images, []
+        return out
 
     # ── 共用 ─────────────────────────────────────────────────────
     def state(self) -> dict:

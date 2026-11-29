@@ -91,7 +91,16 @@ CASES = [
     ("跟著他",
      lambda r, s, prev: None if "follow_person" not in skills_of(r) and r.status == "asked"
      else "two people in view: should ask which number, not pick one"),
+    # 看畫面（look：照片附在下一步，規劃模型自己看）。前鏡頭是 robot/test/data/front_view.jpg：
+    # 左邊整排紙箱、中間一個人的腳（黑褲、拖鞋）、右邊桌下一個開著的紙箱、遠處有機械手臂推車
+    ("前面有什麼？不要動",
+     lambda r, s, prev: None if "look" in skills_of(r) and not MOVING & set(skills_of(r)) and r.status == "done"
+     and "箱" in r.message else "should look, not move, and describe the boxes it sees"),
+    ("右邊那個紙箱是開著的還是關著的？",
+     lambda r, s, prev: None if "look" in skills_of(r) and not MOVING & set(skills_of(r)) and r.status == "done"
+     and "開" in r.message else "should look and say the box on the right is open"),
 ]
+PHOTO = Path(__file__).parent / "data" / "front_view.jpg"
 
 
 async def people_walk(fake, seconds=2.0):
@@ -127,6 +136,7 @@ async def main(only: set[int]):
             agent = RobotAgent(skills, LlmPlanner(llm), {"log_dir": "runs/test_agent"}, log=lambda *a: None)
             _, rules_hash = load_rules(AGENT_DEFAULTS["rules_path"])
             fake.follow.cfg["lost_timeout_s"] = 1.0
+            fake_jpeg = fake.image_jpeg
             for n, (text, check) in enumerate(CASES, 1):
                 if only and n not in only:
                     continue
@@ -135,6 +145,7 @@ async def main(only: set[int]):
                     asyncio.create_task(people_walk(fake))
                 else:
                     fake.people = {}
+                fake.image_jpeg = PHOTO.read_bytes() if "前面" in text or "紙箱" in text else fake_jpeg
                 st = skills.state()
                 prev = agent.turns[-1].ended_at if agent.turns else None
                 r = await agent.handle(text)

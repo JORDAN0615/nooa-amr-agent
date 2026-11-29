@@ -190,6 +190,15 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 - 設定在 `perceptor.yaml` 的 `voice:`。測試：`uv run python -m robot.test.test_voice [--e2e]`（`--e2e` 用 macOS `say` 合成中文實際辨識）。
 - 還沒用真人聲音在現場（有馬達聲）測過；吵的話把 `vad_mode` 調 3、`min_rms` 調高。
 
+## 6f. 看畫面（look，2026-11-29）
+
+- `robot/skills/vision.py` 的 `look()`（不動）：拍前鏡頭，照片**只附在下一步**給規劃模型自己看
+  （不另外問一個 VLM：規劃模型看得懂圖、也知道整段對話在做什麼）。「前面有什麼」「紙箱開著嗎」→ look → finish。
+- 要知道物體**在哪裡**或要走過去，還是用 `look_for` / `go_to_object`（有深度、算座標）；look 不給位置。
+- **坑**：NOOA Predict 只把「單一 `Image` 參數」或 `*images` 附成圖片，**放在 list 裡的不會附**（模型看不到也不會報錯）。
+  所以 `OperatorPlanner.next_action(rules, observation, *images)`。
+- 測試：`test_agent` 2c（照片只附一步、不動）；`eval_agent_rules` 12–13 用真車拍的照片 `robot/test/data/front_view.jpg`。
+
 ## 7. 待辦
 
 0. 跟隨人上車（AMR 連得上之後，見 `car/nooa_follow/README.md`）：先只讀確認 Hawk topic、Nav2 BT 節點、GPU；

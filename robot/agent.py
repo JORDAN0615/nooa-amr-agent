@@ -9,6 +9,7 @@
   System 2  OperatorPlanner（NOOA Predict）：每一輪看「指令、目前狀況、做過什麼和結果」，選「一個」技能和參數。
   System 1  robot/skills/ 的 skills（每個 = 一個領域的規則＋tools）：確定性程式，自帶安全檢查，回傳結構化結果。
               navigation（go_to_place、go_to_pose）、objects（look_for、go_to_object）、
+              vision（look：拍照，照片附在下一步，規劃模型自己看圖回答）、
               localization（where_am_i、relocalize）、people（list_people、follow_person）
               ＋ 對話控制 ask_operator / finish（harness 處理）
               導航途中定位壞掉 → tool 自己呼叫 agentic_recover（另一個 agent）修好再重試一次；上層不用管。
@@ -38,7 +39,7 @@ os.environ.setdefault("DEEPSEEK_KEY", "not-needed")  # 172.17.5.206:8080 不需�
 
 from pydantic import BaseModel, Field, create_model
 
-from nooa import Agent, strategy
+from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
@@ -127,7 +128,7 @@ class OperatorPlanner(Agent):
     errors carefully and adapt. You never control wheels directly."""
 
     @strategy(PredictStrategy())
-    async def next_action(self, rules: str, observation: Observation) -> OperatorAction:
+    async def next_action(self, rules: str, observation: Observation, *images: Image) -> OperatorAction:
         """Follow `rules` (the operator's playbook, Markdown): general rules first, then `# Skills` with each
         skill's usage rules and its tools (arguments, and whether the tool MOVES the robot).
         Choose the ONE next step for `observation.request`: put the tool name in `skill` and fill only that
@@ -138,7 +139,9 @@ class OperatorPlanner(Agent):
         Rules: do the request's parts in order. Do not repeat a tool that already failed the same way more
         than once. Never drive to places or poses the operator did not ask for, and never use a tool that
         MOVES the robot when the operator said not to move. If relocalize (or a driving tool's automatic
-        re-localization) failed, stop with ask_operator or finish; a person must help."""
+        re-localization) failed, stop with ask_operator or finish; a person must help.
+        Attached images: the photo(s) the last step's `look` took with the front camera (none otherwise). Look at
+        them yourself and use what you see; they are attached only this once."""
         ...
 
 
@@ -146,8 +149,9 @@ class LlmPlanner:
     def __init__(self, llm):
         self.llm = llm
 
-    async def next_action(self, obs: Observation, rules: str = "") -> OperatorAction:
-        return await OperatorPlanner(llm=self.llm).next_action(rules, obs)
+    async def next_action(self, obs: Observation, rules: str = "", images: list | None = None) -> OperatorAction:
+        imgs = [Image.from_file(str(p)) for p in images or []]
+        return await OperatorPlanner(llm=self.llm).next_action(rules, obs, *imgs)   # *images：NOOA 只把這種（或單一 Image 參數）附成圖片，list 不會
 
 
 # ── System 2 迴圈 ────────────────────────────────────────────────
@@ -224,6 +228,8 @@ class RobotAgent:
         steps: list[StepRecord] = []
         self._stop.clear()
         invalid = 0
+        self.s.take_images()                             # 上一句留下的照片不帶到這一句
+        images: list = []
         status, message = "stopped", f"used all {c['max_steps']} steps without finishing"
         for i in range(1, c["max_steps"] + 1):
             obs = Observation(request=request, robot=self.s.state(), request_start=start, history=steps,
@@ -233,7 +239,9 @@ class RobotAgent:
                               steps_left=c["max_steps"] - i + 1, dry_run=self.s.dry_run)
             td = time.monotonic()
             try:
-                a = await asyncio.wait_for(self.planner.next_action(obs, rules), c["decide_timeout_s"])
+                ask = self.planner.next_action(obs, rules, images=images) if images else \
+                    self.planner.next_action(obs, rules)
+                a = await asyncio.wait_for(ask, c["decide_timeout_s"])
             except Exception as e:                       # 模型掛掉：停下來，不猜使用者的意思
                 status, message = "stopped", (
                     f"the planner model did not decide within {c['decide_timeout_s']} s; nothing more was done. "
@@ -242,6 +250,7 @@ class RobotAgent:
                 self.log(f"[agent] 模型無法決定（{time.monotonic() - td:.0f} s）：{e!r}")
                 break
             dsec = round(time.monotonic() - td, 1)
+            images = []                                  # 照片只附一步
             why = validate(a, self.s, steps, c["max_retries_same"], request, known)
             if why:
                 invalid += 1
@@ -271,6 +280,7 @@ class RobotAgent:
                 break
             steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=ok, result=out,
                                     decide_s=dsec))
+            images = self.s.take_images()                # look() 拍的照片：下一步給模型看
             self.log(f"[agent]   → {out}")
         final = self.s.state()
         self.turns.append(PastTurn(request=request, outcome=f"{status}: {message}",
