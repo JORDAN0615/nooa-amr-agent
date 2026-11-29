@@ -241,3 +241,13 @@ object_nav:
 
 # Nav2 behavior server 的 action（之後做「小幅微調」nudge 工具用）：✔ 都在
 #   /spin  /drive_on_heading  /backup  /wait
+
+# 語音輸入（robot/voice.py；uv run python -m robot.agent --voice）。在 Mac 上跑，聲音不送到外部服務。
+voice:
+  model: mlx-community/whisper-large-v3-turbo   # 第一次用會下載（約 1.6 GB）
+  language: zh
+  silence_s: 0.8          # 講完後安靜多久就自動送出（OpenAI Realtime 預設 0.5 s；指令中間常停頓，所以長一點）
+  min_speech_s: 0.3       # 比這短的聲音當雜音
+  max_utterance_s: 20     # 一句最長
+  vad_mode: 2             # 0~3，越大越不容易把雜音當講話（環境吵就調 3）
+  min_rms: 300            # 音量門檻；麥克風很小聲時調低

@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import hashlib
 import json
 import os
@@ -88,7 +89,13 @@ class Observation(BaseModel):
 
 # 模型能選的：所有 skill 的 tools（從 robot/skills 收集）＋兩個對話控制（不是 tool，由 harness 處理）
 CONTROL = ("ask_operator", "finish")
-STOP_WORDS = ("停", "停止", "停下", "停下來", "別跟了", "不要跟了", "stop", "halt")
+STOP_WORDS = ("停", "停止", "停下", "停下來", "停下来", "別跟了", "别跟了", "不要跟了", "stop", "halt")
+
+
+def is_stop(text: str) -> bool:
+    """「停」：鍵盤或語音（語音辨識常帶標點、重複，例如「停！停。」）。"""
+    t = re.sub(r"[\s。，,.!！?？、]+", "", text.lower())
+    return t in STOP_WORDS or (t and set(t) == {"停"})
 
 
 def _action_model():
@@ -291,7 +298,7 @@ def _print(r: TurnResult) -> None:
           f"｜定位：{r.final['localization']}｜{len(r.steps)} 步、{r.seconds} s")
 
 
-async def main(requests: list[str], url: str | None, dry_run: bool) -> None:
+async def main(requests: list[str], url: str | None, dry_run: bool, voice: bool = False) -> None:
     from nooa.unifiedllm import get_llm_client
     from robot.ros2_backend import Ros2Backend
     llm = get_llm_client("deepseek")
@@ -309,7 +316,7 @@ async def main(requests: list[str], url: str | None, dry_run: bool) -> None:
             await asyncio.sleep(1.2)
             agent = RobotAgent(RobotSkills(robot, llm, svc, policy, dry_run=dry_run), LlmPlanner(llm),
                                robot.cfg.get("operator"))
-            if requests:
+            if requests and not voice:
                 _print(await agent.handle(" ".join(requests)))
                 return
             print("輸入指令（空白行結束；執行中說「停」可以中斷）" + ("；dry-run：車子不會動" if dry_run else ""))
@@ -324,6 +331,11 @@ async def main(requests: list[str], url: str | None, dry_run: bool) -> None:
                         return
                     await lines.put(t.strip())
             rd = asyncio.create_task(reader())
+            mic = None
+            if voice:                                    # 語音：辨識出的每一句放進同一個 queue，跟打字一樣
+                from robot.voice import attach
+                mic = await asyncio.to_thread(attach, asyncio.get_running_loop(), lines, robot.cfg.get("voice"))
+                print("用講的也可以：講完停一下就會送出；說「停」可以中斷")
             quit_ = False
             while not quit_:
                 text = await lines.get()
@@ -337,7 +349,7 @@ async def main(requests: list[str], url: str | None, dry_run: bool) -> None:
                         get.cancel()
                         continue
                     t = get.result()
-                    if t is None or t.lower() in STOP_WORDS:
+                    if t is None or is_stop(t):
                         quit_ = t is None
                         agent.request_stop()
                         print("[agent] 收到「停」，正在停止…")
@@ -345,17 +357,21 @@ async def main(requests: list[str], url: str | None, dry_run: bool) -> None:
                         print("（還在執行上一句；說「停」可以中斷）")
                 _print(turn.result())
             rd.cancel()
+            if mic is not None:
+                mic.stop()
     finally:
         await llm.aclose()
 
 
 if __name__ == "__main__":
-    args, url, dry = sys.argv[1:], None, False
+    args, url, dry, voice = sys.argv[1:], None, False, False
     while args and args[0].startswith("--"):
         if args[0] == "--url":
             url, args = args[1], args[2:]
+        elif args[0] == "--voice":
+            voice, args = True, args[1:]
         elif args[0] == "--dry-run":
             dry, args = True, args[1:]
         else:
             sys.exit(f"unknown option {args[0]}")
-    asyncio.run(main(args, url, dry))
+    asyncio.run(main(args, url, dry, voice))

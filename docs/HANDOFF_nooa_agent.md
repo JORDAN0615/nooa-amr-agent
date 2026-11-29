@@ -23,6 +23,8 @@ cd ~/Desktop/nooa-lab
 uv run python -m robot.agent "去水壺那邊，再回 home"      # ★ 主入口：操作員 agent（一步一步選技能）
 uv run python -m robot.agent                              # 連續對話（記得前面的指令），空白行結束
 uv run python -m robot.agent --dry-run "去前側走道"        # 只規劃、找物體、算座標，不送導航目標
+uv run python -m robot.agent --voice                      # 連續對話＋語音：講完停 0.8 s 自動送出，說「停」中斷
+uv run python -m robot.voice                              # 只測語音辨識（講一句印一句，不連車）
 uv run python -m robot.simple_nav "去前側走道"          # 舊入口：一次規劃 → 送目標；定位壞掉時自動修復
 uv run python -m robot.simple_nav --dry-run "去主管座位"  # 只規劃、不發送
 uv run python -m robot.reloc_once --check                 # 唯讀：定位、cuVGL、cuVSLAM 狀態
@@ -60,7 +62,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 | `parking.py` | 物體周圍找停車點：Nav2 global costmap 上車身外框放得下（跟 Smac 一樣只看 lethal＋未知），再用 `/compute_path_to_pose` 確認開得到 |
 | `follow_core.py` | **跟隨人的規則**（純 Python，車上節點和假車共用同一份）：目標放在人後方 1 m、太近不前進、跟丟／沒 keepalive／時間到／定位壞／超出範圍就結束 |
 | `fake_rosbridge.py` | 假 Perceptor：模擬 cuVGL 搜尋、cuVSLAM 排隊與「被打斷就卡死」、`/spin`、前進／後退、相機（彩色、深度、CameraInfo、`/tf_static`） |
-| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_parking`、`test_follow`、`test_skills`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
+| `test/test_*.py` | `test_relocalization`、`test_scan`、`test_recovery_agent`、`test_cuvslam`、`test_ros2_backend`、`test_geometry`、`test_object_nav`、`test_object_detector`、`test_parking`、`test_follow`、`test_skills`、`test_voice`、`test_agent`，全部通過。6 組合計約 5～6 分鐘，只改一部分時只跑相關的那組 |
 
 ## 4. 定位修復怎麼運作
 
@@ -176,6 +178,17 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
   （`RobotAgent.request_stop()`；Nav2 目標或跟隨都會取消）。
 - 測試：`uv run python -m robot.test.test_follow`（規則＋假車上節點＋說停／Ctrl-C／定位壞／節點沒回應）；
   `eval_agent_rules` 第 9–11 條是跟隨的指令。
+
+## 6e. 語音輸入（2026-11-29）
+
+- `robot/voice.py`：Mac 麥克風 → webrtcvad 每 30 ms 判斷有沒有人講話 → 講完連續安靜 `silence_s`（0.8 s）就切成一句
+  → mlx-whisper（`whisper-large-v3-turbo`，在 Mac GPU 上跑，聲音不送外部）→ 清理後放進互動模式的同一個 queue，跟打字一樣。
+  做法同 OpenAI Realtime server_vad（預設 500 ms）、LiveKit、NVIDIA NeMo Voice Agent（Pipecat＋Silero VAD）。
+- 清理：濾掉 Whisper 在雜音上的幻覺（「謝謝觀看」「字幕…」）和重複，「一號」→「1號」。
+  **Whisper 提示詞不要放指令範例**：實測它會把範例接在結果後面甚至一直重複。
+- 「停」：`agent.is_stop()` 容許標點、重複、簡體（「停！停。」「停下来」）。
+- 設定在 `perceptor.yaml` 的 `voice:`。測試：`uv run python -m robot.test.test_voice [--e2e]`（`--e2e` 用 macOS `say` 合成中文實際辨識）。
+- 還沒用真人聲音在現場（有馬達聲）測過；吵的話把 `vad_mode` 調 3、`min_rms` 調高。
 
 ## 7. 待辦
 
