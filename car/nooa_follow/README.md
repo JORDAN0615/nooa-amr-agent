@@ -20,6 +20,22 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
   實測 Perceptor 沒跑時每張約 16 ms（含前後處理），真車照片框到 person 0.84；BoT-SORT（lap）有編號。
 - Nav2（`amr_navigation_narrow.yaml`）：planner `GridBased`、controller `FollowPath`（MPPI），bt_navigator 已載入
   GoalUpdater / RateController / ComputePathToPose / FollowPath，`follow_person.xml` 不用改。
+- **2026-11-30 實測（Hawk 開機模式，Perceptor 沒跑，只有相機）**：
+  - yolo_ros 2D 接 `/hawk/left/image_rect`（1920x1200 rgb8）：detections 約 27 Hz、tracking 約 24 Hz；人一進畫面就有
+    編號，15 秒內 139 次都是同一個編號，分數平均 0.86。GPU 25% → 約 90%，相機校正影像約 26 → 22 Hz
+    （debug 影像 1920x1200 很重；正式跟隨時 `use_debug:=False`，Perceptor 一起跑時要再量）。
+  - **坑 1**：yolo_ros 4.7.1 的 `yolo_node.on_activate` 會 `self.yolo.to(device)`，TensorRT `.engine` 不能 `.to()`
+    （TypeError，node 卡在 Activating、沒有錯誤訊息）。車上這份已改成只對 `.pt` 呼叫（device 在 predict 時傳）。
+  - **坑 2**：**一定要用 uid 1000 跑**（`docker exec -u 1000:1001 -e HOME=/tmp -e YOLO_CONFIG_DIR=/tmp/yolo_cfg`）。
+    用 root 跑看得到 topic、收不到資料（FastDDS 共享記憶體），跟 SOP「Isaac container 一定要 `-u admin`」同一件事。
+  - 啟動（2D，只驗證偵測，不動車）：
+    `ros2 launch yolo_bringup yolo.launch.py model:=/work/yolov8n.engine tracker:=botsort.yaml device:=cuda:0
+    half:=True imgsz_height:=640 imgsz_width:=640 threshold:=0.5 input_image_topic:=/hawk/left/image_rect
+    image_reliability:=1 use_3d:=False use_debug:=True`（要先 colcon build `yolo_bringup`，已做）。
+  - DINO（nooa-detector）用 Hawk 左眼影像：每張約 1.1 s（第一張 2.5 s）；person 0.89、office chair 0.92、
+    white drawer cabinet 0.83 框對；「computer monitor」第一名框到椅子（所以 look_for 要規則篩＋VLM 挑）。
+- **Hawk 模式下 agent 的相機設定要改**：`perceptor.yaml` 的 `camera:` 還是 Orbbec 的 `/front_upper_window/color`、
+  `/depth`，Hawk 沒有這些 topic；深度要等 Perceptor 的 ESS。
 - **還沒確認（要相機）**：Hawk 左眼校正影像、ESS 深度（格式）、CameraInfo 的 topic 名稱；Perceptor 跑起來時的
   GPU 負載和 cuVSLAM 有沒有受影響；`/speed_limit` 有沒有被 controller_server 訂閱。
 
