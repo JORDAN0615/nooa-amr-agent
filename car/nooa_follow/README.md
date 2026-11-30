@@ -1,7 +1,27 @@
 # nooa_follow：車上的跟隨人節點
 
-⚠ **還沒上車**（2026-11-29 AMR 連不上）。這裡只有程式碼；跟隨邏輯在 `robot/follow_core.py`，Mac 上用
-`uv run python -m robot.test.test_follow` 測過。上車的每一步都要 Jordan 本人同意。
+**狀態（2026-11-30）**：已裝到車上（Jordan 同意），還沒接相機跑、還沒跟隨。跟隨邏輯在 `robot/follow_core.py`，
+Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（啟動節點、試跟隨）都要 Jordan 本人同意。
+
+## 車上現況（2026-11-30 安裝）
+
+- 車上 `~/nooa_follow/`（container 裡是 `/work`）：`ws/src/yolo_ros`（4.7.1，已 colcon build）、`pylib/`、
+  `yolov8n.pt`、`yolov8n.engine`、`person_follower_node.py`、`follow_core.py`、`follow_person.xml`。
+- container **`nooa-follow`**：image `isaac_ros_dev-aarch64-saetest3`、`--runtime nvidia --network host --ipc host`
+  （ipc host 讓 FastDDS 共享記憶體跟 Perceptor 通）、`ROS_DOMAIN_ID=99`、`PYTHONPATH=/work/pylib`、`--restart no`
+  （車子重開要 `docker start nooa-follow`）。不碰 Perceptor container。
+- pylib（`pip --no-deps --target`，不動 image 的 torch 2.5 nv24.08）：ultralytics 8.4.6、lap、polars、ultralytics-thop、
+  **torchvision 0.20.0（在車上用原始碼編的）**。PyPI 的 torchvision 跟 NVIDIA 版 torch 不相容（`torchvision::nms does
+  not exist`），Jetson AI Lab 只有 0.23 以上；ultralytics 一 import 就要 torchvision（SAM3 模組），所以只能自己編：
+  `BUILD_VERSION=0.20.0 TORCH_CUDA_ARCH_LIST=8.7 FORCE_CUDA=1 TORCHVISION_USE_{PNG,JPEG,WEBP,NVJPEG,VIDEO_CODEC,FFMPEG}=0
+  python3 setup.py bdist_wheel`（約 5 分鐘），wheel 在 `torchvision_src/dist/`。
+- TensorRT：`YOLO("yolov8n.pt").export(format="engine", half=True, imgsz=640, device=0, simplify=False)`
+  （`simplify=False`＋`YOLO_AUTOINSTALL=False`：不用 onnxslim / onnxruntime，ultralytics 不會自己 pip install）。
+  實測 Perceptor 沒跑時每張約 16 ms（含前後處理），真車照片框到 person 0.84；BoT-SORT（lap）有編號。
+- Nav2（`amr_navigation_narrow.yaml`）：planner `GridBased`、controller `FollowPath`（MPPI），bt_navigator 已載入
+  GoalUpdater / RateController / ComputePathToPose / FollowPath，`follow_person.xml` 不用改。
+- **還沒確認（要相機）**：Hawk 左眼校正影像、ESS 深度（格式）、CameraInfo 的 topic 名稱；Perceptor 跑起來時的
+  GPU 負載和 cuVSLAM 有沒有受影響；`/speed_limit` 有沒有被 controller_server 訂閱。
 
 ## 組成
 
