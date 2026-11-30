@@ -60,7 +60,9 @@ class PersonFollower(Node):
         self.map_frame = p("map_frame", "map").value
         self.base_frame = p("base_frame", "base_link").value
         self.person_class = p("person_class", "person").value
-        self.bt_xml = p("behavior_tree", "/work/nooa_follow/follow_person.xml").value
+        # bt_navigator 跑在 Perceptor container 裡，要用「它」看得到的路徑：
+        # 車上 ~/workspaces/isaac_ros-dev/nooa_follow_bt/ = Perceptor 裡的 /workspaces/isaac_ros-dev/nooa_follow_bt/
+        self.bt_xml = p("behavior_tree", "/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person.xml").value
         self.health_settling_s = p("health_settling_s", 8.0).value
         cfg = {k: p(k, v).value for k, v in DEFAULTS.items() if v is not None}
         b = p("bounds", [0.0, 0.0, 0.0, 0.0]).value             # x_min, x_max, y_min, y_max；全 0 = 不限

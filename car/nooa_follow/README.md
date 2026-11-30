@@ -36,6 +36,10 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
     white drawer cabinet 0.83 框對；「computer monitor」第一名框到椅子（所以 look_for 要規則篩＋VLM 挑）。
 - **Hawk 模式下 agent 的相機設定要改**：`perceptor.yaml` 的 `camera:` 還是 Orbbec 的 `/front_upper_window/color`、
   `/depth`，Hawk 沒有這些 topic；深度要等 Perceptor 的 ESS。
+- **行為樹檔案放在 Nav2 看得到的地方**（Jordan 選的，2026-11-30）：bt_navigator 跑在 Perceptor container，看不到
+  `nooa-follow` 的 `/work`。放在車上 `~/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person.xml`（相機工作區底下
+  的新資料夾，不改既有檔案），Perceptor 裡是 `/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person.xml`；
+  `person_follower` 的 `behavior_tree` 參數預設就是這個。改了 `follow_person.xml` 要重新複製過去。
 - **還沒確認（要相機）**：Hawk 左眼校正影像、ESS 深度（格式）、CameraInfo 的 topic 名稱；Perceptor 跑起來時的
   GPU 負載和 cuVSLAM 有沒有受影響；`/speed_limit` 有沒有被 controller_server 訂閱。
 
@@ -74,5 +78,5 @@ ros2 launch yolo_bringup yolov8.launch.py model:=/work/nooa_follow/yolov8n.engin
   use_3d:=True target_frame:=base_link input_image_topic:=<Hawk 左眼校正影像> \
   input_depth_topic:=<ESS 深度> input_depth_info_topic:=<深度 CameraInfo>
 PYTHONPATH=/work/nooa_follow python3 /work/nooa_follow/person_follower_node.py \
-  --ros-args -p behavior_tree:=/work/nooa_follow/follow_person.xml
+  --ros-args -p behavior_tree:=/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person.xml
 ```
