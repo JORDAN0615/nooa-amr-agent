@@ -34,7 +34,11 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
     image_reliability:=1 use_3d:=False use_debug:=True`（要先 colcon build `yolo_bringup`，已做）。
   - DINO（nooa-detector）用 Hawk 左眼影像：每張約 1.1 s（第一張 2.5 s）；person 0.89、office chair 0.92、
     white drawer cabinet 0.83 框對；「computer monitor」第一名框到椅子（所以 look_for 要規則篩＋VLM 挑）。
-- **Hawk 模式下 agent 的相機設定要改**：`perceptor.yaml` 的 `camera:` 還是 Orbbec 的 `/front_upper_window/color`、
+- **ZED X（最終相機，2026-11-30）**：前方是 `zed_48131268`（base_link → camera_link (0.2488, 0, 0.0457)），只有它開深度；
+  `depth/depth_registered` 是 1920x1200 32FC1（公尺）、對齊左眼彩色。yolo_ros 3D 用 `start_yolo.sh zed`
+  （`depth_image_units_divisor:=1`；車上直接讀未壓縮深度，不經過 WiFi）。**還沒在車上跑過 3D**（要 Jordan 同意）。
+  啟動／停止：車上 `~/nooa_follow/start_yolo.sh zed|hawk [--debug] | stop`。
+- （舊）**Hawk 模式下 agent 的相機設定要改**：`perceptor.yaml` 的 `camera:` 還是 Orbbec 的 `/front_upper_window/color`、
   `/depth`，Hawk 沒有這些 topic；深度要等 Perceptor 的 ESS。
 - **行為樹檔案放在 Nav2 看得到的地方**（Jordan 選的，2026-11-30）：bt_navigator 跑在 Perceptor container，看不到
   `nooa-follow` 的 `/work`。放在車上 `~/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person.xml`（相機工作區底下

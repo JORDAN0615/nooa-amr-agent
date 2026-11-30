@@ -193,17 +193,33 @@ follow:
 #   2 m 距離時像素偏差約 7 px，用框中央取中位數可以接受。
 #   base_link → color_optical：(0.249, -0.024, 0.101)，水平朝前（標準 optical 旋轉）
 #   base_link → depth_optical：(0.249,  0.000, 0.101)，水平朝前
-camera:
-  color_image: /front_upper_window/color/image_raw/compressed   # 用 compressed，WiFi 上比較輕
-  color_info: /front_upper_window/color/camera_info
-  color_frame: front_upper_window_color_optical_frame
-  depth_image: /front_upper_window/depth/image_raw              # 注意：未壓縮 1280x720 16-bit，約 1.8 MB / 張
-  depth_info: /front_upper_window/depth/camera_info
-  depth_frame: front_upper_window_depth_optical_frame
-  base_frame: base_link
-  # /tf_static 沒有相機 frame 時才用（水平朝前）：base_link 上的 (x, y, z)
-  color_mount: [0.249, -0.024, 0.101]
-  depth_mount: [0.249, 0.000, 0.101]
+# 相機：look / look_for / go_to_object 用哪一顆。換相機只要改 camera_profile（或環境變數 NOOA_CAMERA）。
+# 深度 topic 可以是 sensor_msgs/Image（16UC1 公釐 / 32FC1 公尺），或結尾是 /compressedDepth 的壓縮深度。
+camera_profile: zed_front
+camera_profiles:
+  zed_front:                 # 前方 ZED X（序號 48131268，2026-11-30）；只有這顆開深度
+    color_image: /zed_48131268/zed_node/rgb/color/rect/image/compressed
+    color_info: /zed_48131268/zed_node/rgb/color/rect/camera_info
+    color_frame: zed_48131268_left_camera_frame_optical
+    # 深度 1920x1200 32FC1 原始約 9 MB / 張，WiFi 太重 → 用 compressedDepth（PNG，量化的 1/深度）
+    depth_image: /zed_48131268/zed_node/depth/depth_registered/compressedDepth
+    depth_info: /zed_48131268/zed_node/depth/depth_registered/camera_info
+    depth_frame: zed_48131268_left_camera_frame_optical   # 深度已對齊左眼彩色（registered）
+    base_frame: base_link
+    # /tf_static 沒有相機 frame 時才用（水平朝前）：base_link → zed_48131268_camera_link 是 (0.2488, 0, 0.0457)，
+    # 左眼光學中心再往左約 6 cm（ZED X 基線 12 cm）
+    color_mount: [0.249, 0.060, 0.046]
+    depth_mount: [0.249, 0.060, 0.046]
+  orbbec_front:              # Orbbec G335Lg（前上方窗）
+    color_image: /front_upper_window/color/image_raw/compressed   # 用 compressed，WiFi 上比較輕
+    color_info: /front_upper_window/color/camera_info
+    color_frame: front_upper_window_color_optical_frame
+    depth_image: /front_upper_window/depth/image_raw              # 注意：未壓縮 1280x720 16-bit，約 1.8 MB / 張
+    depth_info: /front_upper_window/depth/camera_info
+    depth_frame: front_upper_window_depth_optical_frame
+    base_frame: base_link
+    color_mount: [0.249, -0.024, 0.101]
+    depth_mount: [0.249, 0.000, 0.101]
 
 # 看到東西就走過去（robot/object_nav.py）：彩色 + 深度 → 物體在 map 的座標 → 停在前面、面向它
 object_nav:

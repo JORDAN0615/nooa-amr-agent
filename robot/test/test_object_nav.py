@@ -10,11 +10,12 @@ from robot.fake_rosbridge import serve
 from robot.geometry import CameraIntrinsics, CameraMount, base_pose_to_map, optical_to_base, pixel_to_optical, \
     standoff_goal, Pose2D
 from robot.object_nav import Target, color_box_to_depth, go_to_object
-from robot.ros2_backend import Ros2Backend
+from robot.ros2_backend import Ros2Backend, select_camera
 
 PORT = 9195
 URL = f"ws://127.0.0.1:{PORT}"
 X0, Y0, H0 = 1.0, -0.3, 30.0
+HEALTH_OK = {"reason": "ok", "tilt": 0.4, "localized": "True"}
 
 
 class Say:
@@ -60,6 +61,7 @@ async def main():
     log = lambda *a: None
     try:
         async with Ros2Backend(url=URL) as be:
+            select_camera(be.cfg, "orbbec_front")        # 這裡測的是 Orbbec「彩色和深度兩顆鏡頭沒對齊」的換算
             be.cfg["object_nav"]["image_dir"] = "runs/test_object_images"
             await be.start_cuvslam()
             await be.start_nvblox()
@@ -147,6 +149,28 @@ async def main():
             await expect_error(go_to_object(be, s, "red box", log=log), "not healthy")
             assert s.calls == 0 and len(goals(fake)) == n_goals
             print("  ✅ 定位不健康 → 不問模型、不送目標")
+
+            # 8. 前方 ZED：彩色和深度同一個 frame（registered），深度用 compressedDepth（32FC1 量化 PNG、有破洞）
+            import numpy as np
+            from robot.ros2_backend import decode_compressed_depth, encode_compressed_depth
+            m = np.array([[2.0, np.nan, 0.5], [7.25, 0.0, np.inf]], dtype=np.float32)
+            arr, w, h, scale = decode_compressed_depth(encode_compressed_depth(m))
+            d = np.frombuffer(arr.tobytes(), dtype=np.float32).reshape(h, w)
+            assert (w, h, scale) == (3, 2, 1.0) and np.isnan(d[0, 1]) and np.isnan(d[1, 1]) and np.isnan(d[1, 2])
+            assert abs(d[0, 0] - 2.0) < 0.002 and abs(d[0, 2] - 0.5) < 0.001 and abs(d[1, 0] - 7.25) < 0.01, d
+            fake.health = HEALTH_OK
+            await asyncio.sleep(1.2)
+            select_camera(be.cfg, "zed_front")
+            fake.set_depth(lambda u, v: 0 if (u + v) % 7 == 0 else 2000)    # 有破洞（NaN）也要算得出來
+            b = (300, 160, 340, 200)
+            fix = await go_to_object(be, box(*b), "red box", go=False, log=log)
+            Kd = CameraIntrinsics(*fake.depth_k, fake.cam_w, fake.cam_h)
+            u, v = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            ef, el, eu = optical_to_base(pixel_to_optical(u, v, 2.0, Kd), CameraMount.level(*fake.depth_mount))
+            assert abs(fix.depth_m - 2.0) < 0.002, fix.depth_m
+            assert math.dist(fix.object_base[:2], (ef, el)) < 0.01 and abs(fix.object_base[2] - eu) < 0.01, fix
+            assert len(goals(fake)) == n_goals
+            print("  ✅ 前方 ZED：compressedDepth（32FC1、有破洞）解得出深度；彩色和深度同一個 frame → 物體位置正確")
         print("全部通過")
     finally:
         task.cancel()

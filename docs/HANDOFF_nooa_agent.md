@@ -203,6 +203,17 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 - 測試：`test_agent` 2c（照片只附一步、不動、壞照片回報錯誤）；`eval_agent_rules` 12–15 用真車拍的照片
   `robot/test/data/front_view.jpg`（假車前鏡頭一律是這張）。
 
+## 6g. 換成 ZED X 相機（2026-11-30）
+
+- `perceptor.yaml`：`camera_profile`（預設 `zed_front`）＋ `camera_profiles`（`zed_front`、`orbbec_front`）；
+  也可以用環境變數 `NOOA_CAMERA` 換。`Ros2Backend` 載入時用 `select_camera()` 把選到的放進 `cfg["camera"]`。
+- 前方 ZED X 是 `zed_48131268`：彩色用 `rgb/color/rect/image/compressed`（約 0.76 MB／張），深度用
+  `depth/depth_registered/compressedDepth`（1920x1200 32FC1 原始約 9 MB → 壓縮約 2.3 MB），彩色和深度同一個 frame。
+- `decode_compressed_depth()`：image_transport compressedDepth（12 bytes 標頭＋16-bit PNG；32FC1 是量化的 1/深度，
+  深度 = A / (q − B)，q = 0 → NaN）。真車一張解碼約 60 ms、96% 像素有值；假車也發 ZED 的 topic（`encode_compressed_depth`）。
+- **定位相機要跟建圖相機一樣**：cuVGL 地圖記的是建圖那顆相機的畫面。2D 地圖、nvblox、look / look_for、YOLO 用哪顆相機都可以。
+- 測試：`test_object_nav` 第 8 條（ZED、有破洞的壓縮深度）；其他條固定用 `orbbec_front`（測兩顆鏡頭沒對齊的換算）。
+
 ## 7. 待辦
 
 0. 跟隨人上車（AMR 連得上之後，見 `car/nooa_follow/README.md`）：先只讀確認 Hawk topic、Nav2 BT 節點、GPU；

@@ -32,6 +32,8 @@ import websockets
 from robot.follow_core import FollowController, Person, people_report
 
 
+ZED = "zed_48131268"          # 前方 ZED X 的 namespace（假車也發它的 topic）
+
 class FakePerceptor:
     def __init__(self, drive_speed: float = 5.0, tracking: bool = True, nodes=None):
         self.x, self.y, self.yaw = 0.0, 0.0, 0.0
@@ -151,6 +153,12 @@ class FakePerceptor:
         import array
         a = array.array("H", (int(fn(u, v)) for v in range(self.cam_h) for u in range(self.cam_w)))
         self.depth_b64 = __import__("base64").b64encode(a.tobytes()).decode()
+        # 前方 ZED 的替身：同一張深度（公尺），用 compressedDepth（32FC1 量化 PNG）發；0 = 沒有值
+        import numpy as np
+        from robot.ros2_backend import encode_compressed_depth
+        m = np.frombuffer(a.tobytes(), dtype=np.uint16).reshape(self.cam_h, self.cam_w).astype(np.float32) / 1000
+        m[m == 0] = np.nan
+        self.zed_depth_msg = encode_compressed_depth(m)
 
     def _camera_info(self, k) -> dict:
         fx, fy, cx, cy = k
@@ -318,7 +326,23 @@ class FakePerceptor:
                     {"header": {"frame_id": "base_link", "stamp": {"sec": 0, "nanosec": 0}}, "child_frame_id": f,
                      "transform": {"translation": dict(zip("xyz", m)), "rotation": dict(zip("xyzw", q))}}
                     for f, m in (("front_upper_window_color_optical_frame", self.color_mount),
-                                 ("front_upper_window_depth_optical_frame", self.depth_mount))]})
+                                 ("front_upper_window_depth_optical_frame", self.depth_mount),
+                                 # ZED：彩色和深度同一個 frame（registered），放在 Orbbec 深度相機的位置
+                                 (f"{ZED}_left_camera_frame_optical", self.depth_mount))]})
+            for t in (f"/{ZED}/zed_node/rgb/color/rect/camera_info",
+                      f"/{ZED}/zed_node/depth/depth_registered/camera_info"):
+                if t in subs:
+                    await self.broadcast(t, self._camera_info(self.depth_k))
+            if f"/{ZED}/zed_node/depth/depth_registered/compressedDepth" in subs:
+                if self.depth_moving:
+                    self.yaw += 5.0
+                await self.broadcast(f"/{ZED}/zed_node/depth/depth_registered/compressedDepth",
+                                     {"header": {"stamp": _now_stamp()}, **self.zed_depth_msg})
+            if f"/{ZED}/zed_node/rgb/color/rect/image/compressed" in subs:
+                import base64
+                await self.broadcast(f"/{ZED}/zed_node/rgb/color/rect/image/compressed", {
+                    "header": {"stamp": _now_stamp()}, "format": "jpeg",
+                    "data": base64.b64encode(self.image_jpeg).decode()})
             if "/front_upper_window/color/camera_info" in subs:
                 await self.broadcast("/front_upper_window/color/camera_info", self._camera_info(self.color_k))
             if "/front_upper_window/depth/camera_info" in subs:

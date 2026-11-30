@@ -229,11 +229,77 @@ class TfBuffer:
         raise LookupError("TF chain too long (loop?).")
 
 
+def select_camera(cfg: dict, profile: str | None = None) -> dict:
+    """cfg["camera"] = 選定的相機（camera_profile，或環境變數 NOOA_CAMERA）。舊設定檔只有 camera: 就照用。"""
+    import os
+    profiles = cfg.get("camera_profiles")
+    if profiles:
+        name = profile or os.environ.get("NOOA_CAMERA") or cfg.get("camera_profile")
+        if name not in profiles:
+            raise RobotError(f"Unknown camera profile {name!r}; known: {list(profiles)}")
+        cfg["camera"] = {**profiles[name], "profile": name}
+    return cfg
+
+
+def decode_compressed_depth(msg: dict):
+    """sensor_msgs/CompressedImage（image_transport 的 compressedDepth）→ (array, width, height, scale)。
+
+    data = 12 bytes 標頭（int32 格式、float depthQuantA、float depthQuantB）＋ 16-bit PNG。
+    32FC1：PNG 存的是量化的 1/深度 q，深度 = A / (q - B)，q = 0 是沒有值（→ NaN）。16UC1：PNG 直接是公釐。"""
+    import array
+    import io
+    import struct
+
+    import numpy as np
+    from PIL import Image
+
+    raw = msg["data"]
+    raw = base64.b64decode(raw) if isinstance(raw, str) else bytes(raw)
+    fmt = msg.get("format", "")
+    if "compressedDepth" not in fmt or raw[12:16] != b"\x89PNG":
+        raise RobotError(f"Unsupported compressed depth format {fmt!r} (only compressedDepth png).")
+    qa, qb = struct.unpack("<ff", raw[4:12])
+    with Image.open(io.BytesIO(raw[12:])) as im:
+        q = np.asarray(im, dtype=np.uint16) if im.mode != "I" else np.asarray(im).astype(np.uint16)
+    h, w = q.shape
+    if fmt.strip().upper().startswith("32FC1"):
+        d = np.full(q.shape, np.nan, dtype=np.float32)
+        ok = q > 0
+        d[ok] = qa / (q[ok].astype(np.float32) - qb)
+        arr, scale = array.array("f"), 1.0
+        arr.frombytes(d.tobytes())
+    else:                                                # 16UC1：公釐
+        arr, scale = array.array("H"), 0.001
+        arr.frombytes(q.tobytes())
+    return arr, w, h, scale
+
+
+def encode_compressed_depth(depth_m, quantization: float = 100.0, depth_max: float = 10.0) -> dict:
+    """decode_compressed_depth 的反向（假車和測試用；跟 image_transport compressedDepth 的 32FC1 編碼一樣）。"""
+    import io
+    import struct
+
+    import numpy as np
+    from PIL import Image
+
+    d = np.asarray(depth_m, dtype=np.float32)
+    qa = quantization * (quantization + 1.0)
+    qb = 1.0 - qa / depth_max
+    q = np.zeros(d.shape, dtype=np.uint16)
+    ok = np.isfinite(d) & (d > 0) & (d < depth_max)
+    q[ok] = np.clip(qa / d[ok] + qb, 1, 65535).astype(np.uint16)
+    buf = io.BytesIO()
+    Image.fromarray(q).save(buf, format="PNG")
+    data = struct.pack("<iff", 0, qa, qb) + buf.getvalue()
+    return {"format": "32FC1; compressedDepth png", "data": base64.b64encode(data).decode()}
+
+
 class Ros2Backend:
     """跟 MockBackend 同樣的介面，背後是真的 Perceptor（Nav2 + nvblox + cuVSLAM）。"""
 
     def __init__(self, config_path: str | Path = DEFAULT_CONFIG, url: str | None = None):
         cfg = yaml.safe_load(Path(config_path).read_text())
+        select_camera(cfg)
         self.cfg = cfg
         self.t = cfg["topics"]
         self.places: dict[str, dict] = cfg["places"]
@@ -869,8 +935,10 @@ class Ros2Backend:
         p0 = self._pose()
         if p0 is None:
             raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}).")
+        compressed_depth = cam["depth_image"].endswith("/compressedDepth")
         subs = [(cam["color_image"], "sensor_msgs/msg/CompressedImage", 0),
-                (cam["depth_image"], "sensor_msgs/msg/Image", 1000),
+                (cam["depth_image"], "sensor_msgs/msg/CompressedImage" if compressed_depth else "sensor_msgs/msg/Image",
+                 1000),
                 (cam["color_info"], "sensor_msgs/msg/CameraInfo", 1000),
                 (cam["depth_info"], "sensor_msgs/msg/CameraInfo", 1000)]
         waits = [asyncio.create_task(self.ros.wait_message(t, timeout)) for t, _, _ in subs]
@@ -907,19 +975,22 @@ class Ros2Backend:
         color_path = out / f"{stamp}_color.jpg"
         color_path.write_bytes(base64.b64decode(data) if isinstance(data, str) else bytes(data))
 
-        enc = depth["encoding"].upper()
-        raw = depth["data"]
-        raw = base64.b64decode(raw) if isinstance(raw, str) else bytes(raw)
-        if enc in ("16UC1", "MONO16"):
-            arr, scale = array.array("H"), 0.001           # 公釐
-        elif enc == "32FC1":
-            arr, scale = array.array("f"), 1.0             # 公尺
+        if compressed_depth:
+            arr, w, h, scale = decode_compressed_depth(depth)
         else:
-            raise RobotError(f"Unsupported depth encoding {depth['encoding']!r}.")
-        arr.frombytes(raw[: len(raw) // arr.itemsize * arr.itemsize])
-        if depth.get("is_bigendian"):
-            arr.byteswap()
-        w, h = depth["width"], depth["height"]
+            enc = depth["encoding"].upper()
+            raw = depth["data"]
+            raw = base64.b64decode(raw) if isinstance(raw, str) else bytes(raw)
+            if enc in ("16UC1", "MONO16"):
+                arr, scale = array.array("H"), 0.001           # 公釐
+            elif enc == "32FC1":
+                arr, scale = array.array("f"), 1.0             # 公尺
+            else:
+                raise RobotError(f"Unsupported depth encoding {depth['encoding']!r}.")
+            arr.frombytes(raw[: len(raw) // arr.itemsize * arr.itemsize])
+            if depth.get("is_bigendian"):
+                arr.byteswap()
+            w, h = depth["width"], depth["height"]
         if len(arr) < w * h:
             raise RobotError(f"Depth image is truncated ({len(arr)} of {w * h} pixels).")
         # 深度和相機參數也存下來：之後可以不用車子、離線重跑框和換算（robot.object_nav.load_capture）
