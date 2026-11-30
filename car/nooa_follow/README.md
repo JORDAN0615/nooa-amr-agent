@@ -38,6 +38,11 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
   `depth/depth_registered` 是 1920x1200 32FC1（公尺）、對齊左眼彩色。yolo_ros 3D 用 `start_yolo.sh zed`
   （`depth_image_units_divisor:=1`；車上直接讀未壓縮深度，不經過 WiFi）。**還沒在車上跑過 3D**（要 Jordan 同意）。
   啟動／停止：車上 `~/nooa_follow/start_yolo.sh zed|hawk [--debug] | stop`。
+- **2026-11-30 ZED 3D 實測（Perceptor 沒跑；畫面裡沒有人，人的距離還沒驗）**：`/yolo/detections_3d` 約 9 Hz，
+  `bbox3d.frame_id = base_link`（訊息 header 還是相機 frame，`person_follower` 看的是 `bbox3d.frame_id`）；
+  一張椅子在前 1.97 m、右 1.50 m，8 秒內前後只跳 7 cm。**開 YOLO 後前方 ZED 彩色從約 23 Hz 掉到約 13 Hz**、
+  CPU 20～40% → 30～60%（訂閱 1920x1200 原始彩色＋深度，每張約 9 MB）；建議相機那邊把 ZED 發布解析度降一半（960x600）。
+  前方 ZED 驅動 09:26 UTC 曾當掉（exit -6，之前有 CORRUPTED FRAME、positional tracking diverged），重開後正常。
 - （舊）**Hawk 模式下 agent 的相機設定要改**：`perceptor.yaml` 的 `camera:` 還是 Orbbec 的 `/front_upper_window/color`、
   `/depth`，Hawk 沒有這些 topic；深度要等 Perceptor 的 ESS。
 - **行為樹檔案放在 Nav2 看得到的地方**（Jordan 選的，2026-11-30）：bt_navigator 跑在 Perceptor container，看不到
