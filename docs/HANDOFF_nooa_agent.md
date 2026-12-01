@@ -213,6 +213,15 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
   深度 = A / (q − B)，q = 0 → NaN）。真車一張解碼約 60 ms、96% 像素有值；假車也發 ZED 的 topic（`encode_compressed_depth`）。
 - **定位相機要跟建圖相機一樣**：cuVGL 地圖記的是建圖那顆相機的畫面。2D 地圖、nvblox、look / look_for、YOLO 用哪顆相機都可以。
 - 測試：`test_object_nav` 第 8 條（ZED、有破洞的壓縮深度）；其他條固定用 `orbbec_front`（測兩顆鏡頭沒對齊的換算）。
+- **2026-12-01 實車（ZED 地圖 `20261130_ZED_02b`，Jordan 在現場同意）**：
+  - 不動車：snapshot 0.7 s、彩色＋深度 1.5 s、look 描述對、look_for 量紙箱／椅子 1.2～1.7 m、偵測器在 sky 約 0.2 s。
+    look_for 第一次把「右邊的紙箱」挑成左邊的（候選編號字太小、沒寫左右）→ 修好後左右都對。
+  - 地點換算到 ZED 地圖（`maps/align_maps.py`）；dry-run 現在真的檢查車身（costmap）和 Nav2 路線。rear_aisle 原本 −175°
+    車身碰牆，改 90°。
+  - **會動車**：`go_to_object` 紙箱 → 停在規劃點 12 cm 內、面向紙箱（16 s）。`go_to_place` rear_aisle → home 都到（36 s）。
+    第一次開 rear_aisle 時 drift 檢查觸發（map→odom 5 s 內 0.35 m / 16°）停車；agent `relocalize` 的 cuVGL 兩次都跟原位置差
+    1 cm（位置其實是對的，是 SLAM 中途自己修正），之後重開就到了。
+  - 還沒測：office / front_aisle / manager（遠）、走到人旁邊、站著的人 2 m 的距離。
 
 ## 7. 待辦
 
