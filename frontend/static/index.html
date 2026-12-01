@@ -3,54 +3,101 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NOOA AMR Agent</title>
+  <title>NOOA AMR Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <header class="top">
-    <div class="brand"><span class="dot"></span>NOOA AMR Agent</div>
+  <!-- 圖示（Lucide 風格，24×24、stroke） -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M8 4h8"/><circle cx="9" cy="14" r="1.2"/><circle cx="15" cy="14" r="1.2"/></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+      <symbol id="i-cam" viewBox="0 0 24 24"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></symbol>
+      <symbol id="i-camoff" viewBox="0 0 24 24"><path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10M1 1l22 22"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 22s-7-7.6-7-13a7 7 0 0 1 14 0c0 5.4-7 13-7 13z"/><circle cx="12" cy="9" r="2.5"/></symbol>
+      <symbol id="i-loc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="8"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M2 9a15 15 0 0 1 20 0"/><circle cx="12" cy="19.5" r="1"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/></symbol>
+      <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/></symbol>
+      <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></symbol>
+      <symbol id="i-nav" viewBox="0 0 24 24"><path d="m3 11 19-9-9 19-2-8z"/></symbol>
+      <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="7" r="4"/><path d="M1 21c0-4 3.6-6 8-6s8 2 8 6M16 3.1a4 4 0 0 1 0 7.8M23 21c0-3-2-5-5-5.7"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/></symbol>
+    </defs>
+  </svg>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo"><svg><use href="#i-bot"/></svg></span>
+      <div>
+        <div class="brand-title">NOOA AMR Console</div>
+        <div class="brand-sub">MIC-732 · Isaac Perceptor · ZED X</div>
+      </div>
+    </div>
     <div class="status">
-      <span class="pill" id="conn">連線中…</span>
-      <span class="pill hidden" id="dry">DRY-RUN：不動車</span>
-      <span class="pill" id="loc">定位：—</span>
-      <span class="pill mono" id="pose">位置：—</span>
+      <span class="stat hidden" id="dry"><svg><use href="#i-shield"/></svg>DRY-RUN<small>不動車</small></span>
+      <span class="stat" id="conn"><i class="dot"></i><svg><use href="#i-link"/></svg><span class="v">連線中</span></span>
+      <span class="stat" id="loc"><i class="dot"></i><svg><use href="#i-loc"/></svg><span class="v">定位 —</span></span>
+      <span class="stat mono" id="pose"><svg><use href="#i-pin"/></svg><span class="v">—</span></span>
     </div>
   </header>
 
   <main class="layout">
-    <section class="cams">
-      <div class="cam main" id="cam-front">
-        <div class="cam-head"><span class="cam-name">前方相機</span><span class="badges"></span></div>
-        <div class="cam-body">
-          <img class="live" alt="">
-          <img class="frozen hidden" alt="">
+    <section class="cams" aria-label="相機">
+      <article class="cam main" id="cam-front">
+        <div class="video">
+          <img class="live" alt="前方相機即時影像">
+          <img class="frozen hidden" alt="DINO 分析的照片">
           <canvas class="overlay"></canvas>
-          <div class="pip hidden"><img alt=""><canvas></canvas><span>DINO 分析的那一張</span></div>
-          <div class="nosignal">等待影像…</div>
+          <span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <div class="hud top"><span class="cam-name">前方相機</span><span class="badges"></span></div>
+          <div class="hud bottom"><span class="fps mono" id="fps-front"></span></div>
+          <div class="pip hidden"><img alt="DINO 分析的照片"><canvas></canvas><span>DINO 分析</span></div>
+          <div class="nosignal"><svg><use href="#i-cam"/></svg><span>等待影像…</span></div>
         </div>
-        <div class="cam-foot">
-          <label class="toggle"><input type="checkbox" id="yolo-always"> 一直顯示 YOLO 框</label>
-          <span class="fps" id="fps-front"></span>
+        <div class="cam-bar">
+          <label class="switch"><input type="checkbox" id="yolo-always"><span class="track"><span class="knob"></span></span>一直顯示 YOLO 框</label>
+          <div class="legend">
+            <span><i class="sw yolo"></i>YOLO 人</span>
+            <span><i class="sw dino"></i>DINO 候選</span>
+            <span><i class="sw chosen"></i>選中</span>
+          </div>
         </div>
-      </div>
+      </article>
       <div class="side-row" id="side-row"></div>
     </section>
 
     <section class="right">
-      <div class="panel chat">
-        <div class="panel-head">對話</div>
-        <div class="messages" id="messages"></div>
-        <form class="composer" id="composer">
-          <input id="prompt" autocomplete="off" placeholder="例如：走到紙箱前面 ／ 前面看到幾個人？不要動 ／ 跟著我 1 分鐘">
-          <button type="submit" class="send">送出</button>
-          <button type="button" class="stopbtn" id="stop">停</button>
-        </form>
+      <article class="panel chat" aria-label="對話">
+        <header class="panel-head"><svg><use href="#i-chat"/></svg>對話<span class="sub" id="busy-label"></span></header>
+        <div class="messages" id="messages">
+          <div class="empty" id="chat-empty"><svg><use href="#i-bot"/></svg><p>用一句話指揮 AMR</p><small>下面有常用指令，也可以直接輸入。說「停」或按停止會中斷。</small></div>
+        </div>
         <div class="chips" id="chips"></div>
-      </div>
-      <div class="panel trace">
-        <div class="panel-head">agent 執行過程 <label class="toggle small"><input type="checkbox" id="show-log"> 顯示原始 log</label></div>
-        <div class="timeline" id="timeline"></div>
-      </div>
+        <form class="composer" id="composer">
+          <label for="prompt" class="sr">指令</label>
+          <input id="prompt" autocomplete="off" placeholder="輸入指令，例如：走到紙箱前面">
+          <button type="submit" class="btn primary" aria-label="送出"><svg><use href="#i-send"/></svg></button>
+          <button type="button" class="btn danger" id="stop" aria-label="停止"><svg><use href="#i-stop"/></svg><span>停止</span></button>
+        </form>
+      </article>
+      <article class="panel trace" aria-label="agent 執行過程">
+        <header class="panel-head"><svg><use href="#i-list"/></svg>執行過程
+          <label class="switch small"><input type="checkbox" id="show-log"><span class="track"><span class="knob"></span></span><svg><use href="#i-terminal"/></svg>原始 log</label>
+        </header>
+        <div class="timeline" id="timeline"><div class="empty slim">agent 每一步選的工具、理由和結果會出現在這裡</div></div>
+      </article>
     </section>
   </main>
   <script src="/static/app.js"></script>

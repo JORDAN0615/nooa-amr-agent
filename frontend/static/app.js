@@ -1,14 +1,20 @@
-// NOOA AMR Agent UI：相機、YOLO／DINO 框、對話、agent 執行過程。後端是 frontend/server.py（WebSocket /ws）。
+// NOOA AMR Console：相機、YOLO／DINO 框、對話、agent 執行過程。後端是 frontend/server.py（WebSocket /ws）。
 "use strict";
 
-const $ = (s, el = document) => el.querySelector(s);
+const $ = (s, root = document) => root.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const icon = (id, cls) => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); if (cls) s.setAttribute("class", cls);
+  const u = document.createElementNS("http://www.w3.org/2000/svg", "use"); u.setAttribute("href", "#i-" + id); s.appendChild(u); return s; };
+
+const TOOL_GROUP = { go_to_place: "navigation", go_to_pose: "navigation", turn: "navigation",
+  look_for: "objects", go_to_object: "objects", look: "vision", list_people: "people", follow_person: "people",
+  where_am_i: "localization", relocalize: "localization" };
+const GROUP_ICON = { navigation: "nav", objects: "box", vision: "eye", people: "users", localization: "loc" };
+const COLORS = { yolo: "#22d3ee", other: "rgba(148,163,184,.55)", cand: "rgba(245,158,11,.85)", chosen: "#22c55e" };
 
 const S = {
-  ws: null, cfg: null, cams: {},              // id → {root, live, src_w, src_h, frames:[]}
-  active: new Map(),                          // 正在跑的 tool：step → tool 名稱
-  yolo: null, yoloHoldUntil: 0,
-  dino: null, dinoHoldUntil: 0,               // {t, tool, image, width, height, candidates, chosen, img(Image)}
+  ws: null, cfg: null, cams: {}, active: new Map(),
+  yolo: null, yoloHoldUntil: 0, dino: null, dinoHoldUntil: 0,
   steps: new Map(), thinking: null, busy: false,
 };
 
@@ -16,14 +22,13 @@ const S = {
 function connect() {
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   S.ws = ws;
-  ws.onopen = () => setPill("#conn", "已連線", "ok");
-  ws.onclose = () => { setPill("#conn", "斷線，重新連線中…", "bad"); setTimeout(connect, 1500); };
+  ws.onopen = () => setStat("#conn", "已連線", "ok");
+  ws.onclose = () => { setStat("#conn", "重新連線中", "bad"); setTimeout(connect, 1500); };
   ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (e) { console.error(e); } };
 }
 function send(obj) { if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(obj)); }
-function setPill(sel, text, cls) { const p = $(sel); p.textContent = text; p.className = "pill" + (cls ? " " + cls : "") + (p.classList.contains("mono") ? " mono" : ""); }
+function setStat(sel, text, cls) { const p = $(sel); $(".v", p).textContent = text; p.classList.remove("ok", "bad"); if (cls) p.classList.add(cls); }
 
-// ── 訊息 ─────────────────────────────────────────────────────────
 function handle(m) {
   switch (m.type) {
     case "hello": return onHello(m);
@@ -31,230 +36,255 @@ function handle(m) {
     case "yolo": S.yolo = m; return;
     case "dino": return onDino(m);
     case "agent": return onAgent(m);
-    case "user": return addMsg("user", m.text);
+    case "user": return addUser(m.text);
     case "result": return onResult(m);
-    case "busy": return addMsg("sys", m.text);
+    case "busy": return addSys(m.text);
     case "log": return onLog(m);
     case "robot": return onRobot(m);
   }
 }
 
+// ── 相機 ─────────────────────────────────────────────────────────
 function onHello(m) {
   S.cfg = m.config;
   $("#dry").classList.toggle("hidden", !S.cfg.dry_run);
-  const cams = S.cfg.cameras;
-  S.cams = {};
+  const cams = S.cfg.cameras; S.cams = {};
   const main = $("#cam-front");
-  main.id = "cam-" + cams[0].id;
   $(".cam-name", main).textContent = cams[0].name;
   S.cams[cams[0].id] = mkCam(main, cams[0]);
   const row = $("#side-row"); row.innerHTML = "";
   for (const c of cams.slice(1)) {
-    const box = el("div", "cam");
-    box.innerHTML = `<div class="cam-head"><span class="cam-name"></span><span class="badges"></span></div>
-      <div class="cam-body"><img class="live" alt=""><canvas class="overlay"></canvas><div class="nosignal"></div></div>`;
+    const box = el("article", "cam");
+    box.innerHTML = `<div class="video"><img class="live" alt=""><canvas class="overlay"></canvas>
+      <div class="hud top"><span class="cam-name"></span><span class="badges"></span></div><div class="nosignal"><span></span></div></div>`;
     $(".cam-name", box).textContent = c.name;
-    $(".nosignal", box).textContent = c.enabled ? "等待影像…" : "未啟用（frontend/config.yaml 打開）";
+    $("img.live", box).alt = c.name + " 即時影像";
+    const ns = $(".nosignal", box);
+    ns.insertBefore(icon(c.enabled ? "cam" : "camoff"), ns.firstChild);
+    $(".nosignal span", box).textContent = c.enabled ? "等待影像…" : "未啟用・frontend/config.yaml";
     row.appendChild(box);
     S.cams[c.id] = mkCam(box, c);
   }
-  $("#messages").innerHTML = ""; $("#timeline").innerHTML = ""; S.steps.clear(); S.active.clear();
+  $("#messages").querySelectorAll(".msg").forEach(n => n.remove());
+  $("#chat-empty").classList.remove("hidden");
+  $("#timeline").innerHTML = `<div class="empty slim">agent 每一步選的工具、理由和結果會出現在這裡</div>`;
+  S.steps.clear(); S.active.clear();
   for (const h of m.history || []) handle(h);
 }
 function mkCam(root, c) {
   return { root, conf: c, live: $("img.live", root), frozen: $("img.frozen", root), canvas: $("canvas.overlay", root),
            pip: $(".pip", root), nosig: $(".nosignal", root), src_w: 1920, src_h: 1200, times: [] };
 }
-
 function onFrame(m) {
   const c = S.cams[m.cam]; if (!c) return;
-  c.live.src = "data:image/jpeg;base64," + m.jpeg;
-  c.src_w = m.src_w; c.src_h = m.src_h;
+  c.live.src = "data:image/jpeg;base64," + m.jpeg; c.src_w = m.src_w; c.src_h = m.src_h;
   c.nosig.classList.add("hidden");
-  c.times.push(performance.now()); c.times = c.times.filter(t => performance.now() - t < 2000);
+  const now = performance.now(); c.times.push(now); c.times = c.times.filter(t => now - t < 2000);
   const f = document.getElementById("fps-" + m.cam);
-  if (f) f.textContent = `${(c.times.length / 2).toFixed(1)} fps・延遲 ${Math.max(0, (Date.now() / 1000 - m.t)).toFixed(1)} s`;
+  if (f) f.textContent = `${(c.times.length / 2).toFixed(1)} FPS · ${Math.max(0, Date.now() / 1000 - m.t).toFixed(1)} s · ${m.src_w}×${m.src_h}`;
 }
-
 function onDino(m) {
   const tool = [...S.active.values()].find(t => S.cfg.dino_tools.includes(t)) || "look_for";
-  const img = new Image();
-  img.src = m.image;
-  S.dino = { ...m, tool, img, shownAt: Date.now() / 1000 };
-  S.dinoHoldUntil = Date.now() / 1000 + 600;    // 由 tool_end 改成真正的結束時間
+  S.dino = { ...m, tool, shownAt: Date.now() / 1000 };
+  S.dinoHoldUntil = Date.now() / 1000 + 600;             // tool_end 時改成真正的結束時間
   addDinoThumb(m);
 }
 
+// ── 對話 ─────────────────────────────────────────────────────────
+function chatBox() { $("#chat-empty").classList.add("hidden"); return $("#messages"); }
+function scroll(box) { box.scrollTop = box.scrollHeight; }
+function addUser(text) {
+  const box = chatBox(), m = el("div", "msg user"), av = el("span", "avatar");
+  av.appendChild(icon("user")); m.append(av, el("div", "bubble", text)); box.appendChild(m); scroll(box);
+}
+function addSys(text) { const box = chatBox(); box.appendChild(el("div", "msg sys", text)); scroll(box); }
+function onResult(m) {
+  clearThinking(); S.active.clear();
+  const box = chatBox(), msg = el("div", "msg agent " + m.status), av = el("span", "avatar"), b = el("div", "bubble");
+  av.appendChild(icon("bot"));
+  const head = el("div", "head"); head.appendChild(icon({ done: "check", asked: "help", stopped: "ban" }[m.status] || "check"));
+  head.appendChild(document.createTextNode({ done: "完成", asked: "需要你回答", stopped: "已停止" }[m.status] || m.status));
+  b.append(head, document.createTextNode(m.message));
+  if (m.final) {
+    const meta = el("div", "meta");
+    meta.append(el("span", null, `(${m.final.x}, ${m.final.y}) ${m.final.yaw_deg}°${m.final.place ? " " + m.final.place : ""}`),
+                el("span", null, `定位 ${m.final.localization}`), el("span", null, `${m.steps} 步 · ${m.seconds} s`));
+    b.appendChild(meta);
+  }
+  msg.append(av, b); box.appendChild(msg); scroll(box);
+}
+
+// ── 執行過程 ─────────────────────────────────────────────────────
+function timeline() { const tl = $("#timeline"); const e = $(".empty", tl); if (e) e.remove(); return tl; }
+function toolChip(name) {
+  const g = TOOL_GROUP[name] || "navigation", t = el("span", "tool " + g);
+  t.appendChild(icon(GROUP_ICON[g] || "nav")); t.appendChild(document.createTextNode(name)); return t;
+}
+function argsLine(a) {
+  const d = el("div", "args"); const k = Object.keys(a || {}); if (!k.length) return null;
+  k.forEach((x, i) => { if (i) d.appendChild(document.createTextNode("   ")); d.appendChild(el("b", null, x + " = ")); d.appendChild(document.createTextNode(JSON.stringify(a[x]))); });
+  return d;
+}
+function stepShell(cls, nodeContent) {
+  const s = el("div", "step " + cls), n = el("span", "node"), c = el("div", "card");
+  if (typeof nodeContent === "string") n.textContent = nodeContent; else n.appendChild(nodeContent);
+  s.append(n, c); return [s, c];
+}
 function onAgent(m) {
-  const tl = $("#timeline");
+  const tl = timeline();
   if (m.kind === "turn_start") {
-    tl.appendChild(el("div", "turn-head", `▶ ${m.request}`));
+    const h = el("div", "turn-head"); h.appendChild(icon("chat")); h.appendChild(document.createTextNode(m.request)); tl.appendChild(h);
+    setBusy(true);
   } else if (m.kind === "thinking") {
     clearThinking();
-    S.thinking = el("div", "step"); S.thinking.innerHTML = `<span class="spinner"></span> <span class="stepno">第 ${m.step} 步：模型思考中…</span>`;
-    tl.appendChild(S.thinking);
+    const [s, c] = stepShell("think", String(m.step));
+    c.append(el("span", "spin"), document.createTextNode(`第 ${m.step} 步・模型思考中…`));
+    tl.appendChild(s); S.thinking = s;
   } else if (m.kind === "tool_start") {
-    clearThinking();
-    S.active.set(m.step, m.tool);
-    const card = el("div", "step running");
-    card.innerHTML = `<div class="step-top"><span class="stepno">第 ${m.step} 步</span><span class="tool"></span>
-      <span class="args"></span><span class="secs"></span></div><div class="reason"></div>`;
-    $(".tool", card).textContent = m.tool; if (m.moving) $(".tool", card).classList.add("moving");
-    $(".args", card).textContent = fmtArgs(m.args);
-    $(".secs", card).innerHTML = `想了 ${m.decide_s} s・執行中 <span class="spinner"></span>`;
-    $(".reason", card).textContent = m.reason;
-    tl.appendChild(card); S.steps.set(m.step, card);
+    clearThinking(); S.active.set(m.step, m.tool);
+    const [s, c] = stepShell("running", String(m.step));
+    const row = el("div", "row"); row.appendChild(toolChip(m.tool));
+    if (m.moving) row.appendChild(el("span", "moving", "會動車"));
+    const secs = el("span", "secs"); secs.append(document.createTextNode(`思考 ${m.decide_s} s`), el("span", "spin")); row.appendChild(secs);
+    c.appendChild(row); const a = argsLine(m.args); if (a) c.appendChild(a);
+    if (m.reason) c.appendChild(el("div", "reason", m.reason));
+    tl.appendChild(s); S.steps.set(m.step, s);
   } else if (m.kind === "tool_end") {
     S.active.delete(m.step);
     const now = Date.now() / 1000, hold = S.cfg.overlay_hold_s;
     if (S.cfg.yolo_tools.includes(m.tool)) S.yoloHoldUntil = now + hold;
     if (S.cfg.dino_tools.includes(m.tool) && S.dino) S.dinoHoldUntil = now + hold;
-    const card = S.steps.get(m.step); if (!card) return;
-    card.classList.remove("running"); if (!m.ok) card.classList.add("err");
-    $(".secs", card).textContent = `執行 ${m.seconds} s`;
-    const r = el("div", "result " + (m.ok ? "ok" : "err"), m.result); card.appendChild(r);
+    const s = S.steps.get(m.step); if (!s) return;
+    s.classList.remove("running"); s.classList.add(m.ok ? "ok" : "err");
+    $(".node", s).textContent = ""; $(".node", s).appendChild(icon(m.ok ? "check" : "alert"));
+    const c = $(".card", s); $(".secs", c).textContent = `執行 ${m.seconds} s`;
+    c.appendChild(el("div", "result " + (m.ok ? "ok" : "err"), m.result));
     if (m.images && m.images.length) {
       const th = el("div", "thumbs");
-      for (const u of m.images) { const i = el("img"); i.src = u; i.onclick = () => zoom(u); th.appendChild(i); }
-      card.appendChild(th);
+      for (const u of m.images) { const i = el("img"); i.src = u; i.alt = "look 拍的照片"; i.onclick = () => zoom(u); th.appendChild(i); }
+      c.appendChild(th);
     }
-    if (card.pendingDino) { card.appendChild(card.pendingDino); card.pendingDino = null; }
+    if (s.pendingDino) { c.appendChild(s.pendingDino); s.pendingDino = null; }
   } else if (m.kind === "rejected") {
     clearThinking();
-    const card = el("div", "step rej");
-    card.innerHTML = `<div class="step-top"><span class="stepno">第 ${m.step} 步・被擋下</span><span class="tool"></span><span class="args"></span></div>
-      <div class="reason"></div><div class="result err"></div>`;
-    $(".tool", card).textContent = m.tool; $(".args", card).textContent = fmtArgs(m.args);
-    $(".reason", card).textContent = m.reason; $(".result", card).textContent = "程式擋下：" + m.why;
-    tl.appendChild(card);
+    const [s, c] = stepShell("rej err", icon("ban"));
+    const row = el("div", "row"); row.append(toolChip(m.tool), el("span", "moving", "程式擋下")); c.appendChild(row);
+    const a = argsLine(m.args); if (a) c.appendChild(a);
+    if (m.reason) c.appendChild(el("div", "reason", m.reason));
+    c.appendChild(el("div", "result err", m.why)); tl.appendChild(s);
   } else if (m.kind === "error") {
-    clearThinking(); tl.appendChild(el("div", "step err", m.message));
+    clearThinking(); const [s, c] = stepShell("err", icon("alert")); c.textContent = m.message; tl.appendChild(s);
   } else if (m.kind === "turn_end") {
-    clearThinking(); S.active.clear();
+    clearThinking(); S.active.clear(); setBusy(false);
   }
-  tl.scrollTop = tl.scrollHeight;
+  scroll(tl);
 }
 function clearThinking() { if (S.thinking) { S.thinking.remove(); S.thinking = null; } }
-function fmtArgs(a) { const k = Object.keys(a || {}); return k.length ? k.map(x => `${x}=${JSON.stringify(a[x])}`).join("  ") : ""; }
-
+function setBusy(b) {
+  S.busy = b; $("#stop").classList.toggle("active", b);
+  const l = $("#busy-label"); l.innerHTML = ""; if (b) l.append(el("span", "spin"), document.createTextNode("執行中"));
+}
 function addDinoThumb(m) {
   const cv = el("canvas"); const img = new Image();
   img.onload = () => {
-    const h = 168, w = Math.round(img.width * h / img.height);
+    const h = 184, w = Math.round(img.width * h / img.height);
     cv.width = w; cv.height = h; const g = cv.getContext("2d"); g.drawImage(img, 0, 0, w, h);
-    drawDino(g, { x: 0, y: 0, w, h }, m, m.width || img.width, m.height || img.height, 1);
+    drawDino(g, { x: 0, y: 0, w, h }, m, m.width || img.width, m.height || img.height, 1.2);
   };
-  img.src = m.image; cv.onclick = () => zoom(m.image);
+  img.src = m.image; cv.title = "DINO 偵測（點了放大原圖）"; cv.onclick = () => zoom(m.image);
   const th = el("div", "thumbs"); th.appendChild(cv);
-  const running = [...S.steps.values()].reverse().find(c => c.classList.contains("running"));
-  if (running) running.pendingDino = th; else $("#timeline").appendChild(th);
+  const running = [...S.steps.values()].reverse().find(s => s.classList.contains("running"));
+  if (running) running.pendingDino = th; else timeline().appendChild(th);
 }
-
-function onResult(m) {
-  clearThinking(); S.active.clear();
-  const icon = { done: "✅", asked: "❓", stopped: "⛔" }[m.status] || "";
-  const b = addMsg("agent " + m.status, `${icon} ${m.message}`);
-  if (m.final) { const meta = el("span", "meta", `位置 (${m.final.x}, ${m.final.y}, ${m.final.yaw_deg}°) ${m.final.place || ""}・定位 ${m.final.localization}・${m.steps} 步・${m.seconds} s`); b.appendChild(meta); }
-}
-function addMsg(cls, text) {
-  const box = $("#messages"); const b = el("div", "msg " + cls, text); box.appendChild(b); box.scrollTop = box.scrollHeight; return b;
-}
-function onLog(m) {
-  if (!$("#show-log").checked) return;
-  const tl = $("#timeline"); tl.appendChild(el("div", "logline", m.text)); tl.scrollTop = tl.scrollHeight;
-}
+function onLog(m) { if (!$("#show-log").checked) return; const tl = timeline(); tl.appendChild(el("div", "logline", m.text)); scroll(tl); }
 function onRobot(m) {
-  if (m.x != null) setPill("#pose", `(${m.x}, ${m.y}) ${m.yaw_deg}° ${m.place || ""}`, "");
-  if (m.localization != null) setPill("#loc", "定位：" + m.localization, m.localization_ok ? "ok" : "bad");
-  S.busy = m.busy; $("#stop").classList.toggle("active", !!m.busy);
+  if (m.x != null) setStat("#pose", `${m.x}, ${m.y} · ${m.yaw_deg}°${m.place ? " · " + m.place : ""}`);
+  if (m.localization != null) setStat("#loc", "定位 " + m.localization, m.localization_ok ? "ok" : "bad");
+  if (m.busy !== S.busy) setBusy(!!m.busy);
 }
 
 // ── 畫框 ─────────────────────────────────────────────────────────
-function fitRect(cw, ch, iw, ih) {           // object-fit: contain 的顯示範圍
-  const s = Math.min(cw / iw, ch / ih), w = iw * s, h = ih * s;
-  return { x: (cw - w) / 2, y: (ch - h) / 2, w, h };
-}
+function fitRect(cw, ch, iw, ih) { const s = Math.min(cw / iw, ch / ih), w = iw * s, h = ih * s; return { x: (cw - w) / 2, y: (ch - h) / 2, w, h }; }
 function drawBox(g, r, sw, sh, b, color, label, lw) {
   const sx = r.w / sw, sy = r.h / sh;
   const x = r.x + b[0] * sx, y = r.y + b[1] * sy, w = (b[2] - b[0]) * sx, h = (b[3] - b[1]) * sy;
-  g.strokeStyle = color; g.lineWidth = lw; g.strokeRect(x, y, w, h);
+  g.lineWidth = lw; g.strokeStyle = color; g.shadowColor = "rgba(0,0,0,.6)"; g.shadowBlur = 4;
+  const k = Math.min(18, w / 3, h / 3);                     // 角框加粗
+  g.strokeRect(x, y, w, h); g.lineWidth = lw * 1.8; g.beginPath();
+  for (const [px, py, dx, dy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]) {
+    g.moveTo(px + dx * k, py); g.lineTo(px, py); g.lineTo(px, py + dy * k);
+  }
+  g.stroke(); g.shadowBlur = 0;
   if (label) {
-    g.font = `${Math.max(11, 12 * lw / 2)}px -apple-system, sans-serif`;
-    const tw = g.measureText(label).width + 8, th = Math.max(16, 16 * lw / 2);
-    const ty = y - th < r.y ? y : y - th;
-    g.fillStyle = color; g.fillRect(x, ty, tw, th); g.fillStyle = "#061024"; g.fillText(label, x + 4, ty + th - 4);
+    const fs = Math.max(11, Math.min(14, 6 + lw * 3.2));
+    g.font = `600 ${fs}px "Fira Sans", -apple-system, "PingFang TC", sans-serif`;
+    const tw = g.measureText(label).width + 12, th = fs + 8, ty = y - th - 2 < r.y ? y + 2 : y - th - 2;
+    g.fillStyle = color; roundRect(g, x, ty, tw, th, 5); g.fill();
+    g.fillStyle = "#020617"; g.fillText(label, x + 6, ty + th - 6);
   }
 }
+function roundRect(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
 function drawDino(g, r, m, sw, sh, lw) {
   for (const c of m.candidates || []) {
     const chosen = m.chosen && c.box && Math.abs(c.box[0] - m.chosen[0]) < 3 && Math.abs(c.box[1] - m.chosen[1]) < 3;
-    if (!chosen) drawBox(g, r, sw, sh, c.box, "rgba(255,181,71,.75)", `${c.label} ${(+c.score).toFixed(2)}`, lw);
+    if (!chosen) drawBox(g, r, sw, sh, c.box, COLORS.cand, `${c.label} ${(+c.score).toFixed(2)}`, lw);
   }
-  if (m.chosen) drawBox(g, r, sw, sh, m.chosen, "#3ecf8e", `✓ ${m.target}${m.depth_m ? " " + m.depth_m + " m" : ""}`, lw * 1.5);
+  if (m.chosen) drawBox(g, r, sw, sh, m.chosen, COLORS.chosen, `${m.target}${m.depth_m ? " · " + m.depth_m + " m" : ""}`, lw * 1.4);
 }
 function drawYolo(g, r, sw, sh, d, lw) {
   for (const b of d.boxes || []) {
     const person = b.label === "person";
-    const label = person ? `${b.id ? b.id + " 號 " : ""}person ${b.score}${b.dist_m ? " ・" + b.dist_m + " m" : ""}` : `${b.label} ${b.score}`;
-    drawBox(g, r, d.width || sw, d.height || sh, [b.x1, b.y1, b.x2, b.y2], person ? "#2ee6a6" : "rgba(160,180,220,.6)", label, person ? lw * 1.3 : lw * .8);
+    const label = person ? `#${b.id || "?"} person ${b.score}${b.dist_m ? " · " + b.dist_m + " m" : ""}` : `${b.label} ${b.score}`;
+    drawBox(g, r, d.width || sw, d.height || sh, [b.x1, b.y1, b.x2, b.y2], person ? COLORS.yolo : COLORS.other, label, person ? lw * 1.2 : lw * .7);
   }
 }
-
 function frame() {
   const now = Date.now() / 1000;
   const yoloOn = $("#yolo-always").checked || [...S.active.values()].some(t => S.cfg && S.cfg.yolo_tools.includes(t)) || now < S.yoloHoldUntil;
   const dinoOn = S.dino && now < S.dinoHoldUntil;
+  const first = Object.values(S.cams)[0];
   for (const id in S.cams) {
     const c = S.cams[id], cv = c.canvas; if (!cv) continue;
     const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
-    if (cv.width !== W * dpr || cv.height !== H * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
     const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
-    const badges = $(".badges", c.root); const want = [];
-    const isMain = c === Object.values(S.cams)[0];
-    let frozen = false, pip = false;
-    if (isMain && dinoOn) {
-      const longRun = S.dino.tool === "go_to_object" && now - S.dino.shownAt > 5;   // 開車中：主畫面回到即時，DINO 縮到角落
-      frozen = !longRun; pip = longRun;
-    }
+    const want = []; let frozen = false, pip = false;
+    if (c === first && dinoOn) { const longRun = S.dino.tool === "go_to_object" && now - S.dino.shownAt > 5; frozen = !longRun; pip = longRun; }
     if (c.frozen) {
       c.frozen.classList.toggle("hidden", !frozen); c.live.classList.toggle("hidden", frozen);
-      if (frozen && c.frozen.src !== new URL(S.dino.image, location.href).href) c.frozen.src = S.dino.image;
+      if (frozen && c.frozen.getAttribute("src") !== S.dino.image) c.frozen.setAttribute("src", S.dino.image);
     }
     if (c.pip) {
       c.pip.classList.toggle("hidden", !pip);
       if (pip) {
         const pi = $("img", c.pip), pc = $("canvas", c.pip);
-        if (pi.src !== new URL(S.dino.image, location.href).href) pi.src = S.dino.image;
+        if (pi.getAttribute("src") !== S.dino.image) pi.setAttribute("src", S.dino.image);
         const pw = pc.clientWidth, ph = pc.clientHeight;
-        if (pc.width !== pw * dpr) { pc.width = pw * dpr; pc.height = ph * dpr; }
+        if (pc.width !== Math.round(pw * dpr)) { pc.width = Math.round(pw * dpr); pc.height = Math.round(ph * dpr); }
         const pg = pc.getContext("2d"); pg.setTransform(dpr, 0, 0, dpr, 0, 0); pg.clearRect(0, 0, pw, ph);
-        drawDino(pg, fitRect(pw, ph, S.dino.width || 1920, S.dino.height || 1200), S.dino, S.dino.width || 1920, S.dino.height || 1200, 1.2);
+        const sw = S.dino.width || 1920, sh = S.dino.height || 1200; drawDino(pg, fitRect(pw, ph, sw, sh), S.dino, sw, sh, 1.2);
       }
     }
     if (frozen) {
       const sw = S.dino.width || 1920, sh = S.dino.height || 1200;
-      drawDino(g, fitRect(W, H, sw, sh), S.dino, sw, sh, 2);
-      want.push(["dino", "DINO 分析畫面：" + (S.dino.error ? "沒找到" : S.dino.target)]);
+      drawDino(g, fitRect(W, H, sw, sh), S.dino, sw, sh, 2.2);
+      want.push(["dino", S.dino.error ? "DINO・沒找到" : "DINO・" + S.dino.target]);
     } else {
-      if (c.conf.enabled) want.push(["live", "LIVE"]);
+      if (c.conf.enabled && !c.nosig.classList.contains("hidden") === false) want.push(["live", "LIVE"]);
       if (c.conf.yolo && yoloOn && S.yolo && now - S.yolo.t < 1.5) {
-        drawYolo(g, fitRect(W, H, c.src_w, c.src_h), c.src_w, c.src_h, S.yolo, 2);
-        want.push(["yolo", "YOLO"]);
+        drawYolo(g, fitRect(W, H, c.src_w, c.src_h), c.src_w, c.src_h, S.yolo, 2); want.push(["yolo", "YOLO"]);
       }
       if (pip) want.push(["dino", "DINO"]);
     }
-    const key = want.map(w => w.join(":")).join("|");
-    if (badges.dataset.key !== key) {
-      badges.dataset.key = key; badges.innerHTML = "";
-      for (const [k, t] of want) badges.appendChild(el("span", "badge " + k, t));
-    }
+    const badges = $(".badges", c.root), key = want.map(w => w.join(":")).join("|");
+    if (badges.dataset.key !== key) { badges.dataset.key = key; badges.innerHTML = ""; for (const [k, t] of want) badges.appendChild(el("span", "badge " + k, t)); }
   }
   requestAnimationFrame(frame);
 }
-
 function zoom(src) {
-  const z = el("div", "zoom"); const i = el("img"); i.src = src; z.appendChild(i);
-  z.onclick = () => z.remove(); document.body.appendChild(z);
+  const z = el("div", "zoom"); const i = el("img"); i.src = src; i.alt = "放大的照片"; z.appendChild(i);
+  z.onclick = () => z.remove(); document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { z.remove(); document.removeEventListener("keydown", esc); } });
+  document.body.appendChild(z);
 }
 
 // ── 輸入 ─────────────────────────────────────────────────────────
@@ -263,9 +293,8 @@ $("#composer").addEventListener("submit", (e) => {
   send({ type: "prompt", text: t }); $("#prompt").value = "";
 });
 $("#stop").addEventListener("click", () => send({ type: "stop" }));
-for (const t of ["前面有什麼？不要動", "前面看到幾個人？各離你多遠？不要動", "紙箱離你多遠？不要動", "你現在在哪裡？定位正常嗎？", "走到紙箱前面", "跟著我 1 分鐘"]) {
-  const c = el("span", "chip", t); c.onclick = () => { $("#prompt").value = t; $("#prompt").focus(); }; $("#chips").appendChild(c);
+for (const t of ["前面有什麼？不要動", "前面看到幾個人？不要動", "紙箱離你多遠？不要動", "你現在在哪裡？", "走到紙箱前面", "跟著我 1 分鐘"]) {
+  const c = el("button", "chip", t); c.type = "button"; c.onclick = () => { $("#prompt").value = t; $("#prompt").focus(); }; $("#chips").appendChild(c);
 }
-
 connect();
 requestAnimationFrame(frame);

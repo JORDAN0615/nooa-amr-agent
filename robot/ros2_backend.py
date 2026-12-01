@@ -167,6 +167,10 @@ class RosbridgeClient:
 
 
     async def unsubscribe(self, topic: str) -> None:
+        # 有人用 on_message 一直在收（例如網頁 UI 的相機）就不取消：snapshot / capture_rgbd 用完會取消訂閱，
+        # 2026-12-01 網頁 UI 的相機在 look_for 之後就斷了
+        if self._callbacks.get(topic):
+            return
         if topic in self._subscribed:
             await self._send({"op": "unsubscribe", "topic": topic})
             self._subscribed.discard(topic)
