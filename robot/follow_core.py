@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 DEFAULTS = {
     "standoff_m": 1.0,            # 停在人後方多遠（沿著「車子→人」的連線）
     "min_dist_m": 0.8,            # 比這個近就不前進
+    "searching_after_s": 0.6,     # 超過這麼久沒有新偵測才算 searching（只是狀態顯示，不影響目標）
     "lost_timeout_s": 3.0,        # 目標多久沒看到算跟丟
     "max_duration_s": 300.0,      # 一次最多跟多久（agent 可以要求更短，不能更長）
     "keepalive_timeout_s": 3.0,   # Mac 多久沒送 keepalive 就停
@@ -185,9 +186,10 @@ class FollowController:
                                      f"(last seen at map ({lp.x:.2f}, {lp.y:.2f}))")
         lp = self.last_person
         self.last_dist = math.dist((robot[0], robot[1]), (lp.x, lp.y))
-        if not fresh:
-            self.state = "searching"           # 短暫沒看到：保留上一個目標，不發新的
-            return Tick("searching")
+        if not fresh:                          # 這一輪沒有新偵測：保留上一個目標，不發新的
+            if now - self.last_seen > c["searching_after_s"]:
+                self.state = "searching"       # 偵測只有約 3～10 Hz，兩次之間不要每次都跳 searching
+            return Tick(self.state)
         goal, moving = follow_goal(robot, (lp.x, lp.y), self.standoff, c["min_dist_m"])
         if moving and not _in_bounds(goal.x, goal.y, c["bounds"]):
             return self._end("out_of_bounds", f"person {self.target} went outside the allowed area "

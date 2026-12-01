@@ -7,7 +7,7 @@
     - 不用 TruncatePath：person_follower 自己把目標放在人後方 standoff_m，也會在太近時改成「原地面對他」。
     - 每秒重新規劃 2 次（官方 1 次）。
 
-  ⚠ 還沒在車上驗證（2026-11-29 AMR 連不上）。上車前要確認：
+  2026-12-01 實車：算路失敗、FollowPath 失敗都不會結束任務（見下面註解）。原本上車前要確認的：
     1. 車上 Nav2 有 GoalUpdater、ComputePathToPose、FollowPath、RateController、KeepRunningUntilFailure 這些 BT 節點
        （bt_navigator 的 plugin_lib_names）。
     2. planner_id / controller_id 跟車上 planner_server、controller_server 的名稱一樣（下面先用 Nav2 預設
@@ -18,12 +18,21 @@
   <BehaviorTree ID="MainTree">
     <PipelineSequence name="FollowPerson">
       <RateController hz="2.0">
-        <GoalUpdater input_goal="{goal}" output_goal="{updated_goal}">
-          <ComputePathToPose goal="{updated_goal}" path="{path}" planner_id="GridBased"/>
-        </GoalUpdater>
+        <!-- 算路失敗不結束任務（2026-12-01 實車：人很近時車子自己的位置在人的膨脹區裡，GridBased "no valid path"，
+             舊版整個 navigate_to_pose 就 abort，人再走開也不跟了）。失敗時沿用上一條 path，下一輪再算。 -->
+        <ForceSuccess>
+          <GoalUpdater input_goal="{goal}" output_goal="{updated_goal}">
+            <ComputePathToPose goal="{updated_goal}" path="{path}" planner_id="GridBased"/>
+          </GoalUpdater>
+        </ForceSuccess>
       </RateController>
       <KeepRunningUntilFailure>
-        <FollowPath path="{path}" controller_id="FollowPath"/>
+        <!-- FollowPath 失敗（還沒有 path、被擋、沒進度）也不結束：等 0.5 s 再試。要停由 person_follower 取消任務
+             （operator 說停、跟丟、時間到、定位壞、keepalive 斷）。 -->
+        <Fallback>
+          <FollowPath path="{path}" controller_id="FollowPath"/>
+          <Wait wait_duration="0.5"/>
+        </Fallback>
       </KeepRunningUntilFailure>
     </PipelineSequence>
   </BehaviorTree>
