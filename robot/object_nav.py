@@ -126,9 +126,19 @@ class CandidatePicker(Agent):
     @strategy(PredictStrategy())
     async def pick(self, image: Image, request: str, candidates: list[dict]) -> Pick:
         """`image` is the robot's front camera with numbered boxes drawn on it. `candidates` lists each box's
-        number, detector label and score, distance from the robot and height above the floor (meters).
+        number, detector label and score, distance from the robot and height above the floor (meters), and
+        `position_in_photo` (where the box's center is, left to right; the photo's left is the robot's left).
+        Use `position_in_photo` for left / right / middle in `request`.
         Return the number of the box that best matches `request`, or null if none of them is it."""
         ...
+
+
+def _side(box, width: int) -> str:
+    """框中心在照片的左右位置，例如 'right edge (x = 97% of width)'。"""
+    f = (box[0] + box[2]) / 2 / width
+    name = ("left edge" if f < 0.15 else "left" if f < 0.4 else "middle" if f <= 0.6 else
+            "right" if f <= 0.85 else "right edge")
+    return f"{name} (x = {f:.0%} of width)"
 
 
 def _post_json(url: str, obj: dict, timeout: float) -> dict:
@@ -158,15 +168,26 @@ class DetectorLocator:
             return 0
         drawn = Path(image_path).with_name(Path(image_path).stem + "_cands.jpg")
         try:
-            from PIL import Image as PImage, ImageDraw
+            from PIL import Image as PImage, ImageDraw, ImageFont
             im = PImage.open(image_path).convert("RGB")
             d = ImageDraw.Draw(im)
+            # 編號要大：預設字約 10 px，1920 寬的照片縮給模型看時讀不到（2026-12-01 右邊的紙箱挑成左邊的）
+            fs = max(16, im.width // 25)
+            try:
+                font = ImageFont.load_default(size=fs)
+            except TypeError:                          # 舊 Pillow 沒有 size
+                font = ImageFont.load_default()
             for i, c in enumerate(cands, 1):
-                d.rectangle([round(v) for v in c["box"]], outline=(255, 0, 0), width=3)
-                d.text((c["box"][0] + 3, max(0, c["box"][1] - 14)), str(i), fill=(255, 0, 0))
+                x1, y1, x2, y2 = [round(v) for v in c["box"]]
+                d.rectangle([x1, y1, x2, y2], outline=(255, 0, 0), width=max(3, im.width // 300))
+                tx = min(max(0, x1), im.width - fs)
+                ty = y1 - fs - 8 if y1 - fs - 8 >= 0 else y1 + 4
+                d.rectangle([tx, ty, tx + fs * 0.8 * len(str(i)) + 8, ty + fs + 6], fill=(255, 0, 0))
+                d.text((tx + 4, ty), str(i), fill=(255, 255, 255), font=font)
             im.save(drawn)
             info = [{"number": i, "label": c["label"], "score": c["score"], "distance_m": c["distance_m"],
-                     "height_m": c["height_m"]} for i, c in enumerate(cands, 1)]
+                     "height_m": c["height_m"], "position_in_photo": _side(c["box"], im.width)}
+                    for i, c in enumerate(cands, 1)]
             p = await asyncio.wait_for(CandidatePicker(llm=self.llm).pick(Image.from_file(str(drawn)), request, info),
                                        timeout)
         except Exception as e:
