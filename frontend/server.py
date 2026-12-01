@@ -76,7 +76,7 @@ class App:
     def on_agent_event(self, ev: dict) -> None:
         if ev.get("images"):
             ev["images"] = [self.file_url(p) for p in ev["images"]]
-        self.push({"type": "agent", **ev})
+        self.push({**ev, "kind": ev.get("type"), "type": "agent"})
 
     def on_log(self, *parts) -> None:
         text = " ".join(str(p) for p in parts)

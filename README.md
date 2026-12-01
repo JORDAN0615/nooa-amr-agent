@@ -93,6 +93,7 @@ cuVGL 自己很一致、卻跟推算位置差超過 3 m 時，程式分不出誰
 
 ```bash
 uv sync
+uv run python -m frontend.server --dry-run      # 網頁 UI：http://127.0.0.1:8765（對話、相機、YOLO／DINO 框、執行過程；見 frontend/README.md）
 uv run python -m robot.agent                       # 互動模式：一直下指令，空白行結束；執行中說「停」中斷
 uv run python -m robot.agent "走到紙箱前面再回家"    # 只執行一句
 uv run python -m robot.agent --dry-run "去後面的走道" # 只規劃、檢查，不動車
@@ -134,5 +135,6 @@ car/nooa_follow/        車上的跟隨節點、行為樹、YOLO 啟動與部署
 detector/               Grounding DINO 偵測服務
 maps/ZED_02b/           目前的 ZED 地圖與地點對照圖
 docs/                   交接文件（HANDOFF_nooa_agent.md 有完整的實測紀錄與踩過的坑）、架構圖
+frontend/               網頁 UI（aiohttp＋WebSocket，單一頁面，不用 build）
 DEMO VIDEO/             demo 影片
 ```

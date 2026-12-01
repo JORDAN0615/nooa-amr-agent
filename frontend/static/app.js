@@ -87,13 +87,13 @@ function onDino(m) {
 
 function onAgent(m) {
   const tl = $("#timeline");
-  if (m.type === "turn_start") {
+  if (m.kind === "turn_start") {
     tl.appendChild(el("div", "turn-head", `▶ ${m.request}`));
-  } else if (m.type === "thinking") {
+  } else if (m.kind === "thinking") {
     clearThinking();
     S.thinking = el("div", "step"); S.thinking.innerHTML = `<span class="spinner"></span> <span class="stepno">第 ${m.step} 步：模型思考中…</span>`;
     tl.appendChild(S.thinking);
-  } else if (m.type === "tool_start") {
+  } else if (m.kind === "tool_start") {
     clearThinking();
     S.active.set(m.step, m.tool);
     const card = el("div", "step running");
@@ -104,7 +104,7 @@ function onAgent(m) {
     $(".secs", card).innerHTML = `想了 ${m.decide_s} s・執行中 <span class="spinner"></span>`;
     $(".reason", card).textContent = m.reason;
     tl.appendChild(card); S.steps.set(m.step, card);
-  } else if (m.type === "tool_end") {
+  } else if (m.kind === "tool_end") {
     S.active.delete(m.step);
     const now = Date.now() / 1000, hold = S.cfg.overlay_hold_s;
     if (S.cfg.yolo_tools.includes(m.tool)) S.yoloHoldUntil = now + hold;
@@ -119,7 +119,7 @@ function onAgent(m) {
       card.appendChild(th);
     }
     if (card.pendingDino) { card.appendChild(card.pendingDino); card.pendingDino = null; }
-  } else if (m.type === "rejected") {
+  } else if (m.kind === "rejected") {
     clearThinking();
     const card = el("div", "step rej");
     card.innerHTML = `<div class="step-top"><span class="stepno">第 ${m.step} 步・被擋下</span><span class="tool"></span><span class="args"></span></div>
@@ -127,9 +127,9 @@ function onAgent(m) {
     $(".tool", card).textContent = m.tool; $(".args", card).textContent = fmtArgs(m.args);
     $(".reason", card).textContent = m.reason; $(".result", card).textContent = "程式擋下：" + m.why;
     tl.appendChild(card);
-  } else if (m.type === "error") {
+  } else if (m.kind === "error") {
     clearThinking(); tl.appendChild(el("div", "step err", m.message));
-  } else if (m.type === "turn_end") {
+  } else if (m.kind === "turn_end") {
     clearThinking(); S.active.clear();
   }
   tl.scrollTop = tl.scrollHeight;
@@ -236,7 +236,7 @@ function frame() {
       drawDino(g, fitRect(W, H, sw, sh), S.dino, sw, sh, 2);
       want.push(["dino", "DINO 分析畫面：" + (S.dino.error ? "沒找到" : S.dino.target)]);
     } else {
-      want.push(["live", "LIVE"]);
+      if (c.conf.enabled) want.push(["live", "LIVE"]);
       if (c.conf.yolo && yoloOn && S.yolo && now - S.yolo.t < 1.5) {
         drawYolo(g, fitRect(W, H, c.src_w, c.src_h), c.src_w, c.src_h, S.yolo, 2);
         want.push(["yolo", "YOLO"]);
