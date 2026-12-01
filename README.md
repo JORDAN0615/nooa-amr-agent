@@ -11,13 +11,18 @@ agent 只負責「決定做什麼」，所有會動車的事都經過確定性�
 
 ## Demo 影片
 
-| 影片 | 內容 |
-|---|---|
-| [NOOA Agent Demo.mov](DEMO%20VIDEO/NOOA%20Agent%20Demo.mov) | 終端機下指令，agent 一步一步選技能、回報結果 |
-| [NOOA Agent control AMR DEMO.MOV](DEMO%20VIDEO/NOOA%20Agent%20control%20AMR%20DEMO.MOV) | 實車：agent 控制 AMR 導航、找物體 |
-| [NOOA_Agent_side_by_side_synced.mp4](DEMO%20VIDEO/NOOA_Agent_side_by_side_synced.mp4) | 終端機和實車畫面並排同步 |
+左邊是終端機下指令、agent 一步一步選技能，右邊是同一時間的實車畫面（5 fps 預覽，完整影片在下面）：
 
-（GitHub 上點進檔案就能播放；`.mov` 檔太大時請下載後播放。）
+![NOOA agent 控制 AMR（終端機和實車並排）](docs/media/demo_side_by_side.gif)
+
+| 影片（H.264，瀏覽器可以直接播） | 內容 | 原始檔 |
+|---|---|---|
+| [demo_side_by_side.mp4](docs/media/demo_side_by_side.mp4)（4 MB） | 終端機和實車畫面並排同步 | [mp4](DEMO%20VIDEO/NOOA_Agent_side_by_side_synced.mp4) |
+| [demo_amr.mp4](docs/media/demo_amr.mp4)（9 MB） | 實車：agent 控制 AMR 導航、找物體 | [MOV（HEVC）](DEMO%20VIDEO/NOOA%20Agent%20control%20AMR%20DEMO.MOV) |
+| [demo_terminal.mp4](docs/media/demo_terminal.mp4)（1 MB） | 終端機：下指令、agent 選技能、回報結果 | [mov](DEMO%20VIDEO/NOOA%20Agent%20Demo.mov) |
+
+（GitHub 不會在 README 裡播放 repo 裡的影片檔，所以上面放 GIF 預覽；點 mp4 連結再按 “View raw” 就能在瀏覽器播放。
+原始的 `.MOV` 是 HEVC 編碼，很多瀏覽器播不了，請下載後播放。）
 
 ---
 
