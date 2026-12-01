@@ -1,0 +1,30 @@
+# 網頁 UI（frontend/server.py）的設定。
+#
+# cameras：畫面上的相機格，照順序排（第一個是大畫面）。
+#   topic：sensor_msgs/CompressedImage（JPEG）。經 rosbridge 收，Mac 縮圖後送到瀏覽器。
+#   enabled: false 的相機只顯示空格，不訂閱。ZED 驅動只在有人訂閱時才壓縮影像，
+#   側邊兩顆目前沒人用；打開會多吃車上 CPU 和 WiFi 頻寬（每張約 0.7 MB），要用再開。
+#   yolo: true 的相機才畫 YOLO 框（車上 YOLO 只跑前方 ZED）。
+cameras:
+  - id: front
+    name: 前方 ZED X（48131268）
+    topic: /zed_48131268/zed_node/rgb/color/rect/image/compressed
+    enabled: true
+    yolo: true
+  - id: side_a
+    name: 側邊 ZED X（46029629）
+    topic: /zed_46029629/zed_node/rgb/color/rect/image/compressed
+    enabled: false
+  - id: side_b
+    name: 側邊 ZED X（46097869）
+    topic: /zed_46097869/zed_node/rgb/color/rect/image/compressed
+    enabled: false
+
+camera_fps: 6            # 每顆相機送到瀏覽器的最高張數／秒（rosbridge 也照這個節流）
+camera_max_width: 960    # 送到瀏覽器前縮到這個寬度（原圖 1920x1200）
+camera_jpeg_quality: 70
+
+yolo_topic: /follow_person/boxes    # 車上 person_follower 發的 YOLO 2D 框（JSON）
+yolo_tools: [list_people, follow_person]     # 用到這些 tool 時畫 YOLO 框
+dino_tools: [look_for, go_to_object]         # 用到這些 tool 時顯示 DINO 分析的畫面和框
+overlay_hold_s: 3        # tool 結束後框再留幾秒才回到一般畫面

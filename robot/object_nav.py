@@ -378,6 +378,25 @@ def locate_in_map(cap: dict, target: str, t: Target, backend, cfg: dict) -> Obje
                      cap["color_path"], t.reason)
 
 
+# 網頁 UI（frontend/）訂閱：每次找物體（成功或失敗）都呼叫 fn(dict)：照片、所有候選框、選中的框
+OBSERVERS: list = []
+
+
+def _notify(rec: dict, cap: dict) -> None:
+    c = cap.get("color_info") or {}
+    ev = {"source": "dino", "image": rec.get("image"), "width": c.get("width"), "height": c.get("height"),
+          "target": rec.get("target"), "chosen": rec.get("bbox"), "error": rec.get("error"),
+          "depth_m": rec.get("depth_m"),
+          "candidates": [{"box": k.get("box"), "score": k.get("score"), "label": k.get("label"),
+                          "distance_m": k.get("distance_m")}
+                         for k in ((rec.get("detector") or {}).get("kept") or [])]}
+    for fn in OBSERVERS:
+        try:
+            fn(ev)
+        except Exception:
+            pass
+
+
 def _save(fix: ObjectFix | None, cap: dict, target: str, t: Target | None, error: str | None,
           detector: dict | None = None) -> None:
     """每次都留下照片旁邊的 JSON（和畫好框的圖，有 Pillow 時），事後查為什麼走錯／沒走。"""
@@ -387,6 +406,7 @@ def _save(fix: ObjectFix | None, cap: dict, target: str, t: Target | None, error
     rec["error"] = error
     if detector:
         rec["detector"] = detector
+    _notify(rec, cap)
     p.with_suffix(".json").write_text(json.dumps(rec, ensure_ascii=False, indent=1))
     if not (t and t.bbox):
         return

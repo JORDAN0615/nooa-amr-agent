@@ -1,0 +1,269 @@
+"""NOOA AMR agent 的網頁 UI：跟 agent 對話、看相機、看 YOLO／DINO 的框、看 agent 每一步做了什麼。
+
+    uv run python -m frontend.server                    # http://localhost:8765 （連 perceptor.yaml 的 rosbridge）
+    uv run python -m frontend.server --dry-run          # agent 只規劃、不動車
+    uv run python -m frontend.server --url ws://127.0.0.1:9090 --port 8080
+
+架構：瀏覽器 ⇄ WebSocket /ws ⇄ 這個程式（同一個 process 裡跑 RobotAgent）⇄ rosbridge ⇄ 車子
+  - 相機：訂閱 frontend/config.yaml 的 CompressedImage，縮圖後轉給瀏覽器（每顆最多 camera_fps 張／秒）
+  - YOLO 框：車上 person_follower 發的 /follow_person/boxes（JSON）
+  - DINO 框：robot.object_nav.OBSERVERS（look_for / go_to_object 每次偵測都通知：照片、候選框、選中的框）
+  - agent 過程：RobotAgent.on_event（每一步選的 tool、參數、理由、結果）＋ log 文字
+同時只跑一句話；執行中可以按「停」（跟終端機說「停」一樣）。
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import io
+import json
+import os
+import time
+from pathlib import Path
+
+import yaml
+from aiohttp import WSMsgType, web
+
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+os.environ.setdefault("DEEPSEEK_KEY", "not-needed")
+
+from robot import object_nav                                       # noqa: E402
+from robot.agent import LlmPlanner, RobotAgent, is_stop               # noqa: E402
+from robot.localization import LocalizationService, RelocalizationPolicy   # noqa: E402
+from robot.skills import RobotSkills                                  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+STATIC = HERE / "static"
+
+
+class Hub:
+    """所有連上的瀏覽器；broadcast 一次送給全部。"""
+
+    def __init__(self):
+        self.clients: set[web.WebSocketResponse] = set()
+
+    async def send(self, ws, msg: dict) -> None:
+        try:
+            await ws.send_str(json.dumps(msg, ensure_ascii=False, default=str))
+        except Exception:
+            self.clients.discard(ws)
+
+    def broadcast(self, msg: dict) -> None:
+        for ws in list(self.clients):
+            asyncio.ensure_future(self.send(ws, msg))
+
+
+class App:
+    def __init__(self, args):
+        self.args = args
+        self.cfg = yaml.safe_load((HERE / "config.yaml").read_text())
+        self.hub = Hub()
+        self.be = self.llm = self.agent = None
+        self.turn: asyncio.Task | None = None
+        self.frames: dict[str, dict] = {}            # 相機 id → 最新一張（JPEG bytes、時間）
+        self.sent_at: dict[str, float] = {}
+        self.history: list[dict] = []                # 新開的瀏覽器補看最近的事件
+        self.yolo_last: dict | None = None
+
+    # ── 事件 ──
+    def push(self, msg: dict, keep: bool = True) -> None:
+        if keep:
+            self.history = (self.history + [msg])[-300:]
+        self.hub.broadcast(msg)
+
+    def on_agent_event(self, ev: dict) -> None:
+        if ev.get("images"):
+            ev["images"] = [self.file_url(p) for p in ev["images"]]
+        self.push({"type": "agent", **ev})
+
+    def on_log(self, *parts) -> None:
+        text = " ".join(str(p) for p in parts)
+        print(text, flush=True)
+        self.push({"type": "log", "t": time.time(), "text": text})
+
+    def on_dino(self, ev: dict) -> None:
+        ev = {**ev, "image": self.file_url(ev.get("image"))}
+        self.push({"type": "dino", "t": time.time(), **ev})
+
+    def file_url(self, p) -> str | None:
+        if not p:
+            return None
+        p = Path(p)
+        if not p.is_absolute():
+            p = (ROOT / p).resolve()
+        try:
+            rel = p.relative_to(ROOT / "runs")
+        except ValueError:
+            return None
+        return f"/runs/{rel.as_posix()}"
+
+    # ── 相機與 YOLO ──
+    def on_camera(self, cam_id: str, msg: dict) -> None:
+        self.frames[cam_id] = {"data": msg.get("data"), "t": time.time()}
+
+    async def camera_loop(self) -> None:
+        """每顆相機最多 camera_fps 張／秒：縮圖、轉成 JPEG 送給瀏覽器。"""
+        from PIL import Image as PILImage
+        period = 1.0 / max(1, self.cfg.get("camera_fps", 6))
+        maxw, q = self.cfg.get("camera_max_width", 960), self.cfg.get("camera_jpeg_quality", 70)
+        while True:
+            await asyncio.sleep(period / 2)
+            if not self.hub.clients:
+                continue
+            for cam_id, f in list(self.frames.items()):
+                if f.get("sent") or not f.get("data"):
+                    continue
+                f["sent"] = True
+                try:
+                    raw = base64.b64decode(f["data"]) if isinstance(f["data"], str) else bytes(f["data"])
+                    out = await asyncio.to_thread(_shrink, raw, maxw, q, PILImage)
+                except Exception as e:
+                    self.on_log(f"[ui] 相機 {cam_id} 影像轉換失敗：{e!r}")
+                    continue
+                self.push({"type": "frame", "cam": cam_id, "t": f["t"], "w": out[1], "h": out[2],
+                           "src_w": out[3], "src_h": out[4],
+                           "jpeg": base64.b64encode(out[0]).decode()}, keep=False)
+
+    def on_yolo(self, msg: dict) -> None:
+        try:
+            d = json.loads(msg["data"])
+        except Exception:
+            return
+        self.yolo_last = d
+        self.push({"type": "yolo", "t": time.time(), **d}, keep=False)
+
+    async def robot_loop(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            if not self.be or not self.hub.clients:
+                continue
+            try:
+                st = self.agent.s.state()
+            except Exception as e:
+                st = {"error": repr(e)}
+            self.push({"type": "robot", "t": time.time(), "busy": self.turn is not None and not self.turn.done(),
+                       "dry_run": self.args.dry_run, **st}, keep=False)
+
+    # ── 啟動 ──
+    async def start(self, _app=None) -> None:
+        from nooa.unifiedllm import get_llm_client
+        from robot.ros2_backend import Ros2Backend
+        self.llm = get_llm_client("deepseek")
+        self.be = Ros2Backend(url=self.args.url)
+        await self.be.__aenter__()
+        await asyncio.sleep(0.3)
+        await self.be.start_cuvslam()
+        await self.be.start_nvblox()
+        svc = policy = None
+        rc = self.be.cfg.get("relocalization", {})
+        if rc.get("enabled") and not self.args.dry_run:
+            svc = LocalizationService(self.be)
+            await svc.start()
+            policy = RelocalizationPolicy(rc)
+        skills = RobotSkills(self.be, self.llm, svc, policy, dry_run=self.args.dry_run, log=self.on_log)
+        self.agent = RobotAgent(skills, LlmPlanner(self.llm), self.be.cfg.get("operator"), log=self.on_log)
+        self.agent.on_event = self.on_agent_event
+        object_nav.OBSERVERS.append(self.on_dino)
+        thr = int(1000 / max(1, self.cfg.get("camera_fps", 6)))
+        for cam in self.cfg["cameras"]:
+            if cam.get("enabled"):
+                await self.be.ros.subscribe(cam["topic"], "sensor_msgs/msg/CompressedImage", throttle_ms=thr)
+                self.be.ros.on_message(cam["topic"], lambda m, c=cam["id"]: self.on_camera(c, m))
+        await self.be.ros.subscribe(self.cfg["yolo_topic"], "std_msgs/msg/String", throttle_ms=100)
+        self.be.ros.on_message(self.cfg["yolo_topic"], self.on_yolo)
+        asyncio.ensure_future(self.camera_loop())
+        asyncio.ensure_future(self.robot_loop())
+        self.on_log(f"[ui] 連上 rosbridge，agent 就緒（dry-run={self.args.dry_run}）")
+
+    async def stop(self, _app=None) -> None:
+        if self.turn and not self.turn.done():
+            self.agent.request_stop()
+            await asyncio.sleep(1.0)
+        if self.be:
+            await self.be.__aexit__(None, None, None)
+        if self.llm:
+            await self.llm.aclose()
+
+    # ── 對話 ──
+    async def run_turn(self, text: str) -> None:
+        self.push({"type": "user", "t": time.time(), "text": text})
+        try:
+            r = await self.agent.handle(text)
+            self.push({"type": "result", "t": time.time(), "status": r.status, "message": r.message,
+                       "final": r.final, "seconds": r.seconds, "steps": len(r.steps)})
+        except Exception as e:
+            self.on_log(f"[ui] 這句話執行失敗：{e!r}")
+            self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}"})
+
+    async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
+        await ws.prepare(request)
+        self.hub.clients.add(ws)
+        await self.hub.send(ws, {"type": "hello", "config": {
+            "cameras": [{k: c.get(k) for k in ("id", "name", "enabled", "yolo")} for c in self.cfg["cameras"]],
+            "yolo_tools": self.cfg["yolo_tools"], "dino_tools": self.cfg["dino_tools"],
+            "overlay_hold_s": self.cfg["overlay_hold_s"], "dry_run": self.args.dry_run},
+            "history": self.history})
+        async for m in ws:
+            if m.type != WSMsgType.TEXT:
+                continue
+            try:
+                d = json.loads(m.data)
+            except ValueError:
+                continue
+            busy = self.turn is not None and not self.turn.done()
+            if d.get("type") == "stop" or (d.get("type") == "prompt" and busy and is_stop(d.get("text", ""))):
+                if busy:
+                    self.agent.request_stop()
+                    self.push({"type": "log", "t": time.time(), "text": "[ui] 收到「停」，正在停止…"})
+            elif d.get("type") == "prompt" and d.get("text", "").strip():
+                if busy:
+                    await self.hub.send(ws, {"type": "busy", "text": "還在執行上一句；要中斷請按「停」"})
+                elif self.agent is None:
+                    await self.hub.send(ws, {"type": "busy", "text": "還沒連上車子"})
+                else:
+                    self.turn = asyncio.ensure_future(self.run_turn(d["text"].strip()))
+        self.hub.clients.discard(ws)
+        return ws
+
+
+def _shrink(raw: bytes, maxw: int, q: int, PILImage):
+    im = PILImage.open(io.BytesIO(raw))
+    im.load()
+    sw, sh = im.size
+    if sw > maxw:
+        im = im.resize((maxw, round(sh * maxw / sw)))
+    buf = io.BytesIO()
+    im.convert("RGB").save(buf, "JPEG", quality=q)
+    return buf.getvalue(), im.size[0], im.size[1], sw, sh
+
+
+async def index(_request):
+    return web.FileResponse(STATIC / "index.html")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="NOOA AMR agent 網頁 UI")
+    ap.add_argument("--url", default=None, help="rosbridge（預設用 perceptor.yaml 的設定）")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 讓同網段的電腦也能開（沒有登入，小心）")
+    ap.add_argument("--dry-run", action="store_true", help="agent 只規劃、不動車")
+    args = ap.parse_args()
+    a = App(args)
+    app = web.Application()
+    app.router.add_get("/", index)
+    app.router.add_get("/ws", a.handle_ws)
+    app.router.add_static("/static", STATIC)
+    (ROOT / "runs").mkdir(exist_ok=True)
+    app.router.add_static("/runs", ROOT / "runs")                 # look／DINO 的照片
+    app.on_startup.append(a.start)
+    app.on_cleanup.append(a.stop)
+    os.chdir(ROOT)                                                 # agent 的 runs/、perceptor.yaml 都以這裡為準
+    print(f"NOOA AMR UI：http://{args.host}:{args.port}  （dry-run={args.dry_run}）", flush=True)
+    web.run_app(app, host=args.host, port=args.port, print=None)
+
+
+if __name__ == "__main__":
+    main()

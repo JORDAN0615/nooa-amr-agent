@@ -17,6 +17,8 @@
   TF map → base_link
 輸出
   /follow_person/people   std_msgs/String（JSON）    看到的人（map 位置、距離、方向），2 Hz
+  /follow_person/boxes    std_msgs/String（JSON）    每張 YOLO 結果的 2D 框（給網頁 UI 畫，經 rosbridge）：
+      {"stamp", "width", "height", "boxes": [{"id", "label", "score", "x1", "y1", "x2", "y2", "dist_m"}]}
   /follow_person/status   std_msgs/String（JSON）    跟隨狀態，2 Hz＋狀態改變時
   /goal_update            geometry_msgs/PoseStamped  Nav2 GoalUpdater 讀的目標
   /speed_limit            nav2_msgs/SpeedLimit       跟隨時限速，結束時解除
@@ -102,6 +104,8 @@ class PersonFollower(Node):
         self.create_subscription(String, p("health_topic", "/planar_map_odom/status").value, self.on_health, 10)
         self.create_subscription(String, "/follow_person/cmd", self.on_cmd, 10)
         self.pub_people = self.create_publisher(String, "/follow_person/people", 10)
+        self.pub_boxes = self.create_publisher(String, "/follow_person/boxes", 10)
+        self.image_size = tuple(p("image_size", [1920, 1200]).value)   # 彩色影像大小（框的像素座標）
         self.pub_status = self.create_publisher(String, "/follow_person/status", 10)
         self.pub_goal = self.create_publisher(PoseStamped, p("goal_update_topic", "/goal_update").value, 10)
         self.pub_speed = self.create_publisher(SpeedLimit, p("speed_limit_topic", "/speed_limit").value, 10)
@@ -202,8 +206,27 @@ class PersonFollower(Node):
             self._cam_tf[frame] = (R, np.array([tr.x, tr.y, tr.z]))
         return self._cam_tf[frame]
 
+    def _publish_boxes(self, msg: DetectionArray, dist: dict) -> None:
+        bs = []
+        for d in msg.detections:
+            c, sz = d.bbox.center.position, d.bbox.size
+            bs.append({"id": d.id, "label": d.class_name, "score": round(d.score, 2),
+                       "x1": round(c.x - sz.x / 2), "y1": round(c.y - sz.y / 2),
+                       "x2": round(c.x + sz.x / 2), "y2": round(c.y + sz.y / 2), "dist_m": dist.get(d.id)})
+        st = msg.header.stamp
+        self.pub_boxes.publish(String(data=json.dumps({
+            "stamp": st.sec + st.nanosec * 1e-9, "width": self.image_size[0], "height": self.image_size[1],
+            "boxes": bs})))
+
     def on_tracking(self, msg: DetectionArray):
         ps = [d for d in msg.detections if d.class_name == self.person_class and d.id.isdigit()]
+        dist: dict = {}
+        try:
+            self._on_tracking(msg, ps, dist)
+        finally:
+            self._publish_boxes(msg, dist)                       # 沒人也發（UI 才會清掉舊框）
+
+    def _on_tracking(self, msg: DetectionArray, ps: list, dist: dict):
         if not ps or self.depth_k is None:
             return
         stamp = Time.from_msg(msg.header.stamp)
@@ -225,6 +248,7 @@ class PersonFollower(Node):
             bx, by, _ = R @ np.array(pt) + T
             if bx <= 0:
                 continue
+            dist[d.id] = round(math.hypot(float(bx), float(by)), 2)
             x, y = base_to_map(float(bx), float(by), robot)
             self.people[int(d.id)] = Person(int(d.id), x, y, t)
         old = t - 30.0

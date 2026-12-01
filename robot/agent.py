@@ -192,6 +192,14 @@ class RobotAgent:
         self.cfg = {**AGENT_DEFAULTS, **(cfg or {})}
         self.turns: list[PastTurn] = []
         self._stop = asyncio.Event()
+        self.on_event = None          # 網頁 UI（frontend/）用：每一步發一個 dict，見 _emit 的呼叫處
+
+    def _emit(self, kind: str, **kw) -> None:
+        if self.on_event is not None:
+            try:
+                self.on_event({"type": kind, "t": time.time(), **kw})
+            except Exception:
+                pass                  # UI 出錯不能影響 agent
 
     def request_stop(self) -> None:
         """操作員說「停」：中斷正在跑的技能（Nav2 目標取消、跟隨停止），這句話就結束。"""
@@ -231,7 +239,9 @@ class RobotAgent:
         self.s.take_images()                             # 上一句留下的照片不帶到這一句
         images: list = []
         status, message = "stopped", f"used all {c['max_steps']} steps without finishing"
+        self._emit("turn_start", request=request, robot=start)
         for i in range(1, c["max_steps"] + 1):
+            self._emit("thinking", step=i)
             obs = Observation(request=request, robot=self.s.state(), request_start=start, history=steps,
                               earlier_turns=self.turns,
                               places={k: {kk: v[kk] for kk in ("x", "y", "yaw", "desc") if kk in v}
@@ -248,6 +258,7 @@ class RobotAgent:
                     "Try saying it more specifically." if isinstance(e, asyncio.TimeoutError)
                     else f"the planner model failed ({e!r}); nothing more was done")
                 self.log(f"[agent] 模型無法決定（{time.monotonic() - td:.0f} s）：{e!r}")
+                self._emit("error", step=i, message=message)
                 break
             dsec = round(time.monotonic() - td, 1)
             images = []                                  # 照片只附一步
@@ -257,6 +268,7 @@ class RobotAgent:
                 steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
                                         result=f"REJECTED before running: {why}", decide_s=dsec))
                 self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)} 被擋下：{why}")
+                self._emit("rejected", step=i, tool=a.skill, args=_args(a), reason=a.reason, why=why, decide_s=dsec)
                 if invalid >= c["max_invalid"]:
                     status, message = "stopped", f"the planner kept proposing invalid steps (last: {why})"
                     break
@@ -268,6 +280,10 @@ class RobotAgent:
                 status, message = ("done" if a.skill == "finish" else "asked"), a.message
                 break
             self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)}（想了 {dsec} s）：{a.reason}")
+            spec = CATALOG.get(a.skill)
+            self._emit("tool_start", step=i, tool=a.skill, args=_args(a), reason=a.reason, decide_s=dsec,
+                       moving=bool(spec and spec.moving))
+            tt = time.monotonic()
             try:
                 out, ok = await self._run_stoppable(a), True
             except RobotError as e:
@@ -282,11 +298,14 @@ class RobotAgent:
                                     decide_s=dsec))
             images = self.s.take_images()                # look() 拍的照片：下一步給模型看
             self.log(f"[agent]   → {out}")
+            self._emit("tool_end", step=i, tool=a.skill, ok=ok, result=out, seconds=round(time.monotonic() - tt, 1),
+                       images=[str(p) for p in images])
         final = self.s.state()
         self.turns.append(PastTurn(request=request, outcome=f"{status}: {message}",
                                    ended_at={k: final[k] for k in ("x", "y", "yaw_deg", "place")}))
         r = TurnResult(request=request, status=status, message=message, steps=steps, final=final,
                        seconds=round(time.monotonic() - t0, 1))
+        self._emit("turn_end", status=status, message=message, final=final, seconds=r.seconds, steps=len(steps))
         self._save(r)
         return r
 
