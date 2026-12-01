@@ -23,6 +23,10 @@ class People(RobotSkill):
     - People get numbers (1號, 2號, …) from the tracker on the robot; the operator sees the same numbers on
       the camera view. 跟著 1 號 / follow person 1 → `follow_person` with `person_id` 1. Use the number the
       operator said; do not swap it for another person.
+    - Following and walking over are DIFFERENT. `follow_person` is only for 跟著 / 跟隨 / follow (keep going
+      after the person). 走到人旁邊 / 走過去找他 / 過來我這邊 / go to that person / come to me is a one-time
+      approach: use `go_to_object` with object "person" (add what the operator said about them, e.g.
+      "person in a blue shirt"), never `follow_person`.
     - 現在看到幾個人 / 誰在前面 → `list_people` (it does not move).
     - 跟著他 / 跟著我 without a number: call `list_people` first. Exactly one person in view → follow that one.
       Several → `ask_operator` which number. Nobody → say so with `finish`.

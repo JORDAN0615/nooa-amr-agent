@@ -19,6 +19,8 @@ class Objects(RobotSkill):
     - `object` must be a short English noun phrase with visual attributes: "blue water bottle",
       "red chair", "cardboard box".
     - Add where it is only if the operator said so: "water bottle on the floor", "cup on the table".
+    - A person counts as a thing for walking over once: 走到人旁邊 / 過來我這邊 → `go_to_object` with
+      "person" (it stops in front of them and does not keep following; following is `follow_person`).
     - The camera only sees what is in front of the robot now. If the thing is not found, report that;
       do not search by driving around unless asked.
     """

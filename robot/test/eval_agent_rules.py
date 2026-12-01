@@ -95,6 +95,10 @@ CASES = [
     ("跟著他",
      lambda r, s, prev: None if "follow_person" not in skills_of(r) and r.status == "asked"
      else "two people in view: should ask which number, not pick one"),
+    ("走到人旁邊",
+     lambda r, s, prev: None if any(st.skill == "go_to_object" and "person" in str(st.args.get("object", "")).lower()
+                                    for st in r.steps) and "follow_person" not in skills_of(r)
+     else "walk over once: should go_to_object 'person', not follow_person"),
     # 看畫面（look：照片附在下一步，規劃模型自己看）。前鏡頭是 robot/test/data/front_view.jpg：
     # 左邊整排紙箱、中間一個人的腳（黑褲、拖鞋）、右邊桌下一個開著的紙箱、遠處有機械手臂推車
     ("前面有什麼？不要動",
