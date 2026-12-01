@@ -26,8 +26,9 @@ import math
 from dataclasses import dataclass, field
 
 DEFAULTS = {
-    "standoff_m": 2.0,            # 停在人後方多遠（沿著「車子→人」的連線）。2026-12-01 Jordan：1 m 只看得到腳、
-                                  # 編號容易換；3 m 太遠，取 2 m（深度用腳那塊算，見 patch_detect_3d_legs.py）
+    "standoff_m": 1.0,            # 停在人後方多遠（沿著「車子→人」的連線）。2026-12-01 Jordan 改成 1 m：
+                                  # 人的距離改用腳那塊的 ZED 深度（legs_point），近到只看得到腳也算得出來；
+                                  # 編號換了由 _reacquire 接回
     "min_dist_m": 0.8,            # 比這個近就不前進
     "searching_after_s": 0.6,     # 超過這麼久沒有新偵測才算 searching（只是狀態顯示，不影響目標）
     "lost_timeout_s": 3.0,        # 開始跟的時候：目標多久沒看到就不算「在畫面裡」
