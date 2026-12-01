@@ -21,7 +21,7 @@ places:
   home:        {x: 0.48,  y: 0.18,  yaw: -18,  desc: "回家 / 起點 / home, where the robot starts and parks"}
   office:      {x: 10.62, y: -9.98, yaw: -176, desc: "辦公室入口 / office entrance"}
   front_aisle: {x: 9.68,  y: 0.13,  yaw: -175, desc: "前側走道 / front aisle"}
-  rear_aisle:  {x: -2.79, y: -0.61, yaw: -175, desc: "後側走道 / rear aisle"}
+  rear_aisle:  {x: -2.79, y: -0.61, yaw: 90,   desc: "後側走道 / rear aisle"}   # 2026-12-01 實車 costmap：-175° 車身碰牆（交叉口、走道南北向），改 90°
   manager:     {x: -1.15, y: -7.88, yaw: -85,  desc: "主管座位 / manager's desk"}
 # 舊 5F 地圖（20261021_Jordan_5F_2_map_C_sdkplanar_nvfusion）的地點，2026-11-26 Jordan 指定：
 #   home (1.02, -0.31, -113)、office (-10.0, -10.0, 90)、front_aisle (0.2, -9.5, 90)、

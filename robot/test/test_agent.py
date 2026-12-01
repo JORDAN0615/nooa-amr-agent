@@ -10,6 +10,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from robot.agent import OperatorAction, RobotAgent, RobotSkills
+from robot.backend import RobotError
 from robot.fake_rosbridge import serve
 from robot.object_nav import DetectorLocator
 from robot.ros2_backend import Ros2Backend
@@ -55,6 +56,15 @@ class Script:
 
 def A(skill, **kw):
     return OperatorAction(skill=skill, reason=kw.pop("reason", "test"), **kw)
+
+
+async def expect_robot_error(coro, contains):
+    try:
+        await coro
+    except RobotError as e:
+        assert contains in str(e), e
+        return
+    raise AssertionError(f"expected RobotError containing {contains!r}")
 
 
 def goals(fake):
@@ -186,6 +196,20 @@ async def main():
             assert "found 'water bottle'" in r.steps[0].result and "[dry-run]" in r.steps[1].result, r.steps
             assert len(goals(fake)) == n
             print("  ✅ look_for 只回報位置；dry-run 的 go_to_object 只算停車點 → 都不送目標")
+
+            # 7b. dry-run 的 go_to_place / go_to_pose 也要真的檢查（車身放得下、Nav2 算得出路），不送目標
+            fake.obstacles.append((4.3, 1.0, 4.6, 2.0))          # shelf_a 朝 90° 時車身右側（+x）壓到
+            fake.unreachable.append((7.5, 2.5, 8.5, 3.5))        # 空的但規劃不到
+            try:
+                ok = await dry.call("go_to_place", {"place": "home"})
+                assert "[dry-run]" in ok and "robot fits" in ok and "Nav2 can plan" in ok, ok
+                await expect_robot_error(dry.call("go_to_place", {"place": "shelf_a"}), "would not fit")
+                await expect_robot_error(dry.call("go_to_pose", {"x": 8.0, "y": 3.0, "yaw_deg": 0}), "cannot plan")
+                assert len(goals(fake)) == n
+            finally:
+                fake.obstacles.pop()
+                fake.unreachable.pop()
+            print("  ✅ dry-run 的 go_to_place / go_to_pose：車身碰到障礙、Nav2 算不出路 → 報錯；都不送目標")
 
             # 8. 定位壞掉時：技能直接回報錯誤（這個測試沒接修復 agent），agent 收到「要人重新定位」
             fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}

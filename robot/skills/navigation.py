@@ -8,6 +8,8 @@ from typing import Annotated
 from pydantic import Field
 
 from robot.backend import RobotError
+from robot.geometry import Pose2D
+from robot.parking import Grid, footprint_clear
 from robot.skills.base import RobotSkill, Turn, tool
 
 
@@ -61,9 +63,30 @@ class Navigation(RobotSkill):
         location."""
         p = self.be.places[place]
         if self.ctx.dry_run:
-            await self.be.wait_localization_settled()
-            return f"[dry-run] would drive to {place} ({p['x']}, {p['y']}, {p['yaw']}°)"
+            checked = await self._dry_run_check(p["x"], p["y"], p["yaw"], place)
+            return f"[dry-run] would drive to {place} ({p['x']}, {p['y']}, {p['yaw']}°); {checked}"
         return await self.ctx.drive(lambda: self.be.navigate(place), place)
+
+    async def _dry_run_check(self, x: float, y: float, yaw_deg: float, label: str) -> str:
+        """dry-run 也要真的檢查：車身停在目標時有沒有壓到障礙物（global costmap）、Nav2 算不算得出路。
+        不開車。檢查不過就丟錯，跟真的開會失敗一樣（2026-12-01 rear_aisle 朝向錯、車身碰牆，舊 dry-run 照樣說好）。"""
+        await self.be.wait_localization_settled()
+        done = []
+        if hasattr(self.be, "costmap"):
+            pk = self.be.cfg.get("object_nav", {}).get("parking", {})
+            if pk.get("footprint"):
+                grid = Grid.from_msg(await self.be.costmap())
+                if not footprint_clear(grid, Pose2D(x, y, math.radians(yaw_deg)), pk["footprint"],
+                                       pk.get("margin_m", 0.05), pk.get("blocked_cost", 100)):
+                    raise RobotError(f"The robot would not fit at {label} facing {yaw_deg:.0f}°: its footprint "
+                                     "touches an obstacle or unknown area in the global costmap.")
+                done.append("the robot fits there (costmap)")
+        if hasattr(self.be, "plan_ok"):
+            ok, why = await self.be.plan_ok(x, y, yaw_deg)
+            if not ok:
+                raise RobotError(f"Nav2 cannot plan a path to {label} ({why}).")
+            done.append(f"Nav2 can plan a path ({why})")
+        return "checked: " + ", ".join(done) if done else "not checked (no costmap or planner)"
 
     def check_go_to_place(self, args: dict, turn: Turn) -> str | None:
         if args["place"] not in self.be.places:
@@ -81,8 +104,8 @@ class Navigation(RobotSkill):
         if not (b["x_min"] <= x <= b["x_max"] and b["y_min"] <= y <= b["y_max"]):
             raise RobotError(f"Pose ({x}, {y}) is outside the allowed area {b}.")
         if self.ctx.dry_run:
-            await self.be.wait_localization_settled()
-            return f"[dry-run] would drive to ({x:.2f}, {y:.2f}, {yaw_deg:.0f}°)"
+            checked = await self._dry_run_check(x, y, yaw_deg, f"({x:.2f}, {y:.2f})")
+            return f"[dry-run] would drive to ({x:.2f}, {y:.2f}, {yaw_deg:.0f}°); {checked}"
         return await self.ctx.drive(lambda: self.be.navigate_pose(x, y, yaw_deg), f"({x:.2f}, {y:.2f})")
 
     def check_go_to_pose(self, args: dict, turn: Turn) -> str | None:
