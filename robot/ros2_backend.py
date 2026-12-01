@@ -511,7 +511,7 @@ class Ros2Backend:
             return str(e)
 
     def _nearest_place(self, pose: dict | None) -> str | None:
-        if pose is None:
+        if pose is None or not self.places:
             return None
         name, d = min(((n, math.dist((pose["x"], pose["y"]), (p["x"], p["y"]))) for n, p in self.places.items()),
                       key=lambda t: t[1])

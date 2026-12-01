@@ -13,19 +13,16 @@ frame_id: map
 # 有名字的地點。座標是 map frame（公尺），yaw 是朝向（度，0 = +x，逆時針為正）。
 # 填法：在 Foxglove 上用 Publish pose 點出位置，或讀 /goal_pose 的數值，抄到這裡。
 # desc 會給 LLM 看，用來對應口語說法（「充電站」→ dock）。寫清楚一點，避免它亂配。
-# 5F 地圖（20261021_Jordan_5F_2_map_C_sdkplanar_nvfusion），2026-11-26 由 Jordan 指定，
-# 用 maps/check_points.py 檢查過：都在探索過的空地、離障礙物和未探索區至少 0.5 m。
-# 2026-11-26 Jordan 更正 office、front_aisle 的位置。yaw 除了 home 都是暫定，待確認。
-places:
-  home:       {x: 1.02,  y: -0.31, yaw: -113, desc: "回家 / 起點 / home, where the robot starts and parks"}
-  office:     {x: -10.0, y: -10.0, yaw: 90,   desc: "辦公室入口 / office entrance"}          # Jordan 2026-11-26 更正（原誤植 (-10, 10)）
-  front_aisle: {x: 0.2,  y: -9.5,  yaw: 90,   desc: "前側走道 / front aisle"}                # Jordan: (0.1, -9.5)，即時 costmap 上往東 0.1 m 較寬
-  rear_aisle: {x: 0.48,  y: 3.02,  yaw: 90,   desc: "後側走道 / rear aisle"}
-  manager:    {x: -7.0,  y: 2.0,   yaw: 180,  desc: "主管座位 / manager's desk"}
+# 2026-12-01 換成 ZED 地圖（20261130_ZED_02b_map_C_sdkplanar_nvfusion），map 原點跟舊 5F 地圖不同，
+# 舊地點全部作廢、等重新記錄（下面留著當參考，不要直接取消註解）。沒有地點時 go_to_place 會拒絕。
+places: {}
+# 舊 5F 地圖（20261021_Jordan_5F_2_map_C_sdkplanar_nvfusion）的地點，2026-11-26 Jordan 指定：
+#   home (1.02, -0.31, -113)、office (-10.0, -10.0, 90)、front_aisle (0.2, -9.5, 90)、
+#   rear_aisle (0.48, 3.02, 90)、manager (-7.0, 2.0, 180)
 
 # 任意座標目標（navigate_pose）只接受這個範圍內的點，相當於 geofence。
-# 5F 地圖範圍（occupancy_map.yaml 的 origin + 尺寸）。
-bounds: {x_min: -19.2, x_max: 8.8, y_min: -17.6, y_max: 12.4}
+# ZED 地圖範圍：origin (-10.4, -18.4)、664x536 @ 0.05 m（舊 5F：x -19.2～8.8、y -17.6～12.4）。
+bounds: {x_min: -10.4, x_max: 22.8, y_min: -18.4, y_max: 8.4}
 
 # 判定「現在在哪個地點」的距離容許值（公尺）。
 place_tolerance_m: 0.6
@@ -235,7 +232,7 @@ object_nav:
   # 框物體用偵測模型（detector/detect_server.py，Grounding DINO）。關掉或連不到網址時改回只用 VLM。
   detector:
     enabled: true
-    url: http://172.17.16.49:8095   # AMR 上的 nooa-detector container（約 1.2 s／張）；備用：sky http://172.17.5.205:8095（約 0.25 s）
+    url: http://172.17.5.205:8095   # sky（約 0.25 s／張，不佔車上 GPU）；備用：AMR 上的 nooa-detector http://172.17.16.49:8095（約 1.2 s，2026-11-30 起停著）
     threshold: 0.25
     timeout_s: 10
     max_area_frac: 0.4               # 框超過畫面 40% 就不是我們要找的東西（例如「floor」）
