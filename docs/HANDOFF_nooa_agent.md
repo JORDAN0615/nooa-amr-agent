@@ -141,7 +141,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
 - **`capture_rgbd` 現在也存深度**（`*_depth.bin` + `*_rgbd.json`），`object_nav.load_capture()` 讀回來可以離線重跑。今天那兩張沒有深度，之後的都有。
 - **已搬到 AMR（2026-11-27）**：獨立 container `nooa-detector`（用 Perceptor 的 image `isaac_ros_dev-aarch64-saetest3`，GPU、host network；**沒碰 Perceptor container**）。套件裝在車上 `~/nooa_detect/pylib`（transformers 4.57.3、tokenizers 0.22.1、huggingface_hub 0.36.2，torch 用 image 內建 2.5），模型快取在 `~/nooa_detect/hf`。實測 Orin 每張約 1.2 s（第一次 3.3 s），框跟 sky 一樣；連跑 12 張 cuVSLAM「影格間隔過大」警告沒有增加。container 是 `--restart no`，車子重開後要重啟（需 Jordan 同意）：
   ```bash
-  ssh mic-732@172.17.16.49 'docker start nooa-detector && docker exec -d nooa-detector bash -c "MODEL=IDEA-Research/grounding-dino-tiny PORT=8095 python3 detect_server.py > /work/detect_server.log 2>&1"'
+  ssh mic-732@172.17.16.49 'docker start nooa-detector && docker exec -d nooa-detector bash -c "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 MODEL=IDEA-Research/grounding-dino-tiny PORT=8095 python3 detect_server.py > /work/detect_server.log 2>&1"'
   ```
   移除：`docker rm -f nooa-detector && rm -rf ~/nooa_detect`。之後可以試 fp16 或 TensorRT 加速。
 - **原本的計畫（搬到 AMR）**：同一個 `detect_server.py` 跑在 Perceptor image 另開的 container（不動 Perceptor container），`detector.url` 改成車子；要在 Orin 上量延遲和 cuVSLAM 有沒有受影響。NanoOWL 在 Jetson 上可以直接用它自己的 build 指令（有 trtexec）；若要再試，用 patch16 版本對小東西比較好。每一步要 Jordan 本人同意。
@@ -169,7 +169,7 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
   動（選人、map 座標、Nav2 跟隨行為樹、安全規則）全部自己寫。不用新版 C++ yolo_ros（Jetson 要自己編 ONNX Runtime）。
 - **車上**（`car/nooa_follow/`，未部署）：`person_follower_node.py` 把 base_link 位置用**影像時間戳**轉到 map
   （yolo_ros 查 TF 用最新時間，轉彎時會偏），用 `follow_core.py` 決定目標，送一次 NavigateToPose
-  （`behavior_tree=follow_person.xml`，GoalUpdater 讀 `/goal_update`），之後只更新目標；結束就取消、解除 `/speed_limit`。
+  （`behavior_tree=follow_person_v2.xml`，GoalUpdater 讀 `/goal_update`），之後只更新目標；結束就取消、解除 `/speed_limit`。
   上車步驟和要確認的事在 `car/nooa_follow/README.md`。
 - **Mac ↔ 車上**：`/follow_person/{cmd,status,people}`，都是 JSON `std_msgs/String`（rosbridge 不用裝 yolo_msgs）。
   Mac 每秒送 keepalive，車上 3 s 沒收到就自己停（agent 當掉、WiFi 斷了也會停）。
@@ -222,6 +222,8 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
     第一次開 rear_aisle 時 drift 檢查觸發（map→odom 5 s 內 0.35 m / 16°）停車；agent `relocalize` 的 cuVGL 兩次都跟原位置差
     1 cm（位置其實是對的，是 SLAM 中途自己修正），之後重開就到了。
   - 還沒測：office / front_aisle / manager（遠）、走到人旁邊、站著的人 2 m 的距離。
+  - **偵測器改回 AMR**（Jordan：最終 AMR 沒有網路，sky 只是開發方便）：`nooa-detector` 用 `HF_HUB_OFFLINE=1` 啟動，模型從 `~/nooa_detect/hf` 讀、不連網。YOLO 同時在跑時 DINO 每張約 1.5～1.7 s（第一張 2.6 s；sky 約 0.3～0.5 s），框的結果跟 sky 差不多。
+    ⚠ 規劃模型（`deepseek`，172.17.5.206）和看圖都還要網路；沒網路時 agent 本身不能用。
 
 ## 7. 待辦
 
