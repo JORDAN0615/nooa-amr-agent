@@ -43,6 +43,18 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
   一張椅子在前 1.97 m、右 1.50 m，8 秒內前後只跳 7 cm。**開 YOLO 後前方 ZED 彩色從約 23 Hz 掉到約 13 Hz**、
   CPU 20～40% → 30～60%（訂閱 1920x1200 原始彩色＋深度，每張約 9 MB）；建議相機那邊把 ZED 發布解析度降一半（960x600）。
   前方 ZED 驅動 09:26 UTC 曾當掉（exit -6，之前有 CORRUPTED FRAME、positional tracking diverged），重開後正常。
+- **2026-12-01 ZED 3D ＋ person_follower 實測（Perceptor＋Nav2 都在跑，車子沒動）**：
+  - 負載：YOLO 開之前 CPU 平均 61%、GPU 32%、load 約 19；開了之後 **CPU 90%（最高 97%）**、GPU 37%、load 約 35
+    （車上桌面的 Foxglove Studio＋foxglove_bridge 同時吃 230～320%）。GPU 不是瓶頸，CPU 是。
+  - 頻率：2D detections 約 11 Hz、tracking 約 10 Hz、**detections_3d 只有約 2.6 Hz**（Python 處理 1920x1200 深度）；
+    前方 ZED 灰階（cuVSLAM／cuVGL 用）約 10 Hz、深度約 9.4 Hz（設定 15 fps）。
+  - person_follower：`PYTHONPATH=/work:$PYTHONPATH`（不能整個蓋掉，不然找不到 rclpy）；只發 people/status、idle 不跟。
+    agent `list_people` 回「1 人、1.7 m、左前 21°」，跟 look_for 量的椅子 1.67 m 一致。
+  - 坐著的人（腳尖約在鏡頭前 2 m，是 Jordan 說的）：編號 38 穩定，bbox3d 中心 x = 1.51～1.53 m（base_link）
+    ＝離鏡頭約 1.27 m。框包含往前伸的腿，yolo_ros 取框內深度的代表值，比腳的位置近。站著的人還沒量。
+  - 測到一半（03:19 UTC）`map` frame 消失、`/planar_map_odom/status` 沒有發布者（程式還在）；關掉 YOLO 後還是沒回來。
+    當時車上同時有兩個 planar_map_odom（`zed_crash_debug/perceptor_ess_989dc8e.launch.py` 和 `perceptor.launch.py`
+    各一個，都 `publish_tf:=true`），相機那邊正在查 ZED 當機。原因未定。
 - （舊）**Hawk 模式下 agent 的相機設定要改**：`perceptor.yaml` 的 `camera:` 還是 Orbbec 的 `/front_upper_window/color`、
   `/depth`，Hawk 沒有這些 topic；深度要等 Perceptor 的 ESS。
 - **行為樹檔案放在 Nav2 看得到的地方**（Jordan 選的，2026-11-30）：bt_navigator 跑在 Perceptor container，看不到
