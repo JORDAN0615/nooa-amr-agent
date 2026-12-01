@@ -147,6 +147,9 @@ relocalization:
     max_invalid: 2               # 模型連續給出不合格的決定幾次，就改用固定流程
     decide_timeout_s: 40         # 每次決策最多等多久（實測 deepseek 8～170 s，慢的是格式錯在重試），逾時改用固定流程
     image_dir: runs/recovery_images
+    log_dir: runs/recovery       # 每次修復一行 JSON（每一步、每道檢查、每次寫入 /initialpose 的位置和原因）
+    conflict_m: 3.0              # cuVGL 自己一致、卻離推算位置超過這麼遠 → 停下交給人選（2026-12-01 錯了 5 m）
+    min_view_depth_m: 1.0        # 正前方深度比這個近（牆、紙箱）就不觸發 cuVGL，先轉向或移動
   repeat_tol_m: 0.2           # 幾次結果之間的最大差
   repeat_tol_deg: 5.0
   vgl_vs_slam_tol_m: 0.3      # cuVGL 與 cuVSLAM「Successfully localized」的最大差

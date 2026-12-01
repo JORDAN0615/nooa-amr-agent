@@ -68,7 +68,7 @@ async def main():
             cfg = be.cfg["relocalization"]
             cfg.update(verify_watch_s=1, vgl_timeout_s=1.5, max_auto_per_window=99)
             cfg["scan"].update(settle_s=0.3, vgl_timeout_s=1.5)
-            cfg["agent"].update(image_dir="runs/test_recovery_images", time_budget_s=120)
+            cfg["agent"].update(image_dir="runs/test_recovery_images", time_budget_s=120, log_dir="runs/test_recovery")
             svc = LocalizationService(be)
             await svc.start()
             policy = RelocalizationPolicy(cfg)
@@ -201,6 +201,56 @@ async def main():
             assert "already used" in validate(A("scan_fixed"), s)
             assert "turn_and_try needs" in validate(A("turn_and_try", direction="forward", angle_deg=45), s)
             print("  ✅ 規則：同一處最多原地試兩次、沒在找不能等、移動有累計上限、固定流程只用一次、參數要對")
+            await reset(fake, be)
+
+            def initialposes():
+                return sum(1 for t, _ in fake.received if t == "/initialpose")
+
+            # 11. 2026-12-01：cuVGL 很一致、卻離推算位置 5 m → 停下交給人（附兩個候選），不再試、不寫錯的位置
+            fake.vgl_offsets, fake.vgl_count = [(5.0, 0.0, 0.0)], 0
+            before = be._pose()
+            d = Script(A("turn_and_try", direction="left", angle_deg=45))
+            r = await run(d)
+            assert not r.accepted and "consistently says" in r.reason and "A person must" in r.reason, r.reason
+            assert d.seen == [], "conflict must stop before asking the model for more steps"
+            assert any(k.startswith("vgl_t") for k in r.candidates) and "dead_reckoned" in r.candidates, r.candidates
+            p = be._pose()
+            assert math.hypot(p["x"] - before["x"], p["y"] - before["y"]) < 0.15, (p, before)
+            print("  ✅ cuVGL 一致但離推算位置 5 m → 停下交給人看圖選（兩個候選都給），不再試，地圖位置沒被改歪")
+            await reset(fake, be)
+
+            # 12. 配對不到：沒有改動就不寫 /initialpose（以前每失敗一次都把推算位置寫回去）
+            fake.vgl_match_if = lambda f: False
+            n0 = initialposes()
+            r = await run(Script(A("ask_human", reason="nothing to see")))
+            assert not r.accepted and initialposes() == n0, (initialposes() - n0)
+            print("  ✅ 配對不到、地圖位置沒變 → 不寫 /initialpose（不再把推算位置一直寫回去）")
+            await reset(fake, be)
+
+            # 13. 正前方太近（0.6 m，對著紙箱）→ 不觸發 cuVGL，告訴 agent 先轉向；轉了之後才試
+            fake.set_depth(lambda u, v: 600)
+            async def open_after_turn():
+                while not fake.spins:
+                    await asyncio.sleep(0.05)
+                fake.set_depth(lambda u, v: 3000)
+            opener = asyncio.create_task(open_after_turn())
+            n_vgl = fake.vgl_count
+            d = Script(A("turn_and_try", direction="left", angle_deg=90))
+            r = await run(d)
+            opener.cancel()
+            assert "too close" in d.seen[0].history[0].outcome, d.seen[0].history[0]
+            assert r.accepted and fake.spins == [90.0], (r, fake.spins)
+            print("  ✅ 正前方 0.6 m（紙箱）→ 不觸發 cuVGL、agent 看到「太近」→ 轉 90° 再試 → 成功")
+            fake.set_depth(lambda u, v: 2000)
+
+            # 14. 每次修復都寫一行紀錄（每一步、每道檢查、每次寫入位置和原因）
+            import json
+            from pathlib import Path
+            rec = json.loads(sorted(Path("runs/test_recovery").glob("*.jsonl"))[-1].read_text().splitlines()[-1])
+            kinds = {e["event"] for e in rec["events"]}
+            assert rec["accepted"] and {"view_check", "try", "apply"} <= kinds, (rec["accepted"], kinds)
+            assert any(e["event"] == "apply" and e["why"] for e in rec["events"])
+            print("  ✅ 修復紀錄 runs/recovery/*.jsonl：每一步、每道檢查、每次寫入位置和原因")
         print("全部通過")
     finally:
         task.cancel()

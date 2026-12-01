@@ -181,7 +181,9 @@ async def mission_with_drift(fake):
     asyncio.create_task(drift_midway())
     await sn.go("前側走道", URL)
     p = fake.true_pose()
-    assert math.hypot(p[0] - 0.2, p[1] + 9.5) < 0.1, p
+    import yaml
+    fa = yaml.safe_load(open("robot/perceptor.yaml"))["places"]["front_aisle"]   # 地點會跟著地圖換，別寫死
+    assert math.hypot(p[0] - fa["x"], p[1] - fa["y"]) < 0.1, (p, fa)
     fake.speed = 5.0
     print("  ✅ simple_nav：行進中定位偏掉 → 停車 → 自動重新定位 → 重試同一步 → 到達")
 

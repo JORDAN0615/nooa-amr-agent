@@ -12,7 +12,14 @@
   - 位置能不能套用，永遠由 RelocalizationPolicy 的四道檢查和套用後驗證決定。模型不能指定位置。
   - 每個技能都在車子靜止時才觸發 cuVGL，而且只收靜止之後拍的影像算出的結果。
   - 模型掛掉、或連續給出不合格的決定 → 改用固定流程（scan_fixed），再不行就交給人。
-  - 預算用完 → 強制交給人：還原推算位置、停車，附上試過什麼和候選位置。
+  - 預算用完 → 強制交給人：停車，附上試過什麼和候選位置。
+  - 2026-12-01 實車教訓（地圖位置被寫成錯 5 m）：
+      * 沒通過檢查時「只還原這次被改動的地方」（回到這次嘗試前的地圖位置），不再每次都把推算位置寫回去；
+        推算位置本身可能已經錯了，一直寫回去會把錯誤寫得更牢、還把 SLAM 拉過去。
+      * cuVGL 自己很一致、卻跟推算位置差超過 conflict_m：不是小偏差，是「推算錯」或「cuVGL 錯」二選一，
+        程式分不出來 → 停下來交給人看對照圖（附兩個候選），不再繼續試。
+      * 觸發 cuVGL 前先看正前方深度：太近（對著牆、紙箱）就不觸發，請 agent 先轉向或移動。
+      * 每次修復寫一行到 runs/recovery/<日期>.jsonl：每一步、每道檢查、每次寫入 /initialpose 的位置和原因。
 """
 from __future__ import annotations
 
@@ -130,12 +137,56 @@ class RecoverySession:
         self.still: float | None = None
         self.n_try = 0
         self.applied: Pose | None = None
+        self.conflict: dict | None = None            # cuVGL 很一致、卻跟推算位置差很多（交給人選）
+        self.journal: list[dict] = []                # 寫進 runs/recovery/*.jsonl
+
+    def _note(self, **kw) -> None:
+        self.journal.append({"t": time.strftime("%H:%M:%S"), **kw})
+
+    async def _apply(self, pose: Pose, why: str) -> None:
+        """所有寫入 /initialpose 都經過這裡，紀錄位置和原因。"""
+        self.log(f"[agent]   寫入位置 {pose}：{why}")
+        self._note(event="apply", pose=pose.model_dump() if hasattr(pose, "model_dump") else vars(pose), why=why)
+        await self.svc.apply(pose)
+
+    async def _front_depth(self) -> float | None:
+        """正前方（畫面中央那塊）的深度中位數；拿不到就回 None（不擋）。"""
+        try:
+            r = await self.be.capture_rgbd(Path(self.acfg["image_dir"]) / "depth_check")
+            import numpy as np
+            d = r["depth"]
+            arr = np.frombuffer(d["data"].tobytes(), dtype=np.float32 if d["data"].typecode == "f" else np.uint16)
+            arr = arr.reshape(d["height"], d["width"]).astype(np.float64) * d["scale"]
+            h, w = arr.shape
+            c = arr[int(h * 0.35):int(h * 0.65), int(w * 0.4):int(w * 0.6)]
+            c = c[np.isfinite(c) & (c > 0.05)]
+            return float(np.median(c)) if c.size else None
+        except Exception as e:                        # 拿不到深度不影響修復，只是少了這個檢查
+            self.log(f"[agent]   拿不到正前方深度（{e!r}），略過太近的檢查")
+            return None
+
+    async def _view_too_close(self) -> str | None:
+        lim = self.acfg.get("min_view_depth_m")
+        if not lim:
+            return None
+        d = await self._front_depth()
+        self._note(event="view_check", front_depth_m=None if d is None else round(d, 2), limit_m=lim)
+        if d is not None and d < lim:
+            return (f"camera view too close: {d:.2f} m straight ahead (< {lim} m, e.g. a wall or boxes); "
+                    "cuVGL not triggered, turn or shift to a more open view first")
+        return None
 
     # 共用：在目前位置取 cuVGL ×2 → 四道檢查 → 都過就套用並驗證
     async def _try(self, timeout=None, first: VglResult | None = None) -> Attempt:
+        if first is None:
+            why = await self._view_too_close()
+            if why:
+                self.tried.append(round(self.heading, 1))
+                return Attempt(accepted=False, matched=False, gates=[], summary=why)
         self.n_try += 1
         tag = f"t{self.n_try}_"
         self.tried.append(round(self.heading, 1))
+        before = self.svc.current_pose()               # 這次嘗試前的地圖位置（沒過檢查就還原成這個）
         vgls = await _vgl_pair(self.svc, self.policy, self.log, self.cands, self.still, tag,
                                timeout=timeout, first=first)
         dead_pose, wheel_dist = _dead(self.be, self.cands, self.log)
@@ -147,9 +198,13 @@ class RecoverySession:
         matched = any(v.pose for v in vgls)
         for g in gates:
             self.log(f"[agent]   {'✅' if g.passed else '❌'} {g.name}: {g.detail}")
+        self._note(event="try", n=self.n_try, heading=round(self.heading, 1),
+                   vgl=[None if not v.pose else str(v.pose) for v in vgls],
+                   cuvslam=[v.cuvslam_xy for v in vgls], dead_reckoned=str(dead_pose), wheel_dist_m=round(wheel_dist, 2),
+                   gates=[{"name": g.name, "passed": g.passed, "detail": g.detail} for g in gates])
         if all(g.passed for g in gates):
             last = next(v.pose for v in reversed(vgls) if v.pose)
-            await self.svc.apply(last)
+            await self._apply(last, "all checks passed")
             ok, why = await self.svc.verify(last)
             gates.append(Gate(name="verify_after_apply", passed=ok, detail=why))
             if ok:
@@ -157,13 +212,24 @@ class RecoverySession:
                 return Attempt(accepted=True, matched=True, gates=gates, summary=f"accepted cuVGL pose {last}")
         failed = [f"{g.name} ({g.detail})" for g in gates if not g.passed]
         summary = ("no cuVGL match" if not matched else "matched but rejected") + ": " + "; ".join(failed)
-        # cuVGL 配對時可能已經自動移動了位置：還原到推算位置，讓下一步從乾淨的狀態開始。
-        # apply 會先等 cuVSLAM 定位結束，不會打斷它
-        if dead_pose:
+        # 很一致、卻離推算位置很遠：推算錯還是 cuVGL 錯，程式分不出來 → 交給人看圖選
+        g = {x.name: x for x in gates}
+        got = [v.pose for v in vgls if v.pose]
+        if got and dead_pose and g.get("vgl_consistent") and g["vgl_consistent"].passed:
+            far = got[-1].dist(dead_pose)
+            if far > self.acfg.get("conflict_m", 3.0):
+                self.conflict = {"vgl": got[-1], "dead_reckoned": dead_pose, "dist_m": round(far, 2)}
+                self.cands[f"vgl_t{self.n_try}"] = got[-1]
+                summary += (f"; CONFLICT: cuVGL agrees with itself on {got[-1]} but that is {far:.1f} m from the "
+                            f"dead-reckoned {dead_pose}; one of them is wrong")
+        # cuVGL 配對時，cuVSLAM 可能已經把地圖位置移走：只還原這次被改動的部分（回到嘗試前），
+        # 不把推算位置寫回去（推算位置本身可能錯）。apply 會先等 cuVSLAM 定位結束，不會打斷它
+        now = self.svc.current_pose()
+        if before and now and (now.dist(before) > 0.10 or now.dyaw(before) > 3.0):
             try:
-                await self.svc.apply(dead_pose)
+                await self._apply(before, f"undo: the map pose moved {now.dist(before):.2f} m during a rejected try")
             except RobotError as e:
-                summary += f"; could not restore dead-reckoned pose: {e}"
+                summary += f"; could not undo the pose change: {e}"
         if self.svc.dropped_vgl:
             summary += f"; dropped {len(self.svc.dropped_vgl)} results from images taken while moving"
         return Attempt(accepted=False, matched=matched, gates=gates, summary=summary)
@@ -240,12 +306,32 @@ class RecoverySession:
 
     # ── 結束 ──
     def result(self, accepted: bool, reason: str, steps: list[StepRecord]) -> RelocResult:
+        if not accepted and self.conflict:
+            c = self.conflict
+            reason = (f"cuVGL consistently says {c['vgl']}, {c['dist_m']} m from the dead-reckoned "
+                      f"{c['dead_reckoned']}: one of them is wrong and the checks cannot tell which. A person must "
+                      "compare the camera view with both on the map and apply the right one. (" + reason + ")")
         if not accepted and self.be.vgl_searching():
             reason += ("; cuVGL is STILL searching in the background and cannot be stopped: keep the robot "
                        "still (driving is refused until it finishes), or restart Perceptor")
+        self.final = {"accepted": accepted, "reason": reason, "candidates": {k: str(v) for k, v in self.cands.items()},
+                      "steps": [s.model_dump() for s in steps]}
         return RelocResult(accepted=accepted, applied=self.applied if accepted else self.cands.get("dead_reckoned"),
                            candidates=self.cands, gates=self.gates, reason=reason,
                            scan=[s.model_dump() for s in steps])
+
+    def write_log(self, problem: str) -> None:
+        """每次修復一行 JSON：runs/recovery/<日期>.jsonl（事後查「為什麼位置被改成這樣」）。"""
+        try:
+            d = Path(self.acfg.get("log_dir", "runs/recovery"))
+            d.mkdir(parents=True, exist_ok=True)
+            rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "problem": problem,
+                   **getattr(self, "final", {"accepted": False, "reason": "ended without a result"}),
+                   "events": self.journal}
+            with open(d / f"{time.strftime('%Y%m%d')}.jsonl", "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+        except Exception as e:
+            self.log(f"[agent] 寫修復紀錄失敗：{e!r}")
 
 
 # ── System 2 迴圈 ────────────────────────────────────────────────
@@ -340,6 +426,8 @@ async def agentic_recover(backend, svc, policy, decider, log=print, problem: str
         log(f"[agent] 第 0 步 relocalize_here → {att.summary}")
         if att.accepted:
             return s.result(True, att.summary, steps)
+        if s.conflict:
+            return s.result(False, "stopped at the conflict; handing over to a person", steps)
 
         invalid = 0
         fallback_used = False
@@ -396,8 +484,11 @@ async def agentic_recover(backend, svc, policy, decider, log=print, problem: str
             log(f"[agent]   → {att.summary}")
             if att.accepted:
                 return s.result(True, att.summary, steps)
+            if s.conflict:
+                return s.result(False, "stopped at the conflict; handing over to a person", steps)
         return s.result(False, f"used all {ac['max_steps']} steps; handing over to a person", steps)
     finally:
         backend.freeze_anchors = False
         backend.expect_vgl(False)
         backend.clear_unexpected_vgl()
+        s.write_log(problem)
