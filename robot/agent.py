@@ -332,10 +332,13 @@ async def main(requests: list[str], url: str | None, dry_run: bool, voice: bool 
             print("輸入指令（空白行結束；執行中說「停」可以中斷）" + ("；dry-run：車子不會動" if dry_run else ""))
             lines: asyncio.Queue = asyncio.Queue()
 
-            async def reader():                          # 執行中也要能讀到「停」
+            def prompt():                                # 「> 」只在等下一句時印（做完一句、印完結果之後）
+                print("> ", end="", flush=True)
+
+            async def reader():                          # 執行中也要能讀到「停」；這裡不印提示，不然會插在輸出前面
                 while True:
                     try:
-                        t = await asyncio.to_thread(input, "> ")
+                        t = await asyncio.to_thread(input)
                     except EOFError:
                         await lines.put(None)
                         return
@@ -347,6 +350,7 @@ async def main(requests: list[str], url: str | None, dry_run: bool, voice: bool 
                 mic = await asyncio.to_thread(attach, asyncio.get_running_loop(), lines, robot.cfg.get("voice"))
                 print("用講的也可以：講完停一下就會送出；說「停」可以中斷")
             quit_ = False
+            prompt()
             while not quit_:
                 text = await lines.get()
                 if not text:
@@ -366,6 +370,8 @@ async def main(requests: list[str], url: str | None, dry_run: bool, voice: bool 
                     elif t:
                         print("（還在執行上一句；說「停」可以中斷）")
                 _print(turn.result())
+                if not quit_:
+                    prompt()
             rd.cancel()
             if mic is not None:
                 mic.stop()
