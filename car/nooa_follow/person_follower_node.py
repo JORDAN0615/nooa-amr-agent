@@ -6,7 +6,7 @@
   /yolo/detections_3d     yolo_msgs/DetectionArray   yolo_ros（tracking + 3D，target_frame = base_link）
   /planar_map_odom/status std_msgs/String            定位健康（"reason=ok localized=True ..."）
   /follow_person/cmd      std_msgs/String（JSON）    Mac 的 agent 送：
-      {"cmd": "follow", "req": "ab12", "id": 1, "max_s": 180, "standoff_m": 1.0}
+      {"cmd": "follow", "req": "ab12", "id": 1, "max_s": 180, "standoff_m": 2.0}
       {"cmd": "keepalive", "req": "ab12"}            每秒一次；超過 keepalive_timeout_s 沒收到就停
       {"cmd": "stop", "req": "ab12"}
   TF map → base_link
@@ -15,7 +15,7 @@
   /follow_person/status   std_msgs/String（JSON）    跟隨狀態，2 Hz＋狀態改變時
   /goal_update            geometry_msgs/PoseStamped  Nav2 GoalUpdater 讀的目標
   /speed_limit            nav2_msgs/SpeedLimit       跟隨時限速，結束時解除
-  navigate_to_pose        action：開始時送一次（behavior_tree = follow_person.xml），結束時取消
+  navigate_to_pose        action：開始時送一次（behavior_tree = follow_person_v2.xml），結束時取消
 
 為什麼用 JSON String：Mac 經 rosbridge 讀寫，rosbridge 那邊不用裝 yolo_msgs 或自訂訊息。
 
@@ -62,7 +62,7 @@ class PersonFollower(Node):
         self.person_class = p("person_class", "person").value
         # bt_navigator 跑在 Perceptor container 裡，要用「它」看得到的路徑：
         # 車上 ~/workspaces/isaac_ros-dev/nooa_follow_bt/ = Perceptor 裡的 /workspaces/isaac_ros-dev/nooa_follow_bt/
-        self.bt_xml = p("behavior_tree", "/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person.xml").value
+        self.bt_xml = p("behavior_tree", "/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v2.xml").value
         self.health_settling_s = p("health_settling_s", 8.0).value
         cfg = {k: p(k, v).value for k, v in DEFAULTS.items() if v is not None}
         b = p("bounds", [0.0, 0.0, 0.0, 0.0]).value             # x_min, x_max, y_min, y_max；全 0 = 不限

@@ -50,6 +50,6 @@ fi
 docker exec -d -u 1000:1001 -e HOME=/tmp -e YOLO_CONFIG_DIR=/tmp/yolo_cfg -e YOLO_AUTOINSTALL=False "$CONTAINER" \
   bash -c "source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /tmp && \
     ros2 launch yolo_bringup yolo.launch.py model:=/work/yolov8n.engine tracker:=botsort.yaml device:=cuda:0 \
-      half:=True imgsz_height:=640 imgsz_width:=640 threshold:=0.5 image_reliability:=1 \
+      half:=True imgsz_height:=640 imgsz_width:=640 threshold:=0.35 image_reliability:=1 \
       use_debug:=$DEBUG $ARGS > /tmp/yolo.log 2>&1"
 echo "started yolo_ros ($MODE, debug=$DEBUG); log: docker exec $CONTAINER tail -f /tmp/yolo.log"

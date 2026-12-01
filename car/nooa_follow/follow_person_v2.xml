@@ -1,4 +1,6 @@
 <!--
+  ⚠ 檔名有版本號：bt_navigator 依檔名快取行為樹，同一個檔名改了內容不會重讀（2026-12-01 實車踩到）。
+    改這個檔就換新檔名（_v3…），person_follower 的 behavior_tree 預設值一起改。
   Nav2 跟隨人用的行為樹（根據 Nav2 Humble 的 follow_point.xml 改的）。
   只送一次 NavigateToPose（behavior_tree 指到這個檔案），之後 GoalUpdater 一直讀 /goal_update
   換目標，不會自己結束（KeepRunningUntilFailure），要停就取消這個任務。
