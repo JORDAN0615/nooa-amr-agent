@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# 把某個 git 版本的跟隨程式放到車上、重開 person_follower（在 Mac 的 nooa-lab 裡執行）。
+#
+#   car/nooa_follow/deploy.sh                    # 目前 HEAD
+#   car/nooa_follow/deploy.sh demo-follow-v1     # 回到可以跑的 demo 版（不好就回這版）
+#   car/nooa_follow/deploy.sh e0e847b            # 任何 commit / tag
+#   git tag -l 'demo-*'                          # 有哪些 demo 版
+#
+# 會放的檔案：follow_core.py、person_follower_node.py、follow_person_v2.xml（Nav2 讀的行為樹也放一份）、
+# start_yolo.sh、patch_detect_3d_legs.py。只重開 person_follower；YOLO 不重開（start_yolo.sh 或 patch 變了才要，
+# 腳本會提醒）。會讓車上的跟隨邏輯換版本，要 Jordan 同意。車子不會動（沒有在跟隨時才放）。
+set -Eeuo pipefail
+
+REF="${1:-HEAD}"
+HOST="${AMR_HOST:-mic-732@172.17.16.49}"
+cd "$(git rev-parse --show-toplevel)"
+git rev-parse --verify --quiet "$REF^{commit}" >/dev/null || { echo "沒有這個版本：$REF" >&2; exit 2; }
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+for f in robot/follow_core.py car/nooa_follow/person_follower_node.py car/nooa_follow/follow_person_v2.xml \
+         car/nooa_follow/start_yolo.sh car/nooa_follow/patch_detect_3d_legs.py; do
+  git show "$REF:$f" > "$TMP/$(basename "$f")"
+done
+chmod +x "$TMP/start_yolo.sh"
+
+# 正在跟隨就不換（換版本會中斷跟隨）
+state=$(ssh -o ConnectTimeout=5 "$HOST" 'docker exec -u 1000:1001 -e HOME=/tmp nooa-follow bash -c "source /opt/ros/humble/setup.bash; timeout 4 ros2 topic echo --once --full-length /follow_person/status std_msgs/msg/String 2>/dev/null | head -1"' 2>/dev/null || true)
+if echo "$state" | grep -qE '"state": "(following|holding|searching)"'; then
+  echo "車子正在跟隨，先說「停」再換版本" >&2; exit 3
+fi
+
+yolo_changed=0
+for f in start_yolo.sh patch_detect_3d_legs.py; do
+  if ! ssh "$HOST" "cat ~/nooa_follow/$f" 2>/dev/null | cmp -s - "$TMP/$f"; then yolo_changed=1; fi
+done
+
+scp -q "$TMP"/{follow_core.py,person_follower_node.py,follow_person_v2.xml,start_yolo.sh,patch_detect_3d_legs.py} \
+  "$HOST:nooa_follow/"
+scp -q "$TMP/follow_person_v2.xml" "$HOST:workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v2.xml"
+ssh "$HOST" 'docker exec nooa-follow pkill -INT -f person_follower_node.py || true; sleep 2
+  docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c "source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /work && python3 person_follower_node.py > /tmp/follower.log 2>&1"
+  sleep 4; docker exec nooa-follow pgrep -f person_follower_node.py >/dev/null && echo "person_follower 重開了" || { echo "person_follower 沒起來，看 /tmp/follower.log" >&2; exit 4; }'
+echo "車上跟隨程式 = $(git log --oneline -1 "$REF")"
+[[ $yolo_changed == 1 ]] && echo "⚠ start_yolo.sh 或 patch_detect_3d_legs.py 跟車上不同：要重開 YOLO（~/nooa_follow/start_yolo.sh stop && ... zed）"
+exit 0
