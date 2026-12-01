@@ -132,7 +132,7 @@ robot/
   test/                 測試
 car/nooa_follow/        車上的跟隨節點、行為樹、YOLO 啟動與部署腳本
 detector/               Grounding DINO 偵測服務
-maps/                   地圖對齊與地點換算
+maps/ZED_02b/           目前的 ZED 地圖與地點對照圖
 docs/                   交接文件（HANDOFF_nooa_agent.md 有完整的實測紀錄與踩過的坑）、架構圖
 DEMO VIDEO/             demo 影片
 ```

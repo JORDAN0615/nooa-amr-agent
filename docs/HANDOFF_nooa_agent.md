@@ -25,16 +25,9 @@ uv run python -m robot.agent                              # 連續對話（記�
 uv run python -m robot.agent --dry-run "去前側走道"        # 只規劃、找物體、算座標，不送導航目標
 uv run python -m robot.agent --voice                      # 連續對話＋語音：講完停 0.8 s 自動送出，說「停」中斷
 uv run python -m robot.voice                              # 只測語音辨識（講一句印一句，不連車）
-uv run python -m robot.simple_nav "去前側走道"          # 舊入口：一次規劃 → 送目標；定位壞掉時自動修復
-uv run python -m robot.simple_nav --dry-run "去主管座位"  # 只規劃、不發送
-uv run python -m robot.reloc_once --check                 # 唯讀：定位、cuVGL、cuVSLAM 狀態
-uv run python -m robot.reloc_once --advise                # 拍照問模型會往哪轉（不動）
-uv run python -m robot.reloc_once --spin 30               # 只測 Nav2 /spin（會動）
-uv run python -m robot.reloc_once --shift -0.2            # 只測 Nav2 /backup（會動）
-uv run python -m robot.reloc_once                         # 完整 agent 修復（會動）
 uv run python -m robot.object_nav "紙箱"                  # 拍照＋深度算出紙箱座標和停車點（不動）
 uv run python -m robot.object_nav --go "紙箱"             # 算完走到紙箱前 0.6 m、面向它（會動）
-uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃器會產生 object 步驟
+uv run python -m robot.test.live_detectors "cardboard box" person   # 只看 YOLO / DINO 原始框（不動）
 ```
 
 - **一定要在 `nooa-lab` 資料夾裡執行**，在家目錄跑會出現 `No module named robot`。
@@ -44,6 +37,10 @@ uv run python -m robot.simple_nav "走到紙箱前面，再回 home"  # 規劃�
   ```
 - 測試結束後建議關掉 rosbridge（它沒有認證）：把上面的 launch 換成 `pkill -f rosbridge_websocket`。
 - LLM：`.nooa/llm_config.yaml` 的 `deepseek` → `http://172.17.5.206:8080/v1`，模型 `deepseek-v4.1-flash`，支援圖片輸入。
+
+> 2026-12-01 清掉不用的檔案：simple_nav、reloc_once、operator_agent、run_mission（舊入口，主入口是 agent）、
+> first_agent / main / test_tasks / vlm_test（早期實驗）、maps/5F 和地圖工具（舊 5F 地圖）。要找回來看 git 紀錄（5550d7b 以前）。
+> 下面的表格和內文裡提到它們的地方是歷史紀錄。
 
 ## 3. 檔案地圖（`robot/`）
 

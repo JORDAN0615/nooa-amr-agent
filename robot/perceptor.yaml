@@ -14,7 +14,7 @@ frame_id: map
 # 填法：在 Foxglove 上用 Publish pose 點出位置，或讀 /goal_pose 的數值，抄到這裡。
 # desc 會給 LLM 看，用來對應口語說法（「充電站」→ dock）。寫清楚一點，避免它亂配。
 # 2026-12-01 換成 ZED 地圖（20261130_ZED_02b_map_C_sdkplanar_nvfusion），map 原點跟舊 5F 地圖不同，
-# 舊地點用兩張地圖對齊換算過來（maps/align_maps.py：全域 θ=94.27°、t=(0.23,-0.82)，每個地點再用 5 m 內的牆局部微調；
+# 舊地點用兩張地圖對齊換算過來（align_maps.py，已用完刪除，在 git 紀錄 5550d7b 以前：全域 θ=94.27°、t=(0.23,-0.82)，每個地點再用 5 m 內的牆局部微調；
 # office 局部修正 0.33 m）。check_points 都過（空地、離障礙 ≥0.5 m）；對照圖 maps/ZED_02b/map_places_converted.png。
 # 2026-12-01 換算，還沒在車上實際開過去確認。yaw 跟舊的一樣是暫定。
 places:
@@ -159,7 +159,7 @@ relocalization:
   plausible_deg_per_m: 2.0
   verify_watch_s: 10          # 套用後觀察幾秒
   verify_tol_m: 0.15
-  max_auto_per_window: 2      # 一小時內最多自動重新定位幾次（只用在沒人下指令的 simple_nav；agent 改用 operator.max_recoveries_per_request）
+  max_auto_per_window: 2      # 一小時內最多自動重新定位幾次（只用在沒人下指令、程式自己修的時候；agent 用 operator.max_recoveries_per_request）
   budget_window_s: 3600
   topics:
     vgl_trigger: /visual_localization/trigger_localization

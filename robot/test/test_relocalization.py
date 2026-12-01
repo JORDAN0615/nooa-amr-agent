@@ -142,50 +142,10 @@ async def main():
                 assert "budget" in str(e)
             print("  ✅ 一小時內超過次數上限：不再自動重新定位")
         await background_search(fake)
-        await mission_with_drift(fake)
         print("全部通過")
     finally:
         task.cancel()
         server.close()
-
-
-async def mission_with_drift(fake):
-    """simple_nav 全流程（LLM 規劃換成固定計畫）：行進中定位偏掉 → 停車 → 自動重新定位 → 重試同一步 → 到達。"""
-    import robot.simple_nav as sn
-    from robot.simple_nav import Plan, Step
-
-    class FakePlanner:
-        def __init__(self, **kw): pass
-        async def plan(self, request, places):
-            return Plan(steps=[Step(place="front_aisle")], reason="test")
-
-    class NoLLM:
-        async def aclose(self): pass
-
-    sn.NavPlanner, sn.get_llm_client = FakePlanner, lambda name: NoLLM()
-    orig = sn.Ros2Backend
-
-    def backend(url=None):
-        be = orig(url=URL)
-        be.cfg["relocalization"].update(verify_watch_s=2, vgl_timeout_s=3, vgl_search_wait_s=2)
-        return be
-    sn.Ros2Backend = backend
-
-    fake.vgl_offsets, fake.vgl_count, fake.vgl_respond, fake.vgl_slam_log = [(0.0, 0.0, 0.0)], 0, True, True
-    fake.x, fake.y, fake.yaw, fake.speed = 1.02, -0.31, -113.0, 0.8
-    fake.set_reported(1.02, -0.31, math.radians(-113.0))
-
-    async def drift_midway():
-        await asyncio.sleep(5.0)
-        await fake.start_drift(46, 3.0)
-    asyncio.create_task(drift_midway())
-    await sn.go("前側走道", URL)
-    p = fake.true_pose()
-    import yaml
-    fa = yaml.safe_load(open("robot/perceptor.yaml"))["places"]["front_aisle"]   # 地點會跟著地圖換，別寫死
-    assert math.hypot(p[0] - fa["x"], p[1] - fa["y"]) < 0.1, (p, fa)
-    fake.speed = 5.0
-    print("  ✅ simple_nav：行進中定位偏掉 → 停車 → 自動重新定位 → 重試同一步 → 到達")
 
 
 async def background_search(fake):
