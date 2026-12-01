@@ -55,6 +55,11 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
   - 測到一半（03:19 UTC）`map` frame 消失、`/planar_map_odom/status` 沒有發布者（程式還在）；關掉 YOLO 後還是沒回來。
     當時車上同時有兩個 planar_map_odom（`zed_crash_debug/perceptor_ess_989dc8e.launch.py` 和 `perceptor.launch.py`
     各一個，都 `publish_tf:=true`），相機那邊正在查 ZED 當機。原因未定。
+- **2026-12-01 下午重新啟動（Jordan 同意）**：`nooa-follow` container 開著但只有 `sleep infinity`，
+  yolo_ros／person_follower **不會自己起來**（agent 會回 "No /follow_person/people message"）。重新啟動：
+  `~/nooa_follow/start_yolo.sh zed`，以及
+  `docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c "source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /work && python3 person_follower_node.py > /tmp/follower.log 2>&1"`
+  （`cd /work` 就找得到 follow_core）。這次 detections_3d 約 14.5 Hz；follower 發 people/status，idle。
 - （舊）**Hawk 模式下 agent 的相機設定要改**：`perceptor.yaml` 的 `camera:` 還是 Orbbec 的 `/front_upper_window/color`、
   `/depth`，Hawk 沒有這些 topic；深度要等 Perceptor 的 ESS。
 - **行為樹檔案放在 Nav2 看得到的地方**（Jordan 選的，2026-11-30）：bt_navigator 跑在 Perceptor container，看不到
