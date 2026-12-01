@@ -26,6 +26,11 @@ stop() {
 
 case "$MODE" in
   zed)
+    # 只做 2D＋編號；人的距離由 person_follower 直接讀 ZED 深度、只取腳那塊（2026-12-01：detect_3d_node 讓延遲
+    # 0.2 s → 0.8 s、只剩 6 Hz）。要舊的 3D 輸出用 zed3d。
+    ARGS="input_image_topic:=$ZED_NS/rgb/color/rect/image use_3d:=False"
+    ;;
+  zed3d)
     ARGS="input_image_topic:=$ZED_NS/rgb/color/rect/image \
       use_3d:=True target_frame:=base_link \
       input_depth_topic:=$ZED_NS/depth/depth_registered \
@@ -39,7 +44,7 @@ case "$MODE" in
     stop; echo "stopped"; exit 0
     ;;
   *)
-    echo "usage: $0 zed|hawk [--debug] | stop" >&2; exit 2
+    echo "usage: $0 zed|zed3d|hawk [--debug] | stop" >&2; exit 2
     ;;
 esac
 

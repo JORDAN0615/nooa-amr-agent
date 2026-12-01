@@ -7,7 +7,7 @@
 
   跟官方範本的差別：
     - 不用 TruncatePath：person_follower 自己把目標放在人後方 standoff_m，也會在太近時改成「原地面對他」。
-    - 每秒重新規劃 2 次（官方 1 次）。
+    - 每秒重新規劃 5 次（官方 1 次；v2 是 2 次，2026-12-01 實測跟得不夠即時）。
 
   2026-12-01 實車：算路失敗、FollowPath 失敗都不會結束任務（見下面註解）。原本上車前要確認的：
     1. 車上 Nav2 有 GoalUpdater、ComputePathToPose、FollowPath、RateController、KeepRunningUntilFailure 這些 BT 節點
@@ -19,7 +19,7 @@
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <PipelineSequence name="FollowPerson">
-      <RateController hz="2.0">
+      <RateController hz="5.0">
         <!-- 算路失敗不結束任務（2026-12-01 實車：人很近時車子自己的位置在人的膨脹區裡，GridBased "no valid path"，
              舊版整個 navigate_to_pose 就 abort，人再走開也不跟了）。失敗時沿用上一條 path，下一輪再算。 -->
         <ForceSuccess>

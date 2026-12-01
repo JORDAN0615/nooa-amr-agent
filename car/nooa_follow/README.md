@@ -6,7 +6,7 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
 ## 車上現況（2026-11-30 安裝）
 
 - 車上 `~/nooa_follow/`（container 裡是 `/work`）：`ws/src/yolo_ros`（4.7.1，已 colcon build）、`pylib/`、
-  `yolov8n.pt`、`yolov8n.engine`、`person_follower_node.py`、`follow_core.py`、`follow_person_v2.xml`。
+  `yolov8n.pt`、`yolov8n.engine`、`person_follower_node.py`、`follow_core.py`、`follow_person_v3.xml`。
 - container **`nooa-follow`**：image `isaac_ros_dev-aarch64-saetest3`、`--runtime nvidia --network host --ipc host`
   （ipc host 讓 FastDDS 共享記憶體跟 Perceptor 通）、`ROS_DOMAIN_ID=99`、`PYTHONPATH=/work/pylib`、`--restart no`
   （車子重開要 `docker start nooa-follow`）。不碰 Perceptor container。
@@ -19,7 +19,7 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
   （`simplify=False`＋`YOLO_AUTOINSTALL=False`：不用 onnxslim / onnxruntime，ultralytics 不會自己 pip install）。
   實測 Perceptor 沒跑時每張約 16 ms（含前後處理），真車照片框到 person 0.84；BoT-SORT（lap）有編號。
 - Nav2（`amr_navigation_narrow.yaml`）：planner `GridBased`、controller `FollowPath`（MPPI），bt_navigator 已載入
-  GoalUpdater / RateController / ComputePathToPose / FollowPath，`follow_person_v2.xml` 不用改。
+  GoalUpdater / RateController / ComputePathToPose / FollowPath，`follow_person_v3.xml` 不用改。
 - **2026-11-30 實測（Hawk 開機模式，Perceptor 沒跑，只有相機）**：
   - yolo_ros 2D 接 `/hawk/left/image_rect`（1920x1200 rgb8）：detections 約 27 Hz、tracking 約 24 Hz；人一進畫面就有
     編號，15 秒內 139 次都是同一個編號，分數平均 0.86。GPU 25% → 約 90%，相機校正影像約 26 → 22 Hz
@@ -63,9 +63,9 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
 - （舊）**Hawk 模式下 agent 的相機設定要改**：`perceptor.yaml` 的 `camera:` 還是 Orbbec 的 `/front_upper_window/color`、
   `/depth`，Hawk 沒有這些 topic；深度要等 Perceptor 的 ESS。
 - **行為樹檔案放在 Nav2 看得到的地方**（Jordan 選的，2026-11-30）：bt_navigator 跑在 Perceptor container，看不到
-  `nooa-follow` 的 `/work`。放在車上 `~/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v2.xml`（相機工作區底下
-  的新資料夾，不改既有檔案），Perceptor 裡是 `/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v2.xml`；
-  `person_follower` 的 `behavior_tree` 參數預設就是這個。改了 `follow_person_v2.xml` 要重新複製過去。
+  `nooa-follow` 的 `/work`。放在車上 `~/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v3.xml`（相機工作區底下
+  的新資料夾，不改既有檔案），Perceptor 裡是 `/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v3.xml`；
+  `person_follower` 的 `behavior_tree` 參數預設就是這個。改了 `follow_person_v3.xml` 要重新複製過去。
 - **還沒確認（要相機）**：Hawk 左眼校正影像、ESS 深度（格式）、CameraInfo 的 topic 名稱；Perceptor 跑起來時的
   GPU 負載和 cuVSLAM 有沒有受影響；`/speed_limit` 有沒有被 controller_server 訂閱。
 
@@ -75,7 +75,7 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
 yolo_ros 4.7.1（Python 版，現成）   偵測 person + BoT-SORT 編號 + 深度轉 3D（target_frame = base_link）
   → /yolo/detections_3d、/yolo/dbg_image（Foxglove 看編號）
 person_follower_node.py（這裡）    base_link → map（用影像時間）、跟誰、安全規則、看門狗
-  → /goal_update、/speed_limit、navigate_to_pose（behavior_tree = follow_person_v2.xml）
+  → /goal_update、/speed_limit、navigate_to_pose（behavior_tree = follow_person_v3.xml）
   ⇄ /follow_person/{cmd,status,people}（JSON String，Mac 的 agent 經 rosbridge 讀寫）
 ```
 
@@ -83,7 +83,7 @@ person_follower_node.py（這裡）    base_link → map（用影像時間）、
 
 1. Hawk 的影像、深度、CameraInfo topic 名稱和格式（深度 16UC1 → `depth_image_units_divisor` 1000；32FC1 不用）。
    YOLO 要吃**左眼校正後**的影像，像素才對得上 ESS 深度。
-2. Nav2：bt_navigator 有沒有 GoalUpdater 等 BT 節點、planner / controller 名稱（見 `follow_person_v2.xml` 開頭）、
+2. Nav2：bt_navigator 有沒有 GoalUpdater 等 BT 節點、planner / controller 名稱（見 `follow_person_v3.xml` 開頭）、
    controller_server 有沒有訂閱 `/speed_limit`。
 3. GPU 負載（Perceptor 已經在用）。
 
@@ -104,5 +104,5 @@ ros2 launch yolo_bringup yolov8.launch.py model:=/work/nooa_follow/yolov8n.engin
   use_3d:=True target_frame:=base_link input_image_topic:=<Hawk 左眼校正影像> \
   input_depth_topic:=<ESS 深度> input_depth_info_topic:=<深度 CameraInfo>
 PYTHONPATH=/work/nooa_follow python3 /work/nooa_follow/person_follower_node.py \
-  --ros-args -p behavior_tree:=/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v2.xml
+  --ros-args -p behavior_tree:=/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v3.xml
 ```

@@ -38,6 +38,23 @@ async def expect_error(coro, contains):
     raise AssertionError(f"expected RobotError containing {contains!r}")
 
 
+def unit_legs():
+    import numpy as np
+    from robot.follow_core import legs_point
+    k = (745.7, 745.7, 1001.2, 572.7)                     # 真車 ZED 1920x1200 的內參
+    d = np.full((1200, 1920), 6.0, dtype=np.float32)       # 背景走道 6 m
+    box = (900, 300, 1100, 900)                            # 人：框 200x600
+    d[630:840, 940:1000] = 2.0                             # 左腳 2 m
+    d[630:840, 1000:1040] = 6.0                            # 兩腳中間看到背景
+    d[630:840, 1040:1060] = 2.05                           # 右腳
+    d[700:720, 950:990] = np.nan                           # 深度破洞
+    x, y, z = legs_point(d, box, k)
+    assert abs(z - 2.0) < 0.06 and abs(x - (1000 - k[2]) / k[0] * z) < 0.02, (x, y, z)
+    assert legs_point(np.full((1200, 1920), np.nan, dtype=np.float32), box, k) is None
+    assert legs_point(d, (1900, 1190, 1910, 1199), k) is None   # 框太小（像素不夠）
+    print(f"  ✅ 腳那塊的深度：兩腳 2 m、中間背景 6 m、有破洞 → {z:.2f} m；沒深度或框太小 → None")
+
+
 def unit():
     x, y = base_to_map(2.0, 1.0, (1.0, 1.0, math.pi / 2))
     assert abs(x - 0.0) < 1e-9 and abs(y - 3.0) < 1e-9, (x, y)
@@ -136,6 +153,7 @@ async def walk(fake, pid, vx, seconds):
 
 
 async def main():
+    unit_legs()
     unit()
     fake, server, task = await serve(PORT, drive_speed=1.0)
     fake.follow.cfg["lost_timeout_s"] = 1.0

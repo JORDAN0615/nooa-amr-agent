@@ -40,7 +40,8 @@ DEFAULTS = {
     "max_start_dist_m": 8.0,      # 開始時目標太遠就不跟（深度不準、多半認錯人）
     "goal_update_min_m": 0.15,    # 目標點移動超過這個才發新的（少讓 Nav2 重新規劃）
     "goal_update_min_deg": 15.0,
-    "speed_limit_mps": 0.4,       # 跟隨時的車速上限（車上節點發 Nav2 /speed_limit）
+    "speed_limit_mps": 0.7,       # 跟隨時的車速上限（車上節點發 Nav2 /speed_limit；Nav2 的 vx_max 跟隨時也調到 0.7，
+                                  # 一般導航 0.35。2026-12-01：人走 1 m/s，0.35 追不上）
     "bounds": None,               # {"x_min", "x_max", "y_min", "y_max"}：目標點不能超出
 }
 
@@ -96,6 +97,35 @@ def follow_goal(robot: tuple[float, float, float], person: tuple[float, float], 
         return Goal(robot[0], robot[1], yaw), False
     k = (d - standoff) / d
     return Goal(robot[0] + dx * k, robot[1] + dy * k, yaw), True
+
+
+def legs_point(depth, box, k) -> tuple[float, float, float] | None:
+    """人的位置（相機 optical 座標，公尺）：只用 2D 框裡「腳」那塊的深度（2026-12-01）。
+
+    depth：H×W 公尺（numpy float，NaN／0 = 沒有值），跟彩色對齊（ZED depth_registered）。
+    box：(x1, y1, x2, y2) 彩色像素。k：(fx, fy, cx, cy)。
+    鏡頭在膝蓋高度，人近的時候只看得到腳；整個框的深度大半是後面的走道、反光地板、旁邊的紙箱。
+    取框的 55%～90% 高、中間 60% 寬；兩腳中間看到的背景用「最近的 20% + 0.4 m」濾掉。像素不夠就回 None。
+    """
+    import numpy as np
+    h, w = depth.shape[:2]
+    x1, y1, x2, y2 = box
+    bw, bh = x2 - x1, y2 - y1
+    r0, r1 = int(max(0, y1 + 0.55 * bh)), int(min(h, y1 + 0.90 * bh))
+    c0, c1 = int(max(0, x1 + 0.20 * bw)), int(min(w, x1 + 0.80 * bw))
+    if r1 <= r0 or c1 <= c0:
+        return None
+    sub = np.asarray(depth[r0:r1, c0:c1], dtype=np.float32)
+    v = sub[np.isfinite(sub) & (sub > 0.1)]
+    if v.size < 30:
+        return None
+    v = v[v <= np.percentile(v, 20) + 0.4]
+    if v.size < 30:
+        return None
+    z = float(np.median(v))
+    fx, fy, cx, cy = k
+    u, vp = (x1 + x2) / 2.0, (r0 + r1) / 2.0
+    return (u - cx) / fx * z, (vp - cy) / fy * z, z
 
 
 def _in_bounds(x: float, y: float, b: dict | None) -> bool:
