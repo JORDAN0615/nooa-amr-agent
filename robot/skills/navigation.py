@@ -47,6 +47,10 @@ class Navigation(RobotSkill):
     | 回剛剛那裡 / 回到上一次的位置 / where you were before (refers to an earlier request) | the matching `earlier_turns[i].ended_at` (usually the last one) |
     | a named place (回家 = home, 前側走道 = front_aisle, …) | `go_to_place` with that place |
     | explicit coordinates | `go_to_pose` with exactly those numbers |
+    | 轉 X 度 / 向左轉 / 右轉 / 轉身 / 掉頭 / turn left/right / turn around (no place named) | `turn`: left = positive, right = negative; 轉身 / 掉頭 / turn around = 180 |
+
+    Turning in place is always `turn`, never `go_to_pose` with the same x, y: Nav2 cannot plan a path to
+    the cell the robot is standing on when it is near a desk or boxes (2026-12-01: 轉90度向左 failed that way).
 
     For `go_to_pose`, copy x, y and yaw_deg exactly from one of these sources. Code checks this.
     A place name that is not in `places` (e.g. 廚房 when there is no kitchen): use `ask_operator`, name the
@@ -87,6 +91,21 @@ class Navigation(RobotSkill):
                 raise RobotError(f"Nav2 cannot plan a path to {label} ({why}).")
             done.append(f"Nav2 can plan a path ({why})")
         return "checked: " + ", ".join(done) if done else "not checked (no costmap or planner)"
+
+    @tool(moving=True)
+    async def turn(self, angle_deg: Annotated[float, Field(description=(
+            "degrees to turn in place: positive = left (counter-clockwise), negative = right; -180..180."))]) -> str:
+        """Turn in place by angle_deg. Uses Nav2's spin, which checks the robot footprint and stops if the turn
+        would hit something. No path planning, so it works next to desks and boxes."""
+        if not -180.0 <= angle_deg <= 180.0:
+            raise RobotError(f"turn of {angle_deg:.0f}° refused: use -180..180 (positive = left).")
+        if self.ctx.dry_run:
+            return f"[dry-run] would turn {angle_deg:+.0f}° in place ({'left' if angle_deg > 0 else 'right'})"
+        n = max(1, math.ceil(abs(angle_deg) / 90.0))           # Ros2Backend.spin 一次最多 ±90°
+        for _ in range(n):
+            await self.be.spin(angle_deg / n)
+        st = self.ctx.state()
+        return f"turned {angle_deg:+.0f}° in place; now at ({st['x']:.2f}, {st['y']:.2f}) facing {st['yaw_deg']:.0f}°"
 
     def check_go_to_place(self, args: dict, turn: Turn) -> str | None:
         if args["place"] not in self.be.places:

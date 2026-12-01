@@ -1,1 +1,0 @@
-Localization artifacts packaged; frame consistency and live localization still require validation.

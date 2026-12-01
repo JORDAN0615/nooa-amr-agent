@@ -211,6 +211,14 @@ async def main():
                 fake.unreachable.pop()
             print("  ✅ dry-run 的 go_to_place / go_to_pose：車身碰到障礙、Nav2 算不出路 → 報錯；都不送目標")
 
+            # 7c. 原地轉向用 turn（Nav2 spin，不規劃路線；靠桌子、紙箱時 go_to_pose 會算不出路）
+            assert "[dry-run] would turn +90°" in await dry.call("turn", {"angle_deg": 90})
+            fake.spins.clear()
+            out = await skills.call("turn", {"angle_deg": 120})
+            assert fake.spins == [60.0, 60.0] and "turned +120°" in out, (fake.spins, out)
+            assert len(goals(fake)) == n
+            print("  ✅ turn：原地轉 120° → Nav2 spin 分兩次 60°，不送導航目標；dry-run 不轉")
+
             # 8. 定位壞掉時：技能直接回報錯誤（這個測試沒接修復 agent），agent 收到「要人重新定位」
             fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
             await asyncio.sleep(1.2)

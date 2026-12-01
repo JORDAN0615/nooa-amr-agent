@@ -5,13 +5,13 @@
 from robot.agent import CONTROL, OperatorAction, load_rules
 from robot.skills import CATALOG, MOVING_TOOLS, SKILLS, skills_guide
 
-EXPECTED = {"navigation": ["go_to_place", "go_to_pose"], "objects": ["look_for", "go_to_object"],
+EXPECTED = {"navigation": ["go_to_place", "turn", "go_to_pose"], "objects": ["look_for", "go_to_object"],
             "vision": ["look"], "localization": ["where_am_i", "relocalize"],
             "people": ["list_people", "follow_person"]}
 
 got = {cls.name: [t.name for t in cls.tool_specs()] for cls in SKILLS}
 assert got == EXPECTED, got
-assert set(MOVING_TOOLS) == {"go_to_place", "go_to_pose", "go_to_object", "relocalize", "follow_person"}
+assert set(MOVING_TOOLS) == {"go_to_place", "go_to_pose", "turn", "go_to_object", "relocalize", "follow_person"}
 print(f"  ✅ {len(SKILLS)} 個 skill、{len(CATALOG)} 個 tool，其中 {len(MOVING_TOOLS)} 個會讓車子動")
 
 guide = skills_guide()
