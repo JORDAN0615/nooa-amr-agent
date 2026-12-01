@@ -14,8 +14,15 @@ frame_id: map
 # 填法：在 Foxglove 上用 Publish pose 點出位置，或讀 /goal_pose 的數值，抄到這裡。
 # desc 會給 LLM 看，用來對應口語說法（「充電站」→ dock）。寫清楚一點，避免它亂配。
 # 2026-12-01 換成 ZED 地圖（20261130_ZED_02b_map_C_sdkplanar_nvfusion），map 原點跟舊 5F 地圖不同，
-# 舊地點全部作廢、等重新記錄（下面留著當參考，不要直接取消註解）。沒有地點時 go_to_place 會拒絕。
-places: {}
+# 舊地點用兩張地圖對齊換算過來（maps/align_maps.py：全域 θ=94.27°、t=(0.23,-0.82)，每個地點再用 5 m 內的牆局部微調；
+# office 局部修正 0.33 m）。check_points 都過（空地、離障礙 ≥0.5 m）；對照圖 maps/ZED_02b/map_places_converted.png。
+# 2026-12-01 換算，還沒在車上實際開過去確認。yaw 跟舊的一樣是暫定。
+places:
+  home:        {x: 0.48,  y: 0.18,  yaw: -18,  desc: "回家 / 起點 / home, where the robot starts and parks"}
+  office:      {x: 10.62, y: -9.98, yaw: -176, desc: "辦公室入口 / office entrance"}
+  front_aisle: {x: 9.68,  y: 0.13,  yaw: -175, desc: "前側走道 / front aisle"}
+  rear_aisle:  {x: -2.79, y: -0.61, yaw: -175, desc: "後側走道 / rear aisle"}
+  manager:     {x: -1.15, y: -7.88, yaw: -85,  desc: "主管座位 / manager's desk"}
 # 舊 5F 地圖（20261021_Jordan_5F_2_map_C_sdkplanar_nvfusion）的地點，2026-11-26 Jordan 指定：
 #   home (1.02, -0.31, -113)、office (-10.0, -10.0, 90)、front_aisle (0.2, -9.5, 90)、
 #   rear_aisle (0.48, 3.02, 90)、manager (-7.0, 2.0, 180)
