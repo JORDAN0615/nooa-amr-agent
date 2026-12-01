@@ -296,5 +296,15 @@ $("#stop").addEventListener("click", () => send({ type: "stop" }));
 for (const t of ["前面有什麼？不要動", "前面看到幾個人？不要動", "紙箱離你多遠？不要動", "你現在在哪裡？", "走到紙箱前面", "跟著我 1 分鐘"]) {
   const c = el("button", "chip", t); c.type = "button"; c.onclick = () => { $("#prompt").value = t; $("#prompt").focus(); }; $("#chips").appendChild(c);
 }
+// 配色（記在這台瀏覽器；讀不到 localStorage 就用預設）
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  document.querySelectorAll(".theme-switch button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.theme === t)));
+  try { localStorage.setItem("nooa-theme", t); } catch (e) { /* 私密模式等：不記 */ }
+}
+document.querySelectorAll(".theme-switch button").forEach(b => b.addEventListener("click", () => setTheme(b.dataset.theme)));
+let saved = null; try { saved = localStorage.getItem("nooa-theme"); } catch (e) { /* ignore */ }
+setTheme(["purple", "light", "green"].includes(saved) ? saved : "purple");
+
 connect();
 requestAnimationFrame(frame);

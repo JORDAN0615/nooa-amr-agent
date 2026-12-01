@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-Hant">
+<html lang="zh-Hant" data-theme="purple">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -46,6 +46,11 @@
       </div>
     </div>
     <div class="status">
+      <div class="theme-switch" role="group" aria-label="配色">
+        <button type="button" class="t-purple" data-theme="purple" title="紫金科技" aria-label="紫金科技配色"></button>
+        <button type="button" class="t-light" data-theme="light" title="淺色分析" aria-label="淺色分析配色"></button>
+        <button type="button" class="t-green" data-theme="green" title="深色綠" aria-label="深色綠配色"></button>
+      </div>
       <span class="stat hidden" id="dry"><svg><use href="#i-shield"/></svg>DRY-RUN<small>不動車</small></span>
       <span class="stat" id="conn"><i class="dot"></i><svg><use href="#i-link"/></svg><span class="v">連線中</span></span>
       <span class="stat" id="loc"><i class="dot"></i><svg><use href="#i-loc"/></svg><span class="v">定位 —</span></span>
