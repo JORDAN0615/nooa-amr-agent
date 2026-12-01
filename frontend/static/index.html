@@ -1,13 +1,13 @@
 <!doctype html>
-<html lang="zh-Hant" data-theme="purple">
+<html lang="zh-Hant" data-theme="graphite">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NOOA AMR Console</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css">
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css?v=4">
 </head>
 <body>
   <!-- 圖示（Lucide 風格，24×24、stroke） -->
@@ -47,9 +47,8 @@
     </div>
     <div class="status">
       <div class="theme-switch" role="group" aria-label="配色">
-        <button type="button" class="t-purple" data-theme="purple" title="紫金科技" aria-label="紫金科技配色"></button>
-        <button type="button" class="t-light" data-theme="light" title="淺色分析" aria-label="淺色分析配色"></button>
-        <button type="button" class="t-green" data-theme="green" title="深色綠" aria-label="深色綠配色"></button>
+        <button type="button" class="t-graphite" data-theme="graphite" title="石墨金" aria-label="石墨金配色"></button>
+        <button type="button" class="t-ivory" data-theme="ivory" title="米白金" aria-label="米白金配色"></button>
       </div>
       <span class="stat hidden" id="dry"><svg><use href="#i-shield"/></svg>DRY-RUN<small>不動車</small></span>
       <span class="stat" id="conn"><i class="dot"></i><svg><use href="#i-link"/></svg><span class="v">連線中</span></span>
@@ -105,6 +104,6 @@
       </article>
     </section>
   </main>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

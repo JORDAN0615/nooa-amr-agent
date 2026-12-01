@@ -252,7 +252,14 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true", help="agent 只規劃、不動車")
     args = ap.parse_args()
     a = App(args)
-    app = web.Application()
+    @web.middleware
+    async def no_cache(request, handler):                         # 改了 UI 檔案，重新整理就看得到
+        resp = await handler(request)
+        if request.path == "/" or request.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    app = web.Application(middlewares=[no_cache])
     app.router.add_get("/", index)
     app.router.add_get("/ws", a.handle_ws)
     app.router.add_static("/static", STATIC)

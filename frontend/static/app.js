@@ -10,7 +10,7 @@ const TOOL_GROUP = { go_to_place: "navigation", go_to_pose: "navigation", turn: 
   look_for: "objects", go_to_object: "objects", look: "vision", list_people: "people", follow_person: "people",
   where_am_i: "localization", relocalize: "localization" };
 const GROUP_ICON = { navigation: "nav", objects: "box", vision: "eye", people: "users", localization: "loc" };
-const COLORS = { yolo: "#22d3ee", other: "rgba(148,163,184,.55)", cand: "rgba(245,158,11,.85)", chosen: "#22c55e" };
+const COLORS = { yolo: "#5ed3dc", other: "rgba(214,211,209,.5)", cand: "rgba(224,168,79,.85)", chosen: "#e9c96b" };
 
 const S = {
   ws: null, cfg: null, cams: {}, active: new Map(),
@@ -304,7 +304,7 @@ function setTheme(t) {
 }
 document.querySelectorAll(".theme-switch button").forEach(b => b.addEventListener("click", () => setTheme(b.dataset.theme)));
 let saved = null; try { saved = localStorage.getItem("nooa-theme"); } catch (e) { /* ignore */ }
-setTheme(["purple", "light", "green"].includes(saved) ? saved : "purple");
+setTheme(["graphite", "ivory"].includes(saved) ? saved : "graphite");
 
 connect();
 requestAnimationFrame(frame);
