@@ -141,6 +141,20 @@ async def main():
             except RobotError as e:
                 assert "budget" in str(e)
             print("  ✅ 一小時內超過次數上限：不再自動重新定位")
+
+            # 9. 快轉時 map->odom 的假轉動不算（guard 沒對齊時間，2026-12-02 實車最大 15.8°）；停下來後還差才算
+            import time as _t
+            now = _t.monotonic()
+            be._anchors.clear()
+            be._anchors.extend([(now - 3, 0.0, 0.0, 0.0, True), (now - 2, 0.0, 0.0, math.radians(16), False),
+                                (now - 1, 0.0, 0.0, math.radians(-14), False), (now - 0.1, 0.0, 0.0, 0.0, True)])
+            dm, dy = be.drift()
+            assert dy < 1.0, (dm, dy)
+            be._anchors.append((now, 0.0, 0.0, math.radians(16), True))          # 停下來後還差 16°：真的有問題
+            dm, dy = be.drift()
+            assert dy > 15.0, (dm, dy)
+            be._anchors.clear()
+            print("  ✅ 快轉中 map->odom 假轉 16° 不算；停下來後還差 16° 才判定（SLAM 跟輪子對不上）")
         await background_search(fake)
         print("全部通過")
     finally:

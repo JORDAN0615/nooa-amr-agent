@@ -87,7 +87,9 @@ localization_health:
   # guard 每次只看到 < 1° 的差就一點一點接受，reason 一直是 ok；這段時間 map->odom 在 4 s 內轉了 46°。
   # 門檻用車上紀錄器回放校正（2026-11-26）：VO -49° 事件 → 第 7.7 s 觸發；
   # 03:04 後可信的正常行駛最大 0.14 m / 9.3°（10° 太貼近）→ 不觸發。只有三段資料，之後要再累積。
-  drift: {window_s: 5.0, max_m: 0.7, max_deg: 15.0}
+  drift: {window_s: 5.0, max_m: 0.7, max_deg: 15.0,
+          spin_rate_rad_s: 0.25, settle_s: 1.0}   # 輪子轉得比這快時（和之後 settle_s 秒）map->odom 不算：
+                                                   # guard 沒對齊時間，快轉時 map->odom 會假轉十幾度（2026-12-02 實車）
   max_age_s: 3.0
   # cuVGL 背景搜尋（2026-11-26 查 visual_global_localization_node.cpp）：
   #   topic 和 service 觸發都只會把 trigger_localization_ 設成 true，只有配對成功才設回 false，沒有停止的方法。
@@ -114,7 +116,7 @@ relocalization:
   # 超過 cuvslam_stuck_s 或收到提示 cuvslam_start_s 內沒開始定位，就判定卡住（只能重啟 Perceptor）。
   cuvslam_confirm_timeout_s: 20
   cuvslam_stuck_s: 30
-  cuvslam_start_s: 5
+  cuvslam_start_s: 15          # 2026-12-02 實車：負載高時 6 s 才開始、1 s 成功；5 s 會誤判成卡住
   # 擺頭重新定位：原地朝向配對不到時，轉向別的方向再試。
   #   轉 → 停 → 靜止 settle_s → 觸發 cuVGL，只收「靜止之後拍的影像」算出的結果（看 header.stamp）。
   #   cuVGL 不能叫停，轉動中可能配對成功並移動 SLAM；那種結果不採用，最後一定會套用 VGL 或推算位置蓋掉。
@@ -150,6 +152,8 @@ relocalization:
     log_dir: runs/recovery       # 每次修復一行 JSON（每一步、每道檢查、每次寫入 /initialpose 的位置和原因）
     conflict_m: 3.0              # cuVGL 自己一致、卻離推算位置超過這麼遠 → 停下交給人選（2026-12-01 錯了 5 m）
     min_view_depth_m: 1.0        # 正前方深度比這個近（牆、紙箱）就不觸發 cuVGL，先轉向或移動
+    confirm_tol_m: 0.25          # cuVGL（兩次一致）跟現在地圖位置差這麼少 → 定位本來就對，不改位置（兩個獨立來源吻合）
+    confirm_tol_deg: 6.0
   repeat_tol_m: 0.2           # 幾次結果之間的最大差
   repeat_tol_deg: 5.0
   vgl_vs_slam_tol_m: 0.3      # cuVGL 與 cuVSLAM「Successfully localized」的最大差

@@ -243,13 +243,22 @@ async def main():
             print("  ✅ 正前方 0.6 m（紙箱）→ 不觸發 cuVGL、agent 看到「太近」→ 轉 90° 再試 → 成功")
             fake.set_depth(lambda u, v: 2000)
 
+            # 15. 假警報後：cuVGL 兩次都在目前位置附近，就算 cuVSLAM 沒確認，也直接判定定位正常、不寫位置
+            await reset(fake, be)
+            fake.vgl_offsets, fake.vgl_count = [(0.05, 0.0, 0.0)], 0
+            fake.vgl_slam_log = False
+            n0 = initialposes()
+            r = await run(Script())
+            fake.vgl_slam_log = True
+            assert r.accepted and "confirms the current pose" in r.reason and initialposes() == n0, (r.reason, initialposes() - n0)
+            print("  ✅ cuVGL 確認目前位置（cuVSLAM 沒確認也一樣）→ 判定正常、不寫 /initialpose")
+
             # 14. 每次修復都寫一行紀錄（每一步、每道檢查、每次寫入位置和原因）
             import json
             from pathlib import Path
             rec = json.loads(sorted(Path("runs/test_recovery").glob("*.jsonl"))[-1].read_text().splitlines()[-1])
             kinds = {e["event"] for e in rec["events"]}
-            assert rec["accepted"] and {"view_check", "try", "apply"} <= kinds, (rec["accepted"], kinds)
-            assert any(e["event"] == "apply" and e["why"] for e in rec["events"])
+            assert rec["accepted"] and {"view_check", "try", "confirmed_current"} <= kinds, (rec["accepted"], kinds)
             print("  ✅ 修復紀錄 runs/recovery/*.jsonl：每一步、每道檢查、每次寫入位置和原因")
         print("全部通過")
     finally:

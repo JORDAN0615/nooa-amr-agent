@@ -260,14 +260,15 @@ class RelocalizationPolicy:
             gates.append(Gate(name="vgl_consistent", passed=d <= c["repeat_tol_m"] and y <= c["repeat_tol_deg"],
                               detail=f"spread {d:.2f} m / {y:.1f}° (tol {c['repeat_tol_m']} m / {c['repeat_tol_deg']}°)"))
 
-        # 3. cuVGL 與 cuVSLAM 重新定位一致
-        pairs = [(v.pose, v.cuvslam_xy) for v in got]
-        if not pairs or any(xy is None for _, xy in pairs):
+        # 3. cuVGL 與 cuVSLAM 重新定位一致：至少一次確認，而且確認過的都一致（沒對上的那次不算反對）
+        pairs = [(v.pose, v.cuvslam_xy) for v in got if v.cuvslam_xy is not None]
+        if not pairs:
             gates.append(Gate(name="vgl_vs_cuvslam", passed=False, detail="no 'Successfully localized' from cuVSLAM"))
         else:
             d = max(math.hypot(p.x - xy[0], p.y - xy[1]) for p, xy in pairs)
             gates.append(Gate(name="vgl_vs_cuvslam", passed=d <= c["vgl_vs_slam_tol_m"],
-                              detail=f"max {d:.2f} m (tol {c['vgl_vs_slam_tol_m']} m)"))
+                              detail=f"max {d:.2f} m over {len(pairs)}/{len(got)} confirmed "
+                                     f"(tol {c['vgl_vs_slam_tol_m']} m)"))
 
         # 4. 合理範圍：跟「最後一次健康的位置 ＋ 之後輪子推算」比
         if dead_reckoned is None or last is None:

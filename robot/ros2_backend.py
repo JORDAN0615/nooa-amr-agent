@@ -326,7 +326,9 @@ class Ros2Backend:
         self.health_cfg = cfg.get("localization_health", {"enabled": False})
         self._reason_since: tuple[str, float] | None = None   # (reason, 第一次看到的時間)
         # 累積偏移偵測與「最後健康錨點」
-        self._anchors: deque = deque(maxlen=3000)   # (t, x, y, yaw_rad) map->odom 取樣
+        self._anchors: deque = deque(maxlen=3000)   # (t, x, y, yaw_rad, settled) map->odom 取樣
+        self._last_wheel_yaw: tuple[float, float] | None = None
+        self._spin_until = 0.0                      # 在這之前車子在快轉（或剛轉完）：map->odom 不能拿來判斷
         self._good: deque = deque(maxlen=600)       # (t, x, y, yaw_rad) 健康時的 map->odom
         self._wheel: deque = deque(maxlen=6000)     # (t, x, y) odom->base_link 取樣
         self._first_bad: float | None = None
@@ -439,13 +441,12 @@ class Ros2Backend:
         return True
 
     def cuvslam_result_for(self, hint_xy: tuple[float, float], since: float) -> dict | None:
-        """找「用這個提示」做的定位結果（cuVSLAM 依序處理排隊的提示，所以要對應提示座標）。"""
-        for e in self._loc_events:
-            if e["start"] >= since - 0.5 and e["hint"] is not None \
-                    and math.dist(e["hint"], hint_xy) < 0.05:
-                return e
-        # 萬一「Trying to localize」那行沒收到：退而求其次，用這之後第一個結束的定位
-        return next((e for e in self._loc_events if e["hint"] is None and e["start"] >= since - 0.5), None)
+        """這個 cuVGL 結果之後 cuVSLAM 做的定位。依時間對應：since 之後開始的第一次定位。
+        （2026-12-02：原本要求 log 裡的提示座標跟 cuVGL 差 < 5 cm，但 cuVSLAM 印的座標常差幾十公分，
+        結果明明連續 4 次 Successfully localized，程式卻當成「沒確認」。）提示座標差 < 0.5 m 的優先。"""
+        after = [e for e in self._loc_events if e["start"] >= since - 0.5]
+        near = [e for e in after if e["hint"] is not None and math.dist(e["hint"], hint_xy) < 0.5]
+        return (near or after or [None])[0]
 
     def _on_vgl_pose(self, msg: dict) -> None:
         self._vgl_pose_times.append(time.monotonic())
@@ -568,10 +569,18 @@ class Ros2Backend:
         self._last_sample = now
         try:
             ax, ay, ayaw = self.tf.lookup(self.tf_cfg["map_frame"], self.tf_cfg["odom_frame"], self.tf_cfg["max_age_s"])
-            wx, wy, _ = self.tf.lookup(self.tf_cfg["odom_frame"], self.tf_cfg["base_frame"], self.tf_cfg["max_age_s"])
+            wx, wy, wyaw = self.tf.lookup(self.tf_cfg["odom_frame"], self.tf_cfg["base_frame"], self.tf_cfg["max_age_s"])
         except LookupError:
             return
-        self._anchors.append((now, ax, ay, ayaw))
+        # 快轉時 map->odom 會假轉：guard 把晚 0.2-0.3 s 的 SLAM 位置配上最新的輪子位置（2026-12-02 實車：
+        # 快轉 > 0.4 rad/s 時 map->odom 每秒平均變 4.9°、最大 15.8°，九成跟轉向反方向；不轉時 0.1°）
+        d = self.health_cfg.get("drift", {})
+        if self._last_wheel_yaw is not None and now > self._last_wheel_yaw[0]:
+            dyaw = math.atan2(math.sin(wyaw - self._last_wheel_yaw[1]), math.cos(wyaw - self._last_wheel_yaw[1]))
+            if abs(dyaw) / (now - self._last_wheel_yaw[0]) > d.get("spin_rate_rad_s", 0.25):
+                self._spin_until = now + d.get("settle_s", 1.0)
+        self._last_wheel_yaw = (now, wyaw)
+        self._anchors.append((now, ax, ay, ayaw, now >= self._spin_until))
         self._wheel.append((now, wx, wy))
         if self.localization_health().get("ok") and not self.freeze_anchors:
             self._good.append((now, ax, ay, ayaw))
@@ -589,7 +598,8 @@ class Ros2Backend:
         d = self.health_cfg.get("drift", {})
         win = d.get("window_s", 5.0)
         now = time.monotonic()
-        pts = [a for a in self._anchors if now - a[0] <= win]
+        # 只比「車子沒在快轉、也不是剛轉完」的取樣：快轉時的假轉動不算；真的定位壞了，停下來後差異還在，照樣抓得到
+        pts = [a[:4] for a in self._anchors if now - a[0] <= win and (len(a) < 5 or a[4])]
         if len(pts) < 2:
             return 0.0, 0.0
         try:

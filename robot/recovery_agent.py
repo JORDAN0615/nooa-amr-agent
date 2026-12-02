@@ -202,6 +202,26 @@ class RecoverySession:
                    vgl=[None if not v.pose else str(v.pose) for v in vgls],
                    cuvslam=[v.cuvslam_xy for v in vgls], dead_reckoned=str(dead_pose), wheel_dist_m=round(wheel_dist, 2),
                    gates=[{"name": g.name, "passed": g.passed, "detail": g.detail} for g in gates])
+        # 兩個獨立來源吻合就算對：cuVGL（兩次一致）跟現在的地圖位置一樣 → 定位本來就沒壞，不改動任何位置
+        # （2026-12-02：假警報後 cuVGL 連兩次都在 8 cm 內，卻因為等 cuVSLAM 確認而失敗、要人重開 Perceptor）
+        # 跟「這次嘗試之前」的地圖位置比：cuVGL 的提示會讓 cuVSLAM 把地圖位置拉過去，之後的位置不是獨立來源
+        # （測試：誤配對 2 m 時，嘗試後的地圖位置已經被拉到錯的地方，跟 cuVGL 當然一致）。
+        # 而且 guard 本身要正常：guard 也在拒絕 SLAM（jump/tilt）時只確認不套用，它會一直卡在那個狀態。
+        cur = before
+        got = [v.pose for v in vgls if v.pose]
+        g0 = {g.name: g for g in gates}
+        guard_ok = self.be.localization_health().get("reason") in ("ok", "localized", "settled")
+        ctol_m, ctol_deg = self.acfg.get("confirm_tol_m", 0.25), self.acfg.get("confirm_tol_deg", 6.0)
+        if cur and got and guard_ok and g0.get("vgl_consistent") and g0["vgl_consistent"].passed \
+                and got[-1].dist(cur) <= ctol_m and got[-1].dyaw(cur) <= ctol_deg:
+            gates.append(Gate(name="confirms_current", passed=True,
+                              detail=f"cuVGL {got[-1]} is {got[-1].dist(cur):.2f} m / {got[-1].dyaw(cur):.0f}° from the "
+                                     f"map pose before this try {cur} (tol {ctol_m} m / {ctol_deg}°), guard ok"))
+            self._note(event="confirmed_current", pose=str(cur), vgl=str(got[-1]))
+            self.be.reset_drift_history()
+            self.applied = cur
+            return Attempt(accepted=True, matched=True, gates=gates,
+                           summary=f"cuVGL confirms the current pose {cur}; nothing changed")
         if all(g.passed for g in gates):
             last = next(v.pose for v in reversed(vgls) if v.pose)
             await self._apply(last, "all checks passed")
