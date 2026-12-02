@@ -1,0 +1,62 @@
+# 建圖 agent（robot/mapping_agent.py）的設定。導航、相機、TF 仍然讀 robot/perceptor.yaml。
+
+llm: deepseek
+
+# 車上（MIC-732）。錄 bag 透過 SSH 呼叫 ~/nooa_mapping/bagctl.py，它再用 docker exec -u admin 進 container。
+mic:
+  host: mic-732@172.17.16.49          # DHCP，IP 會變；也可以用 --host 或環境變數 AMR_HOST
+  container: isaac_ros_dev-aarch64-saetest3-container
+  remote_dir: ~/nooa_mapping
+
+bag:
+  name_prefix: ZED_nooa               # bag 名稱：<日期>_ZED_nooa_<時分秒>，放在 recordings/ 底下
+  # 照相機 session 現有的建圖流程（recordings/20261130_ZED_02b、amr_mapping config/zed_front_stereo.yaml）：
+  # 前方 ZED 的左右灰階校正影像 + camera_info + /tf_static，mcap。錄好用 recordings/run_zed_map_C.sh <名稱> 建圖。
+  topics:
+    - /zed_48131268/zed_node/left/gray/rect/image
+    - /zed_48131268/zed_node/left/gray/rect/camera_info
+    - /zed_48131268/zed_node/right/gray/rect/image
+    - /zed_48131268/zed_node/right/gray/rect/camera_info
+    - /tf_static
+  max_s: 600                          # 一次最多錄 10 分鐘（車上 timeout 會送 SIGINT）
+  max_gb: 60                          # 大小上限（車上 watchdog 會停）
+  reserve_gb: 100                     # 開始前：剩餘空間 >= max_gb + reserve_gb；錄製中低於 reserve_gb 就停
+  heartbeat_s: 5                      # Mac 每幾秒送一次心跳
+  heartbeat_timeout_s: 30             # 車上超過這麼久沒收到心跳就自己停止錄製
+  # HD1200 15 fps：1920x1200 mono8 = 2.3 MB/張 × 2 眼 × 15 Hz ≈ 69 MB/s（約 4 GB/分鐘）。
+  # 11-30 那次是 30 fps，338 s 錄了 40 GB（118 MB/s）。
+  expected_rate_mb_s: 69
+  min_rate_mb_s: 35                   # 低於這個就當作掉幀，不准移動
+  rate_warmup_s: 6
+  start_healthy_wait_s: 15
+  min_time_left_s: 20
+  min_gb_left: 2
+
+# 繞房間一圈的路線（robot/mapping/loop_planner.py）
+planner:
+  max_radius_m: 8.0                   # 從車子算起多遠以內算「這個房間」
+  clearances_m: [0.6, 0.35]           # Nav2 inscribed 以外再留的距離；每個值算一條候選路線
+  rays: 36
+  min_spacing_m: 0.8
+  max_spacing_m: 2.5
+  keep_turn_deg: 20
+  max_waypoints: 16
+  overlap_waypoints: 1                # 繞回起點後再多走幾個點（loop closure）
+  lethal_cost: 99
+  min_area_m2: 3.0
+  assumed_speed_mps: 0.25             # 估時間用
+  per_waypoint_s: 4.0
+
+agent:
+  max_steps: 6                        # 最多問模型幾次（一般一次就夠：選路線 + 走完自動結束）
+  max_invalid: 2
+  time_budget_s: 1200
+  decide_timeout_s: 150               # deepseek 一次決策實測可能超過 100 s
+  max_total_drive_m: 80
+  max_total_turn_deg: 1080
+  max_goals: 40
+  max_skipped_waypoints: 3
+  allowed_spin_deg: [-90, -45, 45, 90]
+  allowed_drive_m: [-0.3, 0.3, 0.6, 1.0]
+  log_dir: runs/mapping
+  image_dir: runs/mapping_images

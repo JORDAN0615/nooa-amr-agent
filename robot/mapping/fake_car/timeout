@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""假的 GNU timeout：timeout -s SIG -k KILL_AFTER DURATION CMD...；收到的 SIGINT/SIGTERM 轉給子程式，
+到時間送 SIG，再過 KILL_AFTER 送 SIGKILL。到時間結束回 124，否則回子程式的結束碼。"""
+import signal
+import subprocess
+import sys
+import time
+
+a = sys.argv[1:]
+sig, kill_after = signal.SIGTERM, None
+while a[0].startswith("-"):
+    if a[0] == "-s":
+        sig = getattr(signal, "SIG" + a[1].removeprefix("SIG"))
+        a = a[2:]
+    elif a[0] == "-k":
+        kill_after = float(a[1])
+        a = a[2:]
+    else:
+        a = a[1:]
+dur, cmd = float(a[0]), a[1:]
+p = subprocess.Popen(cmd)
+for s in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(s, lambda n, _f: p.send_signal(n))
+t_end = time.time() + dur
+timed_out = False
+while p.poll() is None:
+    if not timed_out and time.time() >= t_end:
+        timed_out = True
+        p.send_signal(sig)
+        t_kill = time.time() + (kill_after or 1e9)
+    if timed_out and time.time() >= t_kill:
+        p.kill()
+    time.sleep(0.05)
+sys.exit(124 if timed_out else p.returncode)
