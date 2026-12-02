@@ -149,8 +149,9 @@ if [[ $FAILED == 0 ]]; then printf '\n\033[32m全部正常\033[0m\n'; else print
 if [[ $UI == 1 ]]; then
   say "網頁 UI"
   cd "$(git rev-parse --show-toplevel)" || exit 1
-  if curl -s -m2 -o /dev/null http://127.0.0.1:8765/; then echo "  已經在跑：http://127.0.0.1:8765"
-  else nohup uv run python -m frontend.server --port 8765 > /tmp/nooa_ui.log 2>&1 &
-       sleep 8; echo "  已啟動：http://127.0.0.1:8765（log：/tmp/nooa_ui.log）"; fi
+  # 一律重開：車子重開機時，網頁的自動重連會留著關機前的座標資料，位置會亂跳（2026-12-02）
+  pkill -f "frontend.server" 2>/dev/null && sleep 2
+  nohup uv run python -m frontend.server --port 8765 > /tmp/nooa_ui.log 2>&1 &
+  sleep 8; echo "  已啟動：http://127.0.0.1:8765（log：/tmp/nooa_ui.log）"
 fi
 exit $FAILED
