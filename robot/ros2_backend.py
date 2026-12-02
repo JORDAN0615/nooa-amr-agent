@@ -67,11 +67,18 @@ class RosbridgeClient:
 
     async def connect(self, timeout: float = 5.0) -> None:
         try:
-            self._ws = await asyncio.wait_for(websockets.connect(self.url, max_size=None), timeout)
+            # ping_timeout 放寬：車上 rosbridge 被大張影像塞住時會晚回 pong（2026-12-01 20 s 就被斷線）
+            self._ws = await asyncio.wait_for(websockets.connect(self.url, max_size=None, ping_interval=20,
+                                                                 ping_timeout=60), timeout)
         except (OSError, asyncio.TimeoutError) as e:
             raise RobotError(f"Cannot reach rosbridge at {self.url} ({e!r}). "
                              "Is rosbridge_server running in the Perceptor container?") from e
         self._reader = asyncio.create_task(self._read_loop())
+
+    @property
+    def alive(self) -> bool:
+        """連線還在（讀取迴圈沒結束）。"""
+        return self._reader is not None and not self._reader.done()
 
     async def close(self) -> None:
         if self._reader:

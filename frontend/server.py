@@ -137,7 +137,16 @@ class App:
     async def robot_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
-            if not self.be or not self.hub.clients:
+            busy = self.turn is not None and not self.turn.done()
+            if self.be is not None and not self.be.ros.alive and not busy:     # agent 的連線斷了：重連
+                self.on_log("[ui] agent 的 rosbridge 連線斷了，重新連線…")
+                try:
+                    await self.connect_agent()
+                except Exception as e:
+                    self.on_log(f"[ui] 重新連線失敗（{e!r}），稍後再試")
+                    await asyncio.sleep(3.0)
+                continue
+            if not self.be or not self.agent or not self.hub.clients:
                 continue
             try:
                 st = self.agent.s.state()
@@ -149,8 +158,24 @@ class App:
     # ── 啟動 ──
     async def start(self, _app=None) -> None:
         from nooa.unifiedllm import get_llm_client
-        from robot.ros2_backend import Ros2Backend
         self.llm = get_llm_client("deepseek")
+        object_nav.OBSERVERS.append(self.on_dino)
+        asyncio.ensure_future(self.camera_loop())
+        asyncio.ensure_future(self.robot_loop())
+        asyncio.ensure_future(self.cam_link_loop())
+        try:
+            await self.connect_agent()
+        except Exception as e:                                     # 車子還沒好：robot_loop 會一直重試
+            self.on_log(f"[ui] 連不上車子（{e!r}），會自動重試")
+
+    async def connect_agent(self) -> None:
+        """agent 用的連線（控制車子、TF、狀態）。斷線時 robot_loop 會再呼叫一次。"""
+        from robot.ros2_backend import Ros2Backend
+        if self.be is not None:
+            try:
+                await self.be.__aexit__(None, None, None)
+            except Exception:
+                pass
         self.be = Ros2Backend(url=self.args.url)
         await self.be.__aenter__()
         await asyncio.sleep(0.3)
@@ -163,19 +188,39 @@ class App:
             await svc.start()
             policy = RelocalizationPolicy(rc)
         skills = RobotSkills(self.be, self.llm, svc, policy, dry_run=self.args.dry_run, log=self.on_log)
+        turns = self.agent.turns if self.agent else []          # 重連後記得前面說過的話
         self.agent = RobotAgent(skills, LlmPlanner(self.llm), self.be.cfg.get("operator"), log=self.on_log)
+        self.agent.turns = turns
         self.agent.on_event = self.on_agent_event
-        object_nav.OBSERVERS.append(self.on_dino)
-        thr = int(1000 / max(1, self.cfg.get("camera_fps", 6)))
-        for cam in self.cfg["cameras"]:
-            if cam.get("enabled"):
-                await self.be.ros.subscribe(cam["topic"], "sensor_msgs/msg/CompressedImage", throttle_ms=thr)
-                self.be.ros.on_message(cam["topic"], lambda m, c=cam["id"]: self.on_camera(c, m))
-        await self.be.ros.subscribe(self.cfg["yolo_topic"], "std_msgs/msg/String", throttle_ms=100)
-        self.be.ros.on_message(self.cfg["yolo_topic"], self.on_yolo)
-        asyncio.ensure_future(self.camera_loop())
-        asyncio.ensure_future(self.robot_loop())
         self.on_log(f"[ui] 連上 rosbridge，agent 就緒（dry-run={self.args.dry_run}）")
+
+    async def cam_link_loop(self) -> None:
+        """相機和 YOLO 框走另一條 rosbridge 連線：影像塞住時不會卡到控制車子的訊息（2026-12-02 同一條連線
+        被 1920x1200 影像塞住 9 s，agent 以為定位壞了、連線還被 keepalive 斷掉）。斷線就重連。"""
+        from robot.ros2_backend import RosbridgeClient
+        url = self.args.url or yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text())["rosbridge_url"]
+        thr = int(1000 / max(1, self.cfg.get("camera_fps", 4)))
+        while True:
+            ros = RosbridgeClient(url)
+            try:
+                await ros.connect()
+                for cam in self.cfg["cameras"]:
+                    if cam.get("enabled"):
+                        ros.on_message(cam["topic"], lambda m, c=cam["id"]: self.on_camera(c, m))
+                        await ros.subscribe(cam["topic"], "sensor_msgs/msg/CompressedImage", throttle_ms=thr)
+                ros.on_message(self.cfg["yolo_topic"], self.on_yolo)
+                await ros.subscribe(self.cfg["yolo_topic"], "std_msgs/msg/String", throttle_ms=150)
+                self.on_log("[ui] 相機連線就緒")
+                while ros.alive:
+                    await asyncio.sleep(1.0)
+                self.on_log("[ui] 相機連線斷了，重新連線…")
+            except Exception as e:
+                self.on_log(f"[ui] 相機連線失敗（{e!r}），3 秒後重試")
+            try:
+                await ros.close()
+            except Exception:
+                pass
+            await asyncio.sleep(3.0)
 
     async def stop(self, _app=None) -> None:
         if self.turn and not self.turn.done():
@@ -195,7 +240,8 @@ class App:
                        "final": r.final, "seconds": r.seconds, "steps": len(r.steps)})
         except Exception as e:
             self.on_log(f"[ui] 這句話執行失敗：{e!r}")
-            self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}"})
+            hint = "；跟車子的連線斷了，正在自動重連，請稍後再試一次" if not self.be.ros.alive else ""
+            self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}{hint}"})
 
     async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)

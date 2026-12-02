@@ -20,7 +20,8 @@ cameras:
     topic: /zed_46097869/zed_node/rgb/color/rect/image/compressed
     enabled: false
 
-camera_fps: 6            # 每顆相機送到瀏覽器的最高張數／秒（rosbridge 也照這個節流）
+camera_fps: 4            # 每顆相機送到瀏覽器的最高張數／秒（rosbridge 也照這個節流；車上 rosbridge 是 Python，
+                         # 1920x1200 影像太多會塞住，2026-12-02 從 6 降到 4）
 camera_max_width: 960    # 送到瀏覽器前縮到這個寬度（原圖 1920x1200）
 camera_jpeg_quality: 70
 
