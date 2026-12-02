@@ -7,7 +7,7 @@ from robot.skills import CATALOG, MOVING_TOOLS, SKILLS, skills_guide
 
 EXPECTED = {"navigation": ["go_to_place", "turn", "go_to_pose"], "objects": ["look_for", "go_to_object"],
             "vision": ["look"], "localization": ["where_am_i", "relocalize"],
-            "people": ["list_people", "follow_person"]}
+            "people": ["list_people", "find_person", "follow_person"]}
 
 got = {cls.name: [t.name for t in cls.tool_specs()] for cls in SKILLS}
 assert got == EXPECTED, got

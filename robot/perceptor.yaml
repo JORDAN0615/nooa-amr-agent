@@ -192,6 +192,8 @@ follow:
   cmd_topic: /follow_person/cmd         # std_msgs/String JSON：follow / keepalive / stop
   status_topic: /follow_person/status   # std_msgs/String JSON：state、reason、距離…
   people_topic: /follow_person/people   # std_msgs/String JSON：看到的人（編號、map 位置、距離、方向）
+  boxes_topic: /follow_person/boxes     # std_msgs/String JSON：每張 YOLO 結果的 2D 框（find_person 給 VLM 看、網頁畫框）
+  pick_timeout_s: 40        # find_person 請 VLM 確認／挑人最多等多久
   keepalive_s: 1.0          # 每幾秒送一次 keepalive（車上超過 3 s 沒收到就停）
   start_timeout_s: 3.0      # 送出 follow 後幾秒內要收到回應
   status_timeout_s: 3.0     # 跟隨中多久沒收到狀態就送 stop、回報錯誤

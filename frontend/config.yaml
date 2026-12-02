@@ -29,5 +29,5 @@ camera_jpeg_quality: 70
 
 yolo_topic: /follow_person/boxes    # 車上 person_follower 發的 YOLO 2D 框（JSON）
 yolo_tools: [list_people, follow_person]     # 用到這些 tool 時畫 YOLO 框
-dino_tools: [look_for, go_to_object]         # 用到這些 tool 時顯示 DINO 分析的畫面和框
+dino_tools: [look_for, go_to_object, find_person]         # 用到這些 tool 時顯示 DINO 分析的畫面和框
 overlay_hold_s: 3        # tool 結束後框再留幾秒才回到一般畫面

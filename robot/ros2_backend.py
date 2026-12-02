@@ -1070,6 +1070,20 @@ class Ros2Backend:
                                  "robot (person_follower + yolo_ros) is not running. Ask a person to start it.")
         return json.loads(msg["data"])
 
+    async def yolo_boxes(self, timeout: float = 2.0) -> dict:
+        """車上 YOLO 最新一張的 2D 框：{"stamp", "width", "height", "boxes": [{"id", "label", "score", "x1".."y2", "dist_m"}]}。"""
+        f = self.cfg["follow"]
+        topic = f.get("boxes_topic", "/follow_person/boxes")
+        await self.ros.subscribe(topic, "std_msgs/msg/String")
+        msg = self.ros.latest(topic, max_age_s=1.0)
+        if msg is None:
+            try:
+                msg = await self.ros.wait_message(topic, timeout)
+            except asyncio.TimeoutError:
+                raise RobotError(f"No {topic} message in {timeout:.0f} s: person_follower on the robot is not "
+                                 "publishing YOLO boxes (old version, or not running).")
+        return json.loads(msg["data"])
+
     async def follow_person(self, person_id: int, max_s: float | None = None, standoff_m: float | None = None,
                             on_status=None) -> dict:
         """跟著 person_id 走，直到車上說結束（跟丟、時間到、被要求停…），回傳最後的狀態。

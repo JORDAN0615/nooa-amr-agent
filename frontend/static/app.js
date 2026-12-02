@@ -191,7 +191,7 @@ function addDinoThumb(m) {
     cv.width = w; cv.height = h; const g = cv.getContext("2d"); g.drawImage(img, 0, 0, w, h);
     drawDino(g, { x: 0, y: 0, w, h }, m, m.width || img.width, m.height || img.height, 1.2);
   };
-  img.src = m.image; cv.title = "DINO 偵測（點了放大原圖）"; cv.onclick = () => zoom(m.image);
+  img.src = m.image; cv.title = (m.source === "vlm_person" ? "VLM 選人" : "DINO 偵測") + "（點了放大原圖）"; cv.onclick = () => zoom(m.image);
   const th = el("div", "thumbs"); th.appendChild(cv);
   const running = [...S.steps.values()].reverse().find(s => s.classList.contains("running"));
   if (running) running.pendingDino = th; else timeline().appendChild(th);
@@ -268,13 +268,14 @@ function frame() {
     if (frozen) {
       const sw = S.dino.width || 1920, sh = S.dino.height || 1200;
       drawDino(g, fitRect(W, H, sw, sh), S.dino, sw, sh, 2.2);
-      want.push(["dino", S.dino.error ? "DINO・沒找到" : "DINO・" + S.dino.target]);
+      const nm = S.dino.source === "vlm_person" ? "VLM 選人" : "DINO";
+      want.push(["dino", S.dino.error ? nm + "・沒找到" : nm + "・" + S.dino.target]);
     } else {
       if (c.conf.enabled && !c.nosig.classList.contains("hidden") === false) want.push(["live", "LIVE"]);
       if (c.conf.yolo && yoloOn && S.yolo && now - S.yolo.t < 1.5) {
         drawYolo(g, fitRect(W, H, c.src_w, c.src_h), c.src_w, c.src_h, S.yolo, 2); want.push(["yolo", "YOLO"]);
       }
-      if (pip) want.push(["dino", "DINO"]);
+      if (pip) want.push(["dino", S.dino.source === "vlm_person" ? "VLM 選人" : "DINO"]);
     }
     const badges = $(".badges", c.root), key = want.map(w => w.join(":")).join("|");
     if (badges.dataset.key !== key) { badges.dataset.key = key; badges.innerHTML = ""; for (const [k, t] of want) badges.appendChild(el("span", "badge " + k, t)); }
