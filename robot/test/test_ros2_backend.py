@@ -89,6 +89,27 @@ async def main():
                 await expect_error(nav, "CANCELED")
                 fake.speed = 5.0
 
+            async def estop():
+                fake.speed = 0.5
+                nav = asyncio.create_task(be.navigate("workbench"))
+                await asyncio.sleep(0.6)
+                n0 = len(fake.received)
+                t0 = time.monotonic()
+                out = await be.estop(hold_s=0.5)
+                assert time.monotonic() - t0 < 2.5, out
+                await expect_error(nav, "CANCELED")
+                got = fake.received[n0:]
+                zeros = [m for t, m in got if t == "/cmd_vel" and m["linear"]["x"] == 0 and m["angular"]["z"] == 0]
+                assert len(zeros) >= 5, len(zeros)                                    # 連發零速度
+                assert any(t == "/follow_person/cmd" and '"stop"' in m["data"] for t, m in got)   # 跟隨也停
+                assert "cancelled /navigate_to_pose" in out, out
+                await expect_error(be.navigate("workbench"), "Emergency stop is engaged")   # 鎖住
+                await expect_error(be.spin(30), "Emergency stop is engaged")
+                be.estop_release()
+                fake.speed = 5.0
+                be._failures.clear()            # 前面兩次取消都算失敗次數
+                await be.navigate("workbench")                                        # 解除後照常
+
             async def tf_pose():
                 # 只看 odom→base_link 會錯；組上 map→odom 後要等於真實 map 位置
                 await asyncio.sleep(0.3)     # 等上一項（中途取消）後的 TF 更新
@@ -197,6 +218,7 @@ async def main():
                              ("Nav2 ABORTED 轉成清楚的錯誤", aborted),
                              ("同一目標失敗 2 次後拒絕再送", retry_limit),
                              ("中途取消", cancel_mid_way),
+                             ("緊急停止：零速度、跟隨停、取消目標、鎖住直到解除", estop),
                              ("TF 組出的 map 位置 = 真實位置（不是 odom）", tf_pose),
                              ("TF 斷掉時拒絕導航", tf_lost),
                              ("定位 reason=jump 時不出發、不送目標", health_jump),

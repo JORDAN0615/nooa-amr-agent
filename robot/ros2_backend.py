@@ -317,6 +317,7 @@ class Ros2Backend:
         self.ros = RosbridgeClient(url or cfg["rosbridge_url"])
         self.cuvslam = False
         self.nvblox = False
+        self.estopped = False    # 緊急停止鎖住：所有會動車的指令都拒絕，直到有人在 UI 解除
         self.holding = None      # 沒有手臂，永遠是 None
         self.arm = None
         self.log: list[str] = []
@@ -768,6 +769,8 @@ class Ros2Backend:
                              "stop and ask a person to re-localize the robot.")
 
     async def _go(self, x: float, y: float, yaw_deg: float, label: str) -> None:
+        if self.estopped:
+            raise RobotError("Emergency stop is engaged. Do not drive; a person must release it in the UI.")
         if not self.cuvslam:
             raise RobotError("Localization not confirmed. Check cuVSLAM before navigating.")
         if not self.nvblox:
@@ -886,6 +889,8 @@ class Ros2Backend:
     async def spin(self, angle_deg: float) -> None:
         """原地轉 angle_deg 度（正值向左／逆時針）。走 Nav2 的 /spin：它會用 local costmap
         和車身做碰撞檢查，會撞就中止。不自己發 /cmd_vel。"""
+        if self.estopped:
+            raise RobotError("Emergency stop is engaged. Do not drive; a person must release it in the UI.")
         sc = self.cfg.get("relocalization", {}).get("scan", {})
         lim = sc.get("max_abs_deg", 90)
         if abs(angle_deg) > lim:
@@ -1121,6 +1126,8 @@ class Ros2Backend:
         """跟著 person_id 走，直到車上說結束（跟丟、時間到、被要求停…），回傳最後的狀態。
         中途被取消（操作員說停、Ctrl-C）→ 送 stop 再往上丟。跟隨中定位不健康、車上沒回應 → 送 stop、丟 RobotError。"""
         from robot.follow_core import TERMINAL
+        if self.estopped:
+            raise RobotError("Emergency stop is engaged. Do not drive; a person must release it in the UI.")
         if not self.cuvslam:
             raise RobotError("Localization not confirmed. Check cuVSLAM before following.")
         if not self.nvblox:
@@ -1183,6 +1190,53 @@ class Ros2Backend:
             raise
         finally:
             self.ros.unstream(f["status_topic"], q)
+
+    async def estop(self, hold_s: float = 1.5) -> list[str]:
+        """緊急停止（網頁 UI 的 E-STOP）：鎖住不准再動，同時
+        1. 連發零速度到 /cmd_vel（20 Hz，hold_s 秒），蓋過還在路上的速度指令；
+        2. 叫車上跟隨節點停；3. 取消所有 Nav2 目標（導航、跟隨的行為樹、原地轉、直走、後退）。
+        每一步各自有逾時，一步失敗不影響其他步。回傳做了／失敗的項目。
+        這是軟體急停（經 WiFi／rosbridge）；車上實體急停按鈕才是最後一道。"""
+        self.estopped = True
+        out: list[str] = []
+        zero = {"linear": {"x": 0.0, "y": 0.0, "z": 0.0}, "angular": {"x": 0.0, "y": 0.0, "z": 0.0}}
+        cmd_vel = self.t.get("cmd_vel", "/cmd_vel")
+
+        async def hold_zero():
+            end = time.monotonic() + hold_s
+            while time.monotonic() < end:
+                await self.ros.publish(cmd_vel, "geometry_msgs/msg/Twist", zero)
+                await asyncio.sleep(0.05)
+            return f"zero {cmd_vel} for {hold_s:.1f} s"
+
+        async def follower_stop():
+            f = self.cfg["follow"]
+            await self.ros.publish(f["cmd_topic"], "std_msgs/msg/String",
+                                   {"data": json.dumps({"cmd": "stop", "req": "estop"})})
+            return "follower stop sent"
+
+        async def cancel(action: str):
+            await self.ros.call_service(f"{action}/_action/cancel_goal", "action_msgs/srv/CancelGoal",
+                                        {"goal_info": {"goal_id": {"uuid": [0] * 16}, "stamp": {"sec": 0, "nanosec": 0}}})
+            return f"cancelled {action}"
+
+        actions = ["/navigate_to_pose", self.t["spin_action"], self.t.get("drive_on_heading_action"),
+                   self.t.get("backup_action")]
+        jobs = [hold_zero(), follower_stop()] + [cancel(a) for a in actions if a]
+        res = await asyncio.gather(*(asyncio.wait_for(j, hold_s + 2.0) for j in jobs), return_exceptions=True)
+        for r in res:
+            if isinstance(r, str):
+                out.append(r)
+            elif "service not found" in str(r) or "does not exist" in str(r):
+                out.append(f"skipped ({r})")          # 這個 action 沒在跑：沒有東西要取消
+            else:
+                out.append(f"FAILED {type(r).__name__}: {r}")
+        self.log.append("ESTOP: " + "; ".join(out))
+        return out
+
+    def estop_release(self) -> None:
+        self.estopped = False
+        self.log.append("ESTOP released")
 
     async def cancel(self) -> None:
         """Cancel every active Nav2 goal (zero goal_id + zero stamp = cancel all)."""

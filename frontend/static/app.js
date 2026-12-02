@@ -41,6 +41,7 @@ function handle(m) {
     case "busy": return addSys(m.text);
     case "log": return onLog(m);
     case "robot": return onRobot(m);
+    case "estop": return onEstop(m);
   }
 }
 
@@ -197,7 +198,16 @@ function addDinoThumb(m) {
   if (running) running.pendingDino = th; else timeline().appendChild(th);
 }
 function onLog(m) { if (!$("#show-log").checked) return; const tl = timeline(); tl.appendChild(el("div", "logline", m.text)); scroll(tl); }
+function onEstop(m) {
+  $("#estop-banner").classList.toggle("hidden", !m.on);
+  document.body.classList.toggle("estopped", !!m.on);
+  $("#estop-detail").textContent = m.on ? (m.text || "") : "";
+  addSys(m.text);
+}
 function onRobot(m) {
+  if (m.estop != null && m.estop !== document.body.classList.contains("estopped")) {
+    $("#estop-banner").classList.toggle("hidden", !m.estop); document.body.classList.toggle("estopped", m.estop);
+  }
   if (m.x != null) setStat("#pose", `${m.x}, ${m.y} · ${m.yaw_deg}°${m.place ? " · " + m.place : ""}`);
   if (m.localization != null) setStat("#loc", "定位 " + m.localization, m.localization_ok ? "ok" : "bad");
   if (m.busy !== S.busy) setBusy(!!m.busy);
@@ -294,6 +304,12 @@ $("#composer").addEventListener("submit", (e) => {
   send({ type: "prompt", text: t }); $("#prompt").value = "";
 });
 $("#stop").addEventListener("click", () => send({ type: "stop" }));
+// E-STOP：任何時候都能按（不管 agent 有沒有在跑）；Esc 也可以
+$("#estop").addEventListener("click", () => send({ type: "estop" }));
+$("#estop-release").addEventListener("click", () => { if (confirm("確定車子周圍安全、要解除緊急停止？")) send({ type: "estop_release" }); });
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !document.querySelector(".zoom")) { e.preventDefault(); send({ type: "estop" }); }   // 放大照片時 Esc 是關照片
+});
 for (const t of ["前面有什麼？不要動", "前面看到幾個人？不要動", "紙箱離你多遠？不要動", "你現在在哪裡？", "走到紙箱前面", "跟著我 1 分鐘"]) {
   const c = el("button", "chip", t); c.type = "button"; c.onclick = () => { $("#prompt").value = t; $("#prompt").focus(); }; $("#chips").appendChild(c);
 }

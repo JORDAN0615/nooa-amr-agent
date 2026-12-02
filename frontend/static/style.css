@@ -254,6 +254,23 @@ button, label.switch, .chip, .thumbs > * { cursor: pointer; }
 
 /* ── 窄螢幕（放最後，才不會被上面的規則蓋掉）──────────── */
 /* 中等寬度：還是兩欄（左相機、右對話＋執行過程，都從最上面排），右欄窄一點 */
+/* ── E-STOP ── */
+.estop { height: 40px; padding: 0 16px; border-radius: 10px; border: 2px solid #b91c1c; background: #dc2626; color: #fff;
+  font: 700 14px/1 var(--font, inherit); letter-spacing: .08em; display: inline-flex; align-items: center; gap: 8px;
+  cursor: pointer; box-shadow: 0 0 0 3px rgba(220, 38, 38, .25); transition: background .15s, box-shadow .15s; }
+.estop svg { width: 16px; height: 16px; fill: currentColor; }
+.estop:hover { background: #b91c1c; box-shadow: 0 0 0 5px rgba(220, 38, 38, .35); }
+.estop:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+body.estopped .estop { animation: estop-pulse 1.2s infinite; }
+@keyframes estop-pulse { 50% { box-shadow: 0 0 0 8px rgba(220, 38, 38, .15); } }
+.estop-banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-radius: 12px;
+  background: #dc2626; color: #fff; font-weight: 600; }
+.estop-banner.hidden { display: none; }
+.estop-banner svg { width: 20px; height: 20px; fill: currentColor; flex: none; }
+.estop-banner .d { font-weight: 400; opacity: .9; font-size: 13px; flex: 1; min-width: 160px; }
+.estop-banner .btn { background: #fff; color: #b91c1c; height: 36px; font-weight: 700; }
+@media (prefers-reduced-motion: reduce) { body.estopped .estop { animation: none; } }
+
 @media (max-width: 1100px) { .layout { grid-template-columns: minmax(0, 1.25fr) minmax(320px, 1fr); gap: 12px; padding: 12px 16px 16px; }
   .left { gap: 12px; } .brand-sub { display: none; } .side-row .video { height: 128px; } .legend { display: none; } }
 /* 很窄才單欄：主相機 → 對話 → 執行過程 → 側邊相機（對話不要被兩格側邊相機擋在下面） */

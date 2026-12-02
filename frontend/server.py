@@ -62,6 +62,7 @@ class App:
         self.cfg = yaml.safe_load((HERE / "config.yaml").read_text())
         self.hub = Hub()
         self.be = self.llm = self.agent = None
+        self.estopped = False          # 緊急停止鎖住（重連後也要保持）
         self.turn: asyncio.Task | None = None
         self.frames: dict[str, dict] = {}            # 相機 id → 最新一張（JPEG bytes、時間）
         self.sent_at: dict[str, float] = {}
@@ -165,7 +166,53 @@ class App:
             except Exception as e:
                 st = {"error": repr(e)}
             self.push({"type": "robot", "t": time.time(), "busy": self.turn is not None and not self.turn.done(),
-                       "dry_run": self.args.dry_run, **st}, keep=False)
+                       "dry_run": self.args.dry_run, "estop": self.estopped, **st}, keep=False)
+
+    async def estop(self) -> None:
+        """E-STOP：先鎖住、中斷 agent，再叫車停（零速度、跟隨停、取消所有 Nav2 目標）。
+        agent 的連線卡住時另開一條新連線送。"""
+        self.estopped = True
+        self.push({"type": "estop", "t": time.time(), "on": True, "text": "緊急停止：送出停車指令…"})
+        if self.agent is not None and self.turn is not None and not self.turn.done():
+            self.agent.request_stop()
+        out = None
+        if self.be is not None and self.be.ros.alive:
+            try:
+                out = await asyncio.wait_for(self.be.estop(), 4.0)
+            except Exception as e:
+                self.on_log(f"[ui] E-STOP 經 agent 連線失敗（{e!r}），改用新連線")
+        if out is None:
+            from robot.ros2_backend import Ros2Backend
+            be = Ros2Backend(url=self.args.url)
+            try:
+                await asyncio.wait_for(be.__aenter__(), 4.0)
+                out = await asyncio.wait_for(be.estop(), 4.0)
+            except Exception as e:
+                out = [f"FAILED: {e!r}"]
+            finally:
+                try:
+                    await be.__aexit__(None, None, None)
+                except Exception:
+                    pass
+        if self.be is not None:
+            self.be.estopped = True
+        if self.turn is not None and not self.turn.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self.turn), 5.0)
+            except Exception:
+                self.turn.cancel()
+        failed = [o for o in out if o.startswith("FAILED")]
+        self.on_log("[ui] E-STOP：" + "；".join(out))
+        self.push({"type": "estop", "t": time.time(), "on": True,
+                   "text": ("已送出：零速度、停止跟隨、取消所有導航目標" if not failed else
+                            f"有 {len(failed)} 項沒送成功（詳見 log）。請用遙控器或車上的急停按鈕確認車子停了")})
+
+    def estop_release(self) -> None:
+        self.estopped = False
+        if self.be is not None:
+            self.be.estop_release()
+        self.on_log("[ui] E-STOP 解除")
+        self.push({"type": "estop", "t": time.time(), "on": False, "text": "緊急停止已解除"})
 
     async def _vslam_up(self) -> bool:
         try:
@@ -197,6 +244,7 @@ class App:
                 pass
         self.be = Ros2Backend(url=self.args.url)
         await self.be.__aenter__()
+        self.be.estopped = self.estopped
         await asyncio.sleep(0.3)
         perception = True
         try:                    # Perceptor 沒開（例如停掉在錄 bag）時照樣連上：看、找人、問答都能用，只有導航和定位會拒絕
@@ -284,6 +332,12 @@ class App:
             except ValueError:
                 continue
             busy = self.turn is not None and not self.turn.done()
+            if d.get("type") == "estop":
+                asyncio.ensure_future(self.estop())
+                continue
+            if d.get("type") == "estop_release":
+                self.estop_release()
+                continue
             if d.get("type") == "stop" or (d.get("type") == "prompt" and busy and is_stop(d.get("text", ""))):
                 if busy:
                     self.agent.request_stop()
@@ -291,6 +345,8 @@ class App:
             elif d.get("type") == "prompt" and d.get("text", "").strip():
                 if busy:
                     await self.hub.send(ws, {"type": "busy", "text": "還在執行上一句；要中斷請按「停」"})
+                elif self.estopped:
+                    await self.hub.send(ws, {"type": "busy", "text": "緊急停止中；要先按「解除急停」才能下指令"})
                 elif self.agent is None:
                     await self.hub.send(ws, {"type": "busy", "text": "還沒連上車子"})
                 else:
