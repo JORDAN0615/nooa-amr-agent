@@ -70,9 +70,9 @@ def unit():
     c = FollowController()
     c.start(0.0, "r", 1, P(1, 5, 0, 0.0), R)
     t = c.step(0.1, R, P(1, 5, 0, 0.1))
-    assert t.state == "following" and abs(t.goal.x - 4.0) < 1e-9, t       # 預設停在人後方 1 m
-    assert c.step(0.2, R, P(1, 0.9, 0, 0.2)).state == "holding"             # 1 m 內：原地等、面向他
-    print("  ✅ 預設跟在人後方 1 m（距離用腳那塊的深度）；1 m 內原地等")
+    assert t.state == "following" and abs(t.goal.x - 4.08) < 1e-9, t      # 預設：中心到人 0.92 m（車頭 0.5 m）
+    assert c.step(0.2, R, P(1, 0.85, 0, 0.2)).state == "holding"            # 0.92 m 內：原地等、面向他
+    print("  ✅ 預設跟在人後方：車頭離人 0.5 m（中心 0.92 m）；比這近就原地等")
     R = (0.0, 0.0, 0.0)
     c = FollowController(K)
     assert c.start(0.0, "r", 2, P(1, 3, 0, 0.0), R).state == "not_found"
@@ -174,13 +174,13 @@ async def main():
             assert "person 1: 2.0 m away, straight ahead" in out and "person 2" in out and "left" in out, out
             print(f"  ✅ list_people：{out}")
 
-            # 2. 跟著 1 號走 3 s，然後他不見了 → lost；車子跟上、停在他後方約 1 m
+            # 2. 跟著 1 號走 3 s，然後他不見了 → lost；車子跟上、停在他後方約 0.92 m（車頭 0.5 m）
             fake.people = {1: (2.0, 0.0)}
             follow = asyncio.create_task(sk.follow_person(1))
             await walk(fake, 1, 0.5, 3.0)
             px = fake.people[1][0]
             d = math.dist((fake.x, fake.y), fake.people[1])
-            assert 0.9 < d < 1.4 and fake.x > 1.5, (fake.x, d)
+            assert 0.8 < d < 1.3 and fake.x > 1.5, (fake.x, d)
             fake.people = {}
             out = await asyncio.wait_for(follow, 8)
             assert "ended: lost" in out and f"({px:.2f}, 0.00)" in out, out

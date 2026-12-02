@@ -26,10 +26,9 @@ import math
 from dataclasses import dataclass, field
 
 DEFAULTS = {
-    "standoff_m": 1.0,            # 停在人後方多遠（沿著「車子→人」的連線）。2026-12-01 Jordan 改成 1 m：
-                                  # 人的距離改用腳那塊的 ZED 深度（legs_point），近到只看得到腳也算得出來；
-                                  # 編號換了由 _reacquire 接回
-    "min_dist_m": 0.8,            # 比這個近就不前進
+    "standoff_m": 0.92,           # 車子「中心」到人的距離。車頭在中心前方 0.42 m，所以車頭離人 0.5 m
+                                  # （2026-12-02 Jordan：貼近一點跟，測轉角）。距離用腳那塊的 ZED 深度（legs_point）
+    "min_dist_m": 0.7,            # 比這個近（車頭約 0.28 m）就不前進，只原地轉向面對人
     "searching_after_s": 0.6,     # 超過這麼久沒有新偵測才算 searching（只是狀態顯示，不影響目標）
     "lost_timeout_s": 3.0,        # 開始跟的時候：目標多久沒看到就不算「在畫面裡」
     "search_timeout_s": 10.0,     # 跟隨中目標不見，最多找多久（開到最後位置、接新編號）才算跟丟
