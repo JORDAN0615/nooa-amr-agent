@@ -91,6 +91,10 @@ localization_health:
           spin_rate_rad_s: 0.25, settle_s: 1.0}   # 輪子轉得比這快時（和之後 settle_s 秒）map->odom 不算：
                                                    # guard 沒對齊時間，快轉時 map->odom 會假轉十幾度（2026-12-02 實車）
   max_age_s: 3.0
+  # 沒開 guard 時（不加 --wheel-odom，map→odom→base_link 全由 cuVSLAM 發；2026-12-02 二樓測純 VO 定位）：
+  #   vslam = 改看 cuVSLAM 在追蹤（vo_state=1）＋ TF 夠新＋ cuVGL 沒亂動；沒有 guard 的跳動／傾斜／漂移檢查
+  #   拿掉這行 = 沒有 guard 就算不健康（不出發）
+  without_guard: vslam
   # cuVGL 背景搜尋（2026-11-26 查 visual_global_localization_node.cpp）：
   #   topic 和 service 觸發都只會把 trigger_localization_ 設成 true，只有配對成功才設回 false，沒有停止的方法。
   #   cuVSLAM 定位失敗時也會自己再觸發（"Requesting another localization hint"）。

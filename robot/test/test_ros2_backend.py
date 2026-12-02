@@ -125,7 +125,13 @@ async def main():
             async def health_stale():
                 fake.health_alive = False
                 await asyncio.sleep(3.3)
-                await expect_error(be.navigate("dock"), "no /planar_map_odom/status")
+                mode = be.health_cfg.pop("without_guard", None)
+                await expect_error(be.navigate("dock"), "no /planar_map_odom/status")   # 嚴格：沒 guard 就不出發
+                be.health_cfg["without_guard"] = "vslam"                                 # 二樓純 VO：改看 cuVSLAM
+                h = be.localization_health()
+                assert h["ok"] and h["why"] == "ok (cuVSLAM only, no guard)", h
+                if mode is None:
+                    be.health_cfg.pop("without_guard")
                 fake.health_alive = True
                 await asyncio.sleep(0.3)
 

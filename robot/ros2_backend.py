@@ -666,6 +666,8 @@ class Ros2Backend:
         if not hc.get("enabled", True):
             return {"ok": True, "why": "health check disabled"}
         msg = self.ros.latest(hc["topic"], max_age_s=hc["max_age_s"])
+        if msg is None and hc.get("without_guard") == "vslam":
+            return self._vslam_only_health(hc)
         if msg is None:
             return {"ok": False, "why": f"no {hc['topic']} message in the last {hc['max_age_s']} s"}
         f = parse_status(msg.get("data", ""))
@@ -695,6 +697,14 @@ class Ros2Backend:
             if dm > dcfg["max_m"] or dy > dcfg["max_deg"]:
                 problems.append(f"map->odom moved {dm:.2f} m / {dy:.0f}° in {dcfg['window_s']:.0f} s "
                                 "(SLAM and wheels disagree)")
+        problems += self._vgl_problems()
+        f["ok"] = not problems
+        f["why"] = (", ".join(problems) if problems
+                    else f"{reason} ({f['transient_s']} s, waiting)" if "transient_s" in f else "ok")
+        return f
+
+    def _vgl_problems(self) -> list[str]:
+        problems = []
         if self.vgl_guard.get("enabled"):
             if self.vgl_searching() and not self._vgl_expected:
                 problems.append("cuVGL is still searching in the background (a match would move SLAM "
@@ -703,10 +713,32 @@ class Ros2Backend:
                 age = time.monotonic() - self._vgl_unexpected[0]
                 problems.append(f"cuVGL published a pose nobody here asked for {age:.0f} s ago "
                                 "(SLAM may have been moved without any check)")
-        f["ok"] = not problems
-        f["why"] = (", ".join(problems) if problems
-                    else f"{reason} ({f['transient_s']} s, waiting)" if "transient_s" in f else "ok")
-        return f
+        return problems
+
+    def _vslam_only_health(self, hc: dict) -> dict:
+        """沒開 guard（不用 --wheel-odom，map→odom→base_link 全由 cuVSLAM 發）時的健康判定（2026-12-02 二樓）：
+        cuVSLAM 在追蹤（vo_state == 1）、TF map→base_link 夠新、cuVGL 沒在背景亂動。
+        沒有 guard 的跳動／傾斜／輪速比對，SLAM 跳掉時這裡擋不住，只看得到追蹤狀態。"""
+        problems = []
+        st = self.ros.latest(self.t["vslam_status"], max_age_s=hc["max_age_s"])
+        if st is None:
+            problems.append(f"no {self.t['vslam_status']} message in the last {hc['max_age_s']} s (cuVSLAM not running)")
+        elif st.get("vo_state") != 1:
+            problems.append(f"cuVSLAM not tracking (vo_state={st.get('vo_state')})")
+        if self._pose() is None:
+            problems.append(f"no fresh map->base_link TF ({self.pose_error()})")
+        busy = self.cuvslam_localizing_s()          # vo_state=1 只代表 VO 在追，不代表已經對上地圖
+        last = next((e for e in reversed(self._loc_events) if e["end"] is not None), None)
+        if busy is not None:
+            problems.append(f"cuVSLAM is still localizing on the map ({busy:.0f} s)")
+        elif last is not None and not last["ok"]:
+            problems.append("cuVSLAM's last map localization failed")
+        if (self._vgl_unexpected is not None and last is not None and last["ok"]
+                and last["end"] >= self._vgl_unexpected[0]):
+            self._vgl_unexpected = None   # 沒有 guard 時 cuVGL→cuVSLAM 就是正常的開機定位；cuVSLAM 說對上了就不算異常
+        problems += self._vgl_problems()
+        return {"source": "vslam", "ok": not problems,
+                "why": ", ".join(problems) if problems else "ok (cuVSLAM only, no guard)"}
 
     async def wait_localization_settled(self, timeout: float | None = None) -> dict:
         """出發前：短暫狀態（settling）就等它恢復；超過寬限或其他不健康狀態就丟 RobotError。"""
