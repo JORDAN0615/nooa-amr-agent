@@ -14,6 +14,7 @@
 #   4. DINO 偵測服務（nooa-detector container，離線）
 #   5. YOLO（只做 2D＋編號）、person_follower（跟隨、YOLO 框 topic）、ui_video_node（網頁縮圖）
 #   6. 檢查：ZED、cuVSLAM 定位、守門程式、Nav2、rosbridge、DINO、YOLO、跟隨、縮圖、底盤 /odom
+# pgrep 用 '[p]attern'：不然會比對到 ssh 送過去的這行指令本身，全部誤判成「已經在跑」（2026-12-02）。
 # 不會碰：movensys / Nucleus container、hf-dl-superv、相機和 Perceptor 的設定檔。不用 sudo。
 set -uo pipefail
 
@@ -36,7 +37,7 @@ bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; FAILED=$((FAILED + 1)); }
 FAILED=0
 r() { ssh -o ConnectTimeout=6 -o ServerAliveInterval=10 "$HOST" "$@"; }
 # 在 nooa-follow container 裡跑 ros2（uid 1000：FastDDS 共享記憶體才收得到資料）
-ros() { r "docker exec -u 1000:1001 -e HOME=/tmp nooa-follow bash -c 'source /opt/ros/humble/setup.bash; $1' 2>&1 | grep -v RTPS"; }
+ros() { r "docker exec -u 1000:1001 -e HOME=/tmp nooa-follow bash -c 'source /opt/ros/humble/setup.bash; source /work/ws/install/setup.bash; $1' 2>&1 | grep -v RTPS"; }
 
 say "1. 等車子連得上"
 for i in $(seq 1 60); do
@@ -47,7 +48,7 @@ done
 
 if [[ $MODE == start ]]; then
   say "2. Perceptor + Nav2"
-  if r "pgrep -f 'perceptor.launch.py' >/dev/null && pgrep -f 'nav2_bt_navigator/bt_navigator' >/dev/null"; then
+  if r "pgrep -f '[p]erceptor.launch.py' >/dev/null && pgrep -f '[n]av2_bt_navigator/bt_navigator' >/dev/null"; then
     ok "已經在跑，跳過（要重開請自己跑相機 session 的腳本）"
   else
     out=$(r "bash ~/workspaces/isaac_ros-dev/src/amr_perceptor_bringup/scripts/start_amr_perceptor_nav_zed.sh --wheel-odom" 2>&1)
@@ -74,7 +75,7 @@ if [[ $MODE == start ]]; then
   fi
 
   say "3. rosbridge"
-  if r "pgrep -f 'rosbridge_server/rosbridge_websocket' >/dev/null"; then
+  if r "pgrep -f '[r]osbridge_server/rosbridge_websocket' >/dev/null"; then
     ok "已經在跑"
   else
     r "docker exec -d -u admin -e ROS_DOMAIN_ID=99 $ISAAC bash -c 'source /opt/ros/humble/setup.bash && ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090 > /tmp/rosbridge.log 2>&1'"
@@ -83,7 +84,7 @@ if [[ $MODE == start ]]; then
 
   say "4. DINO 偵測服務（nooa-detector）"
   r "docker start nooa-detector >/dev/null"
-  if r "docker exec nooa-detector pgrep -f detect_server.py >/dev/null"; then
+  if r "docker exec nooa-detector pgrep -f '[d]etect_server.py' >/dev/null"; then
     ok "已經在跑"
   else
     r "docker exec -d nooa-detector bash -c 'HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 MODEL=IDEA-Research/grounding-dino-tiny PORT=8095 python3 detect_server.py > /work/detect_server.log 2>&1'"
@@ -92,12 +93,12 @@ if [[ $MODE == start ]]; then
 
   say "5. YOLO、跟隨節點、網頁縮圖（nooa-follow）"
   r "docker start nooa-follow >/dev/null"
-  if r "docker exec nooa-follow pgrep -f 'install/yolo_ros/lib' >/dev/null"; then ok "YOLO 已經在跑"
+  if r "docker exec nooa-follow pgrep -f '[i]nstall/yolo_ros/lib' >/dev/null"; then ok "YOLO 已經在跑"
   else r "~/nooa_follow/start_yolo.sh zed" | sed 's/^/    /'; fi
   F='source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /work'
-  if r "docker exec nooa-follow pgrep -f person_follower_node.py >/dev/null"; then ok "person_follower 已經在跑"
+  if r "docker exec nooa-follow pgrep -f '[p]erson_follower_node.py' >/dev/null"; then ok "person_follower 已經在跑"
   else r "docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c '$F && python3 person_follower_node.py > /tmp/follower.log 2>&1'"; ok "person_follower 已啟動"; fi
-  if r "docker exec nooa-follow pgrep -f ui_video_node.py >/dev/null"; then ok "ui_video_node 已經在跑"
+  if r "docker exec nooa-follow pgrep -f '[u]i_video_node.py' >/dev/null"; then ok "ui_video_node 已經在跑"
   else r "docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c '$F && python3 ui_video_node.py > /tmp/ui_video.log 2>&1'"; ok "ui_video_node 已啟動"; fi
   echo "    等 30 秒讓 YOLO、DINO 載入模型…"; sleep 30
 fi
@@ -110,12 +111,29 @@ check_hz() {  # topic 名稱 最低 Hz
 }
 check_hz "前方 ZED 灰階（cuVSLAM 用）" /zed_48131268/zed_node/left/gray/rect/image 5
 check_hz "前方 ZED 深度（nvblox 用）" /zed_48131268/zed_node/depth/depth_registered 5
-check_hz "cuVSLAM 狀態" /visual_slam/status 5
-st=$(ros "timeout 5 ros2 topic echo --once --full-length /planar_map_odom/status std_msgs/msg/String 2>/dev/null | head -1")
-if echo "$st" | grep -q "localized=True" && echo "$st" | grep -q "reason=ok"; then ok "定位守門程式：localized=True、reason=ok"
-else bad "定位守門程式：$(echo "$st" | grep -oE 'localized=[A-Za-z]+|reason=[a-z_]+' | tr '\n' ' ')"; fi
-if r "docker exec -u admin $ISAAC bash -lc 'source /opt/ros/humble/setup.bash; export ROS_DOMAIN_ID=99; timeout 8 ros2 lifecycle get /bt_navigator 2>/dev/null' | grep -q active"; then ok "Nav2：active"
-else bad "Nav2 沒在 active"; fi
+# cuVSLAM、定位、Nav2：用 agent 自己的連線方式（rosbridge）查。ros2 CLI 在車上常卡在 daemon（!rclpy.ok()），
+# Isaac 的訊息型別在 nooa-follow 裡也沒有定義（2026-12-02 兩次誤判成 ✗）
+probe=$(cd "$(git rev-parse --show-toplevel)" && PYTHONPATH=. uv run python - "${HOST#*@}" <<'PY' 2>&1 | grep '^RES '
+import asyncio, sys
+from robot.ros2_backend import Ros2Backend
+async def m():
+    async with Ros2Backend(url=f"ws://{sys.argv[1]}:9090") as be:
+        await asyncio.sleep(3)
+        st = be.ros.latest("/visual_slam/status", 5)
+        print("RES slam", "ok" if st else "none")
+        h = be.localization_health(); p = be._pose()
+        print("RES loc", "ok" if h.get("ok") else "bad", h.get("why"), "|", None if not p else f"({p['x']:.2f}, {p['y']:.2f}, {p['yaw']:.0f}°)")
+        ok, why = await be.plan_ok(p["x"] + 0.3, p["y"], p["yaw"]) if p else (False, "no pose")
+        print("RES nav", "ok" if ok else "bad", why)
+try:
+    asyncio.run(m())
+except Exception as e:
+    print("RES err", repr(e)[:200])
+PY
+)
+grep -q "^RES slam ok" <<<"$probe" && ok "cuVSLAM：有在發狀態" || bad "cuVSLAM：沒有狀態（$(grep '^RES' <<<"$probe" | head -1)）"
+l=$(grep '^RES loc' <<<"$probe"); [[ "$l" == "RES loc ok"* ]] && ok "定位：${l#RES loc ok }" || bad "定位：${l#RES loc }"
+n=$(grep '^RES nav' <<<"$probe"); [[ "$n" == "RES nav ok"* ]] && ok "Nav2：算得出路（${n#RES nav ok }）" || bad "Nav2：${n#RES nav }"
 check_hz "底盤里程 /odom（下位機）" /odom 10
 nc -z -w3 "${HOST#*@}" 9090 && ok "rosbridge：9090 連得上" || bad "rosbridge：9090 連不上"
 h=$(r "curl -s -m4 http://127.0.0.1:8095/health"); echo "$h" | grep -q '"ok": true' && ok "DINO 偵測服務：$h" || bad "DINO 偵測服務沒回應（剛啟動要等約 30 秒）"
