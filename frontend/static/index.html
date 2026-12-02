@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=6">
+  <link rel="stylesheet" href="/static/style.css?v=8">
 </head>
 <body>
   <!-- 圖示（Lucide 風格，24×24、stroke） -->
@@ -37,27 +37,29 @@
     </defs>
   </svg>
 
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo"><svg><use href="#i-bot"/></svg></span>
-      <div>
-        <div class="brand-title">NOOA AMR Console</div>
-        <div class="brand-sub">MIC-732 · Isaac Perceptor · ZED X</div>
-      </div>
-    </div>
-    <div class="status">
-      <div class="theme-switch" role="group" aria-label="配色">
-        <button type="button" class="t-graphite" data-theme="graphite" title="石墨金" aria-label="石墨金配色"></button>
-        <button type="button" class="t-ivory" data-theme="ivory" title="米白金" aria-label="米白金配色"></button>
-      </div>
-      <span class="stat hidden" id="dry"><svg><use href="#i-shield"/></svg>DRY-RUN<small>不動車</small></span>
-      <span class="stat" id="conn"><i class="dot"></i><svg><use href="#i-link"/></svg><span class="v">連線中</span></span>
-      <span class="stat" id="loc"><i class="dot"></i><svg><use href="#i-loc"/></svg><span class="v">定位 —</span></span>
-      <span class="stat mono" id="pose"><svg><use href="#i-pin"/></svg><span class="v">—</span></span>
-    </div>
-  </header>
+
 
   <main class="layout">
+    <div class="left">
+      <header class="topbar">
+        <div class="brand">
+          <span class="logo"><svg><use href="#i-bot"/></svg></span>
+          <div>
+            <div class="brand-title">NOOA AMR Console</div>
+            <div class="brand-sub">MIC-732 · Isaac Perceptor · ZED X</div>
+          </div>
+        </div>
+        <div class="status">
+          <div class="theme-switch" role="group" aria-label="配色">
+            <button type="button" class="t-graphite" data-theme="graphite" title="石墨金" aria-label="石墨金配色"></button>
+            <button type="button" class="t-ivory" data-theme="ivory" title="米白金" aria-label="米白金配色"></button>
+          </div>
+          <span class="stat hidden" id="dry"><svg><use href="#i-shield"/></svg>DRY-RUN<small>不動車</small></span>
+          <span class="stat" id="conn"><i class="dot"></i><svg><use href="#i-link"/></svg><span class="v">連線中</span></span>
+          <span class="stat" id="loc"><i class="dot"></i><svg><use href="#i-loc"/></svg><span class="v">定位 —</span></span>
+          <span class="stat mono" id="pose"><svg><use href="#i-pin"/></svg><span class="v">—</span></span>
+        </div>
+      </header>
     <section class="cams" aria-label="相機">
       <article class="cam main" id="cam-front">
         <div class="video">
@@ -81,6 +83,7 @@
       </article>
       <div class="side-row" id="side-row"></div>
     </section>
+    </div>
 
     <section class="right">
       <article class="panel chat" aria-label="對話">
