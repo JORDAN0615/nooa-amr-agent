@@ -147,6 +147,17 @@ class App:
                     self.on_log(f"[ui] 重新連線失敗（{e!r}），稍後再試")
                     await asyncio.sleep(3.0)
                 continue
+            if (self.be is not None and not self.be.cuvslam and not busy
+                    and time.monotonic() - getattr(self, "_perc_check", 0) > 10):
+                self._perc_check = time.monotonic()       # 連上時 Perceptor 沒開：每 10 s 看一次，開了就重連（啟用導航／定位）
+                if self.be.ros.latest(self.be.t["vslam_status"], max_age_s=2.0) is not None or \
+                        await self._vslam_up():
+                    self.on_log("[ui] Perceptor 開了，重新連線啟用導航／定位…")
+                    try:
+                        await self.connect_agent()
+                    except Exception as e:
+                        self.on_log(f"[ui] 重新連線失敗（{e!r}），稍後再試")
+                    continue
             if not self.be or not self.agent or not self.hub.clients:
                 continue
             try:
@@ -155,6 +166,13 @@ class App:
                 st = {"error": repr(e)}
             self.push({"type": "robot", "t": time.time(), "busy": self.turn is not None and not self.turn.done(),
                        "dry_run": self.args.dry_run, **st}, keep=False)
+
+    async def _vslam_up(self) -> bool:
+        try:
+            await self.be.ros.wait_message(self.be.t["vslam_status"], timeout=1.0)
+            return True
+        except Exception:
+            return False
 
     # ── 啟動 ──
     async def start(self, _app=None) -> None:
