@@ -276,9 +276,11 @@ class App:
 
 
 def _shrink(raw: bytes, maxw: int, q: int, PILImage):
-    im = PILImage.open(io.BytesIO(raw))
-    im.load()
+    im = PILImage.open(io.BytesIO(raw))                      # 只讀標頭，還沒解碼
     sw, sh = im.size
+    if sw <= maxw:                                           # 車上已經縮好（ui_video_node）：原樣轉送
+        return raw, sw, sh, sw, sh
+    im.load()
     if sw > maxw:
         im = im.resize((maxw, round(sh * maxw / sw)))
     buf = io.BytesIO()

@@ -106,3 +106,10 @@ ros2 launch yolo_bringup yolov8.launch.py model:=/work/nooa_follow/yolov8n.engin
 PYTHONPATH=/work/nooa_follow python3 /work/nooa_follow/person_follower_node.py \
   --ros-args -p behavior_tree:=/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v3.xml
 ```
+
+## 網頁 UI 縮圖節點（ui_video_node.py，2026-12-02）
+
+ZED 原圖每張 0.7 MB 經 rosbridge 轉會塞爆它（跑了 22 小時漲到 20 GB 記憶體，相機 0.1 fps、agent 連線被拖斷）。
+這個節點在車上把 `/zed_48131268/zed_node/rgb/color/rect/image/compressed` 縮成 960 寬 JPEG，發 `/nooa_ui/front/compressed`
+（約 50～80 KB、最多 10 fps、沒人看就不做事），網頁改讀它：0.1 → 約 6 fps（ZED 本身約 8 fps，車上負載高）。
+約 22% CPU。啟動指令在檔案開頭；deploy.sh 會一起更新、重開。車子重開後要手動啟動（跟 yolo_ros、person_follower 一樣）。

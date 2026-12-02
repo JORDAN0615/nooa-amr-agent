@@ -7,7 +7,7 @@
 #   git tag -l 'demo-*'                          # 有哪些 demo 版
 #
 # 會放的檔案：follow_core.py、person_follower_node.py、follow_person_v*.xml（那個版本的行為樹，Nav2 讀的也放一份）、
-# start_yolo.sh、patch_detect_3d_legs.py。只重開 person_follower；YOLO 不重開（start_yolo.sh 或 patch 變了才要，
+# start_yolo.sh、patch_detect_3d_legs.py、ui_video_node.py（網頁 UI 縮圖，也會重開）。只重開 person_follower；YOLO 不重開（start_yolo.sh 或 patch 變了才要，
 # 腳本會提醒）。會讓車上的跟隨邏輯換版本，要 Jordan 同意。車子不會動（沒有在跟隨時才放）。
 set -Eeuo pipefail
 
@@ -22,8 +22,8 @@ BT=$(git ls-tree --name-only "$REF" car/nooa_follow/ | grep -E 'follow_person(_v
 [[ -n "$BT" ]] || { echo "$REF 裡沒有行為樹 follow_person*.xml" >&2; exit 2; }
 BTN=$(basename "$BT")                     # 檔名有版本號：bt_navigator 依檔名快取，舊版用舊檔名
 for f in robot/follow_core.py car/nooa_follow/person_follower_node.py "$BT" \
-         car/nooa_follow/start_yolo.sh car/nooa_follow/patch_detect_3d_legs.py; do
-  git show "$REF:$f" > "$TMP/$(basename "$f")"
+         car/nooa_follow/start_yolo.sh car/nooa_follow/patch_detect_3d_legs.py car/nooa_follow/ui_video_node.py; do
+  git show "$REF:$f" > "$TMP/$(basename "$f")" 2>/dev/null || rm -f "$TMP/$(basename "$f")"   # 舊版沒有 ui_video_node
 done
 chmod +x "$TMP/start_yolo.sh"
 
@@ -40,6 +40,11 @@ done
 
 scp -q "$TMP"/{follow_core.py,person_follower_node.py,"$BTN",start_yolo.sh,patch_detect_3d_legs.py} \
   "$HOST:nooa_follow/"
+if [[ -f "$TMP/ui_video_node.py" ]]; then                   # 網頁 UI 的縮圖節點：一起更新、重開
+  scp -q "$TMP/ui_video_node.py" "$HOST:nooa_follow/"
+  ssh "$HOST" 'docker exec nooa-follow pkill -INT -f ui_video_node.py || true; sleep 1
+    docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c "source /opt/ros/humble/setup.bash && cd /work && python3 ui_video_node.py > /tmp/ui_video.log 2>&1"'
+fi
 scp -q "$TMP/$BTN" "$HOST:workspaces/isaac_ros-dev/nooa_follow_bt/$BTN"
 ssh "$HOST" 'docker exec nooa-follow pkill -INT -f person_follower_node.py || true; sleep 2
   docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c "source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /work && python3 person_follower_node.py > /tmp/follower.log 2>&1"

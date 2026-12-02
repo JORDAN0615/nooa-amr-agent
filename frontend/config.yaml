@@ -8,7 +8,9 @@
 cameras:
   - id: front
     name: 前方 ZED X（48131268）
-    topic: /zed_48131268/zed_node/rgb/color/rect/image/compressed
+    # 車上 ui_video_node 縮好的小圖（960 寬、約 50 KB）；原圖 /zed_48131268/zed_node/rgb/color/rect/image/compressed
+    # 每張 0.7 MB，經 rosbridge 會塞爆它（car/nooa_follow/ui_video_node.py）
+    topic: /nooa_ui/front/compressed
     enabled: true
     yolo: true
   - id: side_a
@@ -20,8 +22,8 @@ cameras:
     topic: /zed_46097869/zed_node/rgb/color/rect/image/compressed
     enabled: false
 
-camera_fps: 4            # 每顆相機送到瀏覽器的最高張數／秒（rosbridge 也照這個節流；車上 rosbridge 是 Python，
-                         # 1920x1200 影像太多會塞住，2026-12-02 從 6 降到 4）
+camera_fps: 10           # 每顆相機送到瀏覽器的最高張數／秒（rosbridge 也照這個節流）。前方相機用車上縮好的小圖，
+                         # 可以到 10；側邊相機若直接用原圖（0.7 MB／張），要調低
 camera_max_width: 960    # 送到瀏覽器前縮到這個寬度（原圖 1920x1200）
 camera_jpeg_quality: 70
 
