@@ -97,8 +97,13 @@ class RobotSkills:
     def state(self) -> dict:
         loc = self.be.localization()
         h = self.be.localization_health()
+        why = h.get("why")
+        if not h.get("ok") and getattr(self.be, "cuvslam", True) is False and not self.dry_run:
+            why = ("Perceptor (cuVSLAM / Nav2) is not running on the robot: driving, following and re-localization "
+                   "are unavailable until a person restarts it; do not call relocalize. look, find_person, "
+                   "list_people and questions still work.")                  # 例如停掉在錄 bag（2026-12-02）
         return {"x": loc["x"], "y": loc["y"], "yaw_deg": loc["yaw_deg"], "place": loc["place"],
-                "localization_ok": h.get("ok"), "localization": h.get("why")}
+                "localization_ok": h.get("ok"), "localization": why}
 
     async def recover(self, problem: str):
         """交給修復 agent（recovery_agent.agentic_recover）。回傳 RelocResult；不能修就丟 RobotError。"""

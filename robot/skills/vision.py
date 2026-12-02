@@ -43,5 +43,6 @@ class Vision(RobotSkill):
             raise RobotError(f"the camera photo could not be read ({e}); try look again") from e
         self.ctx.pending_images.append(p)
         st = self.ctx.state()
-        return (f"photo taken with the front camera at ({st['x']:.2f}, {st['y']:.2f}), facing {st['yaw_deg']:.0f}°; "
-                f"it is attached to your next step ({p.name})")
+        where = (f" at ({st['x']:.2f}, {st['y']:.2f}), facing {st['yaw_deg']:.0f}°" if st.get("x") is not None
+                 else " (robot position unknown: localization is not running)")   # Perceptor 停掉時也能看
+        return f"photo taken with the front camera{where}; it is attached to your next step ({p.name})"

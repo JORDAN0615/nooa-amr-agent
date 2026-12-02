@@ -30,6 +30,7 @@ os.environ.setdefault("DEEPSEEK_KEY", "not-needed")
 
 from robot import object_nav                                       # noqa: E402
 from robot.agent import LlmPlanner, RobotAgent, is_stop               # noqa: E402
+from robot.backend import RobotError                                  # noqa: E402
 from robot.localization import LocalizationService, RelocalizationPolicy   # noqa: E402
 from robot.skills import RobotSkills                                  # noqa: E402
 
@@ -179,11 +180,16 @@ class App:
         self.be = Ros2Backend(url=self.args.url)
         await self.be.__aenter__()
         await asyncio.sleep(0.3)
-        await self.be.start_cuvslam()
-        await self.be.start_nvblox()
+        perception = True
+        try:                    # Perceptor 沒開（例如停掉在錄 bag）時照樣連上：看、找人、問答都能用，只有導航和定位會拒絕
+            await self.be.start_cuvslam()
+            await self.be.start_nvblox()
+        except RobotError as e:
+            perception = False
+            self.on_log(f"[ui] 感知沒在跑，導航／定位先不能用，其他能力照常：{e}")
         svc = policy = None
         rc = self.be.cfg.get("relocalization", {})
-        if rc.get("enabled") and not self.args.dry_run:
+        if perception and rc.get("enabled") and not self.args.dry_run:
             svc = LocalizationService(self.be)
             await svc.start()
             policy = RelocalizationPolicy(rc)
