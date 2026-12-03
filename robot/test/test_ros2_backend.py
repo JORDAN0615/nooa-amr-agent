@@ -58,8 +58,29 @@ def unit_missed_localization_result():
     print("  ✅ 漏收一則定位結果也不會卡在「定位中」")
 
 
+def unit_tf_gap_and_grace():
+    """2026-12-03：導航中 odom->base_link 晚到 1.5 s 就被當成定位壞掉停車。短暫空檔要有寬限，也要分得出出在哪。"""
+    from robot.ros2_backend import TfBuffer
+    tb = TfBuffer()
+    def tf(stamp):
+        return {"transforms": [{"header": {"frame_id": "odom", "stamp": {"sec": int(stamp), "nanosec": int(stamp % 1 * 1e9)}},
+                                "child_frame_id": "base_link",
+                                "transform": {"translation": {"x": 0, "y": 0, "z": 0},
+                                              "rotation": {"x": 0, "y": 0, "z": 0, "w": 1}}}]}
+    t0 = time.monotonic()
+    tb.update(tf(100.0))
+    tb._links["base_link"] = tb._links["base_link"][:4] + (t0 - 1.5,)    # 假裝上一則 1.5 s 前到
+    tb.update(tf(100.1))                                                # 車上時間戳只差 0.1 s → 路上卡住
+    assert tb.gaps[-1]["where"] == "network/rosbridge", tb.gaps
+    tb._links["base_link"] = tb._links["base_link"][:4] + (time.monotonic() - 1.5,)
+    tb.update(tf(101.5))                                                # 時間戳也跳 1.4 s → 車上晚發
+    assert tb.gaps[-1]["where"] == "robot (published late)", tb.gaps
+    print("  ✅ TF 空檔分得出是車上晚發還是 rosbridge／WiFi 卡住")
+
+
 async def main():
     unit_missed_localization_result()
+    unit_tf_gap_and_grace()
     fake, server, task = await serve(PORT)
     try:
         async with Ros2Backend(url=URL) as be:
@@ -162,6 +183,29 @@ async def main():
                 fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
                 await asyncio.sleep(0.3)
 
+            async def tf_grace():
+                # 純 cuVSLAM 模式：TF 停 1.5 s 不算壞；停超過 1 s 太舊 + 2.5 s 寬限才算，而且訊息說是資料延遲
+                fake.health_alive = False                      # 沒有 guard
+                mode = be.health_cfg.get("without_guard"); be.health_cfg["without_guard"] = "vslam"
+                await asyncio.sleep(3.3)
+                assert be.localization_health()["ok"], be.localization_health()
+                fake.tf_alive = False
+                await asyncio.sleep(2.5)                       # 太舊 1.5 s，寬限內
+                h = be.localization_health(); assert h["ok"], h
+                await asyncio.sleep(2.5)                       # 太舊 4 s，超過寬限
+                h = be.localization_health()
+                assert not h["ok"] and "position not updated" in h["why"] and not h["other_problems"], h
+                fake.tf_alive = True
+                await asyncio.sleep(0.5)
+                h = be.localization_health(); assert h["ok"], h
+                assert be.tf.gaps and be.tf.gaps[-1]["arrive_gap_s"] > 4, be.tf.gaps[-1:]
+                if mode is None:
+                    be.health_cfg.pop("without_guard")
+                else:
+                    be.health_cfg["without_guard"] = mode
+                fake.health_alive = True
+                await asyncio.sleep(0.5)
+
             async def health_stale():
                 fake.health_alive = False
                 await asyncio.sleep(3.3)
@@ -240,6 +284,7 @@ async def main():
                              ("緊急停止：零速度、跟隨停、取消目標、鎖住直到解除", estop),
                              ("TF 組出的 map 位置 = 真實位置（不是 odom）", tf_pose),
                              ("TF 斷掉時拒絕導航", tf_lost),
+                             ("純 cuVSLAM：TF 短暫晚到有寬限，太久才算（而且說是資料延遲）", tf_grace),
                              ("定位 reason=jump 時不出發、不送目標", health_jump),
                              ("定位傾斜 23° 時不出發", health_tilt),
                              ("定位狀態訊息斷掉時不出發", health_stale),

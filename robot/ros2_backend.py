@@ -206,14 +206,29 @@ class TfBuffer:
     兩段都在 /tf 上約 20 Hz。這裡只處理平面（x, y, yaw），planar_map_odom 已經把 z / roll / pitch 固定為 0。
     """
 
+    GAP_LOG_S = 0.5          # 到達間隔超過這麼久就記下來（車上晚發還是路上卡住）
+
     def __init__(self):
         self._links: dict[str, tuple[str, float, float, float, float]] = {}   # child -> (parent, x, y, yaw_rad, t)
+        self._stamp: dict[str, float] = {}       # child -> 上一則的 header.stamp（車上時間）
+        self.gaps: list[dict] = []               # 最近的 TF 空檔（2026-12-03：導航中 odom->base_link 1.5 s 沒到）
 
     def update(self, msg: dict, static: bool = False) -> None:
         now = float("inf") if static else time.monotonic()   # /tf_static 永遠不算過期
         for tf in msg.get("transforms", []):
             t, r = tf["transform"]["translation"], tf["transform"]["rotation"]
             child = tf["child_frame_id"].lstrip("/")
+            st = tf["header"].get("stamp", {})
+            stamp = st.get("sec", 0) + st.get("nanosec", 0) * 1e-9
+            prev = self._links.get(child)
+            if not static and prev is not None and prev[4] != float("inf") and now - prev[4] > self.GAP_LOG_S:
+                # 到達間隔 vs 車上時間戳間隔：時間戳也斷了 = 車上晚發（cuVSLAM／輪速）；時間戳連續 = rosbridge／WiFi 卡住
+                sgap = stamp - self._stamp.get(child, stamp)
+                self.gaps.append({"t": time.time(), "link": f"{prev[0]}->{child}", "arrive_gap_s": round(now - prev[4], 2),
+                                  "stamp_gap_s": round(sgap, 2),
+                                  "where": "robot (published late)" if sgap > 0.6 * (now - prev[4]) else "network/rosbridge"})
+                del self.gaps[:-100]
+            self._stamp[child] = stamp
             self._links[child] = (tf["header"]["frame_id"].lstrip("/"), t["x"], t["y"],
                                   math.radians(quaternion_to_yaw(r)), now)
 
@@ -317,6 +332,7 @@ class Ros2Backend:
         self.ros = RosbridgeClient(url or cfg["rosbridge_url"])
         self.cuvslam = False
         self.nvblox = False
+        self._tf_stale_since: float | None = None   # TF 開始太舊的時間（短暫空檔有寬限）
         self.estopped = False    # 緊急停止鎖住：所有會動車的指令都拒絕，直到有人在 UI 解除
         self.holding = None      # 沒有手臂，永遠是 None
         self.arm = None
@@ -520,6 +536,14 @@ class Ros2Backend:
             return None
         return {"x": x, "y": y, "yaw": math.degrees(math.atan2(math.sin(yaw), math.cos(yaw)))}
 
+    def tf_gap_hint(self) -> str:
+        """最近一次 TF 空檔出在哪（給錯誤訊息用）。"""
+        g = self.tf.gaps[-1] if self.tf.gaps else None
+        if g is None or time.time() - g["t"] > 60:
+            return "no recent TF gap recorded"
+        return (f"last gap {g['link']} {g['arrive_gap_s']} s, car timestamps jumped {g['stamp_gap_s']} s "
+                f"→ {g['where']}")
+
     def pose_error(self) -> str | None:
         """位置拿不到時的原因（給錯誤訊息用）。"""
         try:
@@ -568,7 +592,18 @@ class Ros2Backend:
 
     # ── TF 取樣：累積偏移與最後健康錨點 ─────────────────────────────
     def _on_tf(self, msg: dict) -> None:
+        n = len(self.tf.gaps)
         self.tf.update(msg)
+        if len(self.tf.gaps) != n:                      # 有新的 TF 空檔：記到檔案，之後可以統計是車上還是網路
+            g = self.tf.gaps[-1]
+            self.log.append(f"TF gap {g['link']} {g['arrive_gap_s']} s ({g['where']})")
+            try:
+                d = Path("runs")
+                d.mkdir(parents=True, exist_ok=True)
+                with open(d / "tf_gaps.jsonl", "a") as fh:
+                    fh.write(json.dumps(g) + "\n")
+            except OSError:
+                pass
         now = time.monotonic()
         if now - self._last_sample < 0.1:               # 10 Hz 取樣就夠
             return
@@ -732,7 +767,14 @@ class Ros2Backend:
         elif st.get("vo_state") != 1:
             problems.append(f"cuVSLAM not tracking (vo_state={st.get('vo_state')})")
         if self._pose() is None:
-            problems.append(f"no fresh map->base_link TF ({self.pose_error()})")
+            # 短暫空檔（車上忙、WiFi）不算定位壞：連續超過 tf_grace_s 才算。Nav2 在車上用自己的 TF，不受影響。
+            self._tf_stale_since = self._tf_stale_since or time.monotonic()
+            lag = time.monotonic() - self._tf_stale_since
+            if lag > hc.get("tf_grace_s", 2.5):
+                problems.append(f"robot position not updated for {lag + self.tf_cfg['max_age_s']:.1f} s "
+                                f"(position data delayed or stopped: {self.pose_error()}; {self.tf_gap_hint()})")
+        else:
+            self._tf_stale_since = None
         busy = self.cuvslam_localizing_s()          # vo_state=1 只代表 VO 在追，不代表已經對上地圖
         last = next((e for e in reversed(self._loc_events) if e["end"] is not None), None)
         if busy is not None:
@@ -743,7 +785,8 @@ class Ros2Backend:
                 and last["end"] >= self._vgl_unexpected[0]):
             self._vgl_unexpected = None   # 沒有 guard 時 cuVGL→cuVSLAM 就是正常的開機定位；cuVSLAM 說對上了就不算異常
         problems += self._vgl_problems()
-        return {"source": "vslam", "ok": not problems,
+        other = [x for x in problems if not x.startswith("robot position not updated")]
+        return {"source": "vslam", "ok": not problems, "other_problems": bool(other),
                 "why": ", ".join(problems) if problems else "ok (cuVSLAM only, no guard)"}
 
     async def wait_localization_settled(self, timeout: float | None = None) -> dict:
@@ -855,6 +898,10 @@ class Ros2Backend:
                 if not h["ok"]:                       # 行進中定位壞掉：立刻停車
                     await self.cancel()
                     self.log.append(f"nav {label}: stopped, localization {h['why']}")
+                    if "position not updated" in h["why"] and not h.get("other_problems"):
+                        raise RobotError(f"Stopped on the way to {label}: the robot's position stopped arriving "
+                                         f"({h['why']}). This is a data delay, not a wrong localization; goal "
+                                         "cancelled for safety. Trying again is fine; no re-localization needed.")
                     raise RobotError(f"Stopped on the way to {label}: localization became unhealthy "
                                      f"({h['why']}). Goal cancelled; ask a person to re-localize.")
                 try:

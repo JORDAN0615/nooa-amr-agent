@@ -97,6 +97,9 @@ localization_health:
   #   vslam = 改看 cuVSLAM 在追蹤（vo_state=1）＋ TF 夠新＋ cuVGL 沒亂動；沒有 guard 的跳動／傾斜／漂移檢查
   #   拿掉這行 = 沒有 guard 就算不健康（不出發）
   without_guard: vslam
+  # 純 cuVSLAM 模式下，車子位置（TF）太舊要連續超過這麼久才算不健康（2026-12-03：導航中 TF 晚到 1.5 s 就被停車，
+  # 其實定位沒壞）。TF 空檔記在 runs/tf_gaps.jsonl（車上晚發 vs rosbridge／WiFi 卡住）。
+  tf_grace_s: 2.5
   # cuVGL 背景搜尋（2026-11-26 查 visual_global_localization_node.cpp）：
   #   topic 和 service 觸發都只會把 trigger_localization_ 設成 true，只有配對成功才設回 false，沒有停止的方法。
   #   cuVSLAM 定位失敗時也會自己再觸發（"Requesting another localization hint"）。
