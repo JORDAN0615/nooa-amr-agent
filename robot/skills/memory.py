@@ -15,6 +15,7 @@ from nooa import Image
 
 from robot.backend import RobotError
 from robot.memory import MemoryStore, Obs, SceneDescriber, SceneReport, side_by_side
+from robot.model_call import model_call
 from robot.skills.base import RobotSkill, tool
 
 MAX_LINES = 200          # recall 一次最多列幾筆（三天巡檢約 3 站 × 4 面 × 8 次 × 3 天 = 288）
@@ -58,7 +59,7 @@ class Memory(RobotSkill):
             return await fake(image, place, heading, before)
         if self.ctx.llm is None:
             raise RobotError("no vision model connected")
-        return await asyncio.wait_for(SceneDescriber(llm=self.ctx.llm).describe(
+        return await model_call(SceneDescriber(llm=self.ctx.llm).describe(
             Image.from_file(str(image)), place, heading, before), self.cfg.get("describe_timeout_s", 90))
 
     async def observe(self, source: str, note: str = "", run_id: int | None = None,

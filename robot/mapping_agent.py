@@ -41,6 +41,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from robot.backend import RobotError
+from robot.model_call import model_call
 from robot.mapping.bag import BagCtlError, BagRecorder, DryBagCtl, SshBagCtl
 from robot.mapping.loop_planner import LoopCandidate, plan_loops, render
 
@@ -461,7 +462,7 @@ async def run_mapping(backend, recorder: BagRecorder, cfg: dict, decider, task: 
             try:
                 decisions += 1
                 t0 = time.monotonic()
-                a = await asyncio.wait_for(decider.decide(obs, images), ac["decide_timeout_s"])
+                a = await model_call(decider.decide(obs, images), ac["decide_timeout_s"])
                 log(f"[map] 模型想了 {time.monotonic() - t0:.0f} s")
             except asyncio.CancelledError:
                 raise

@@ -45,6 +45,7 @@ from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
+from robot.model_call import model_call
 from robot.parking import choose_parking
 from robot.geometry import (CameraIntrinsics, CameraMount, Pose2D, base_pose_to_map, base_to_map,
                             optical_to_base, pixel_to_optical, robust_depth, standoff_goal)
@@ -188,8 +189,8 @@ class DetectorLocator:
             info = [{"number": i, "label": c["label"], "score": c["score"], "distance_m": c["distance_m"],
                      "height_m": c["height_m"], "position_in_photo": _side(c["box"], im.width)}
                     for i, c in enumerate(cands, 1)]
-            p = await asyncio.wait_for(CandidatePicker(llm=self.llm).pick(Image.from_file(str(drawn)), request, info),
-                                       timeout)
+            p = await model_call(CandidatePicker(llm=self.llm).pick(Image.from_file(str(drawn)), request, info),
+                                 timeout)
         except Exception as e:
             self.last["pick"] = f"picker failed ({e!r}); using the highest score"
             return 0
@@ -435,8 +436,8 @@ async def go_to_object(backend, locator, target: str, go: bool = True, log=print
             t = Target(found=True, bbox=list(fix.bbox), reason=fix.reason)
         else:                                             # 只用 VLM 框
             try:
-                t = await asyncio.wait_for(locator.locate(cap["color_path"], target, c["width"], c["height"]),
-                                           cfg["locate_timeout_s"])
+                t = await model_call(locator.locate(cap["color_path"], target, c["width"], c["height"]),
+                                     cfg["locate_timeout_s"])
             except asyncio.TimeoutError as e:
                 raise RobotError(f"The model did not answer within {cfg['locate_timeout_s']} s.") from e
             log(f"[object] 模型：found={t.found} bbox={t.bbox}（{t.reason}）")

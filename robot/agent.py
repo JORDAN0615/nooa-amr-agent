@@ -43,6 +43,7 @@ from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
+from robot.model_call import model_call
 from robot.paths import project_path
 from robot.localization import LocalizationService, RelocalizationPolicy
 from robot.skills import CATALOG, MOVING_TOOLS, RobotSkills, Turn, pose_source, skills_guide  # noqa: F401
@@ -252,7 +253,7 @@ class RobotAgent:
             try:
                 ask = self.planner.next_action(obs, rules, images=images) if images else \
                     self.planner.next_action(obs, rules)
-                a = await asyncio.wait_for(ask, c["decide_timeout_s"])
+                a = await model_call(ask, c["decide_timeout_s"])      # 逾時或被停：請求真的斷掉，不佔 DeepSeek
             except Exception as e:                       # 模型掛掉：停下來，不猜使用者的意思
                 status, message = "stopped", (
                     f"the planner model did not decide within {c['decide_timeout_s']} s; nothing more was done. "

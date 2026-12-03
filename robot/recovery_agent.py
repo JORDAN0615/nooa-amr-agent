@@ -23,7 +23,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from pathlib import Path
@@ -35,6 +34,7 @@ from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
+from robot.model_call import model_call
 from robot.localization import (Gate, Pose, RelocResult, VglResult, _dead, _vgl_pair, _wheel_yaw_deg,
                                 _wrap)
 from robot.scan import FixedScan
@@ -470,7 +470,7 @@ async def agentic_recover(backend, svc, policy, decider, log=print, problem: str
             try:
                 img = await backend.snapshot(Path(ac["image_dir"]) / f"{time.strftime('%Y%m%d_%H%M%S')}_step{i}.jpg")
                 # deepseek 格式錯會自動重試；實測一次決策可能拖到 170 s，所以每次決策限時，逾時就改用固定流程
-                a = await asyncio.wait_for(decider.decide(obs, img), ac.get("decide_timeout_s", 40))
+                a = await model_call(decider.decide(obs, img), ac.get("decide_timeout_s", 40))
             except Exception as e:                        # 沒畫面或模型掛掉：不能卡住
                 log(f"[agent] 模型無法決定（{e!r}），改用固定流程")
                 a = RecoveryAction(skill="scan_fixed" if not s.fixed_used else "ask_human",

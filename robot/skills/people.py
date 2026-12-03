@@ -2,7 +2,6 @@
 （car/nooa_follow 的 person_follower + yolo_ros），這裡只送指令、收狀態（Ros2Backend.people / follow_person）。"""
 from __future__ import annotations
 
-import asyncio
 import time
 from pathlib import Path
 from typing import Annotated
@@ -14,6 +13,7 @@ from nooa.strategies import PredictStrategy
 
 from robot import object_nav
 from robot.backend import RobotError
+from robot.model_call import model_call
 from robot.skills.base import RobotSkill, Turn, tool
 
 
@@ -141,7 +141,7 @@ class People(RobotSkill):
             return PersonPick(real_ids=ids, chosen_id=ids[0] if len(ids) == 1 and not description else None,
                               reason="no vision model; detector boxes taken as people")
         try:
-            return await asyncio.wait_for(PersonPicker(llm=self.ctx.llm).pick(
+            return await model_call(PersonPicker(llm=self.ctx.llm).pick(
                 Image.from_file(str(drawn)), description, info), self.be.cfg["follow"].get("pick_timeout_s", 40))
         except Exception as e:
             ids = [c["number"] for c in info]
