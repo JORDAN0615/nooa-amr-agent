@@ -50,6 +50,10 @@ if [[ $MODE == start ]]; then
   say "2. Perceptor + Nav2"
   if r "pgrep -f '[p]erceptor.launch.py' >/dev/null && pgrep -f '[n]av2_bt_navigator/bt_navigator' >/dev/null"; then
     ok "已經在跑，跳過（要重開請自己跑相機 session 的腳本）"
+  elif r "pgrep -f '[p]erceptor.launch.py' >/dev/null"; then
+    # Perceptor 在跑、Nav2 還沒：通常是有人手動跑的腳本還在等定位（模式可能不同，例如 2F 不加 --wheel-odom）。
+    # 不要再跑一次 --wheel-odom 的腳本蓋掉它（2026-12-03）。
+    ok "Perceptor 已經在跑（Nav2 還沒起來，應該還在等定位），不重跑；Nav2 交給原本那支腳本"
   else
     out=$(r "bash ~/workspaces/isaac_ros-dev/src/amr_perceptor_bringup/scripts/start_amr_perceptor_nav_zed.sh --wheel-odom" 2>&1)
     echo "$out" | grep -vE "^  (nav2|perceptor|bridge): PID" | tail -6 | sed 's/^/    /'
