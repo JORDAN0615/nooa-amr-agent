@@ -1,7 +1,7 @@
 """機器人的記憶：拍照 → VLM 描述 → 存起來；之後依時間、地點、關鍵字撈出來（2026-12-03）。
 
 設計（Jordan 2026-12-03 定的）：
-  - 存在 Mac：runs/memory/memory.db（SQLite）＋ runs/memory/<日期>/*.jpg。保存 retention_days（30）天，舊的自動刪。
+  - 存在 Mac 的專案目錄：<專案>/runs/memory/memory.db（SQLite）＋ <日期>/*.jpg，不管從哪個目錄啟動（robot/paths.py）。保存 retention_days（30）天，舊的自動刪。
   - 每一張照片一筆 observation：時間、地點（最近的有名字地點，沒有就空白）、拍照時的地圖位置和朝向、
     照片、VLM（deepseek，內網）的描述：摘要、人數、值得注意的、異常、跟上一次比的變化。
   - 「跟上一次比」：同一個地點、朝向差 < match_heading_deg 的上一筆。把上一張和這一張並排成一張圖給 VLM，
@@ -24,6 +24,8 @@ from pydantic import BaseModel, Field
 
 from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
+
+from robot.paths import project_path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS patrol_runs (
@@ -131,7 +133,7 @@ class MemoryStore:
 
     def __init__(self, root: str | Path = "runs/memory", retention_days: float = 30.0,
                  match_heading_deg: float = 30.0, match_dist_m: float = 1.0):
-        self.root = Path(root)
+        self.root = project_path(root)                  # 相對路徑一律接在專案根目錄下
         self.root.mkdir(parents=True, exist_ok=True)
         self.retention_days = retention_days
         self.match_heading_deg = match_heading_deg

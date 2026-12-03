@@ -1,6 +1,6 @@
 """排程：一個排程 = 名稱 + cron 時間 + 一句指令；時間到了，把那句指令當成操作員打的話交給 agent（2026-12-03）。
 
-  - 存在 runs/schedules.db（SQLite），重開 UI server 也在。只有 UI server（frontend/server.py）開著時會觸發。
+  - 存在 <專案>/runs/schedules.db（SQLite，不管從哪個目錄啟動），重開 UI server 也在。只有 UI server（frontend/server.py）開著時會觸發。
   - cron 是標準 5 欄、Mac 的本地時間：分 時 日 月 星期（0 或 7 = 週日，1-5 = 週一到週五）。
     支援 *、數字、a-b、*/n、a-b/n、逗號。日和星期都有指定時，照 cron 慣例任一個符合就算。
   - 到點時不能跑（還在跑上一句、E-STOP、沒連上車子）就跳過並記下原因，不排隊、不事後補跑；
@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Awaitable, Callable
+
+from robot.paths import project_path
 
 FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day", 1, 31), ("month", 1, 12), ("weekday", 0, 7))
 NAME_RE = re.compile(r"^[\w\-]{1,40}$")          # \w 含中文
@@ -148,7 +150,7 @@ class Job:
 
 class ScheduleStore:
     def __init__(self, path: str | Path = "runs/schedules.db"):
-        self.path = Path(path)
+        self.path = project_path(path)                  # 相對路徑一律接在專案根目錄下
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path)
         self.db.row_factory = sqlite3.Row

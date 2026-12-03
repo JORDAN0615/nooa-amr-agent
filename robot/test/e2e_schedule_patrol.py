@@ -7,8 +7,9 @@
   3. 「執行巡檢」再跑一趟 → 每張都跟上一趟同地點同方向那張比（假車每次拍同一張照片：應該說沒變化）
   4. 「給我今天的巡檢紀錄，整理一下」→ recall
 檢查：排程那次 done、兩趟巡檢 done、24 張都有描述、方向對、第二趟都有比較、車子真的到過每一站並回家。
-記憶和排程用 server 的 --state-dir 寫到 runs/e2e_schedule_patrol/state，不碰真的 runs/memory、runs/schedules.db
-（2026-12-03 第一次跑時 server 會 chdir 到專案根目錄，測試的排程寫進了真的 runs/schedules.db，已刪）。
+server 會把記憶、排程、agent 紀錄寫在「它自己那份專案」的 runs/ 底下（robot/paths.py，沒有參數可以改），所以這裡把
+robot/、frontend/、.nooa/ 複製到暫存目錄，從那份啟動 server：測試的資料全在那份的 runs/，不碰真的 runs/
+（2026-12-03 第一次跑時，測試的排程寫進了真的 runs/schedules.db，已刪）。跑完那份留著（路徑最後會印），下次跑前清掉。
 執行：uv run python -m robot.test.e2e_schedule_patrol      （約 5～10 分鐘，大部分在等排程和 DeepSeek）
 """
 import asyncio
@@ -19,6 +20,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -29,8 +31,9 @@ import yaml
 from robot.fake_rosbridge import serve
 
 ROOT = Path(__file__).resolve().parents[2]
-ISO = ROOT / "runs" / "e2e_schedule_patrol"
-STATE = ISO / "state"
+COPY = Path(tempfile.gettempdir()) / "nooa_e2e_schedule_patrol"        # 專案的複本：server 從這裡跑
+STATE = COPY / "runs"                                                   # 複本自己的 runs/（記憶、排程、agent 紀錄）
+LOG = COPY / "server.log"
 PHOTO = Path(__file__).parent / "data" / "front_view.jpg"
 FAKE_PORT, UI_PORT = 9230, 8799
 CFG = yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text())
@@ -102,30 +105,38 @@ def reached(path, place: str, tol: float = 0.3) -> bool:
     return any(math.dist((x, y), (p["x"], p["y"])) <= tol for _, x, y, _ in path)
 
 
+def make_copy() -> None:
+    """robot/、frontend/、.nooa/llm_config.yaml 複製一份（不帶 runs/、快取）。"""
+    shutil.rmtree(COPY, ignore_errors=True)
+    skip = shutil.ignore_patterns("__pycache__", "*.pyc", "runs")
+    for d in ("robot", "frontend"):
+        shutil.copytree(ROOT / d, COPY / d, ignore=skip)
+    (COPY / ".nooa").mkdir()
+    shutil.copy2(ROOT / ".nooa" / "llm_config.yaml", COPY / ".nooa" / "llm_config.yaml")
+
+
 async def main():
-    shutil.rmtree(ISO, ignore_errors=True)
-    ISO.mkdir(parents=True)
-    (ISO / ".nooa").symlink_to(ROOT / ".nooa")
+    make_copy()
     fake, fserver, ftask = await serve(FAKE_PORT, drive_speed=3.0)
     fake.image_jpeg = PHOTO.read_bytes()                         # 前鏡頭：真車照片
     home = PLACES["home"]
     fake.x, fake.y, fake.yaw = home["x"], home["y"], float(home["yaw"])
     path: list = []
     tracker = asyncio.create_task(track(fake, path))
-    env = {**os.environ, "PYTHONPATH": str(ROOT), "DEEPSEEK_KEY": os.environ.get("DEEPSEEK_KEY", "not-needed")}
-    log = open(ISO / "server.log", "w")
+    env = {**os.environ, "PYTHONPATH": str(COPY), "DEEPSEEK_KEY": os.environ.get("DEEPSEEK_KEY", "not-needed")}
+    log = open(LOG, "w")
     real = [p for p in (ROOT / "runs" / "schedules.db", ROOT / "runs" / "memory" / "memory.db") if p.exists()]
     before = {p: p.stat().st_mtime for p in real}
-    srv = subprocess.Popen([sys.executable, "-m", "frontend.server", "--port", str(UI_PORT), "--state-dir", str(STATE),
-                            "--url", f"ws://127.0.0.1:{FAKE_PORT}"], cwd=ISO, env=env, stdout=log, stderr=log)
+    srv = subprocess.Popen([sys.executable, "-m", "frontend.server", "--port", str(UI_PORT),
+                            "--url", f"ws://127.0.0.1:{FAKE_PORT}"], cwd=COPY, env=env, stdout=log, stderr=log)
     ui = UI()
     try:
         for _ in range(60):                                      # 等 server 連上假車
             await asyncio.sleep(1)
-            if "agent 就緒" in (ISO / "server.log").read_text():
+            if "agent 就緒" in LOG.read_text():
                 break
         else:
-            raise RuntimeError("UI server did not connect to the fake robot; see " + str(ISO / "server.log"))
+            raise RuntimeError(f"UI server did not connect to the fake robot; see {LOG}")
         reader = asyncio.create_task(ui.run())
         await asyncio.sleep(2)
 
@@ -141,6 +152,7 @@ async def main():
         db.row_factory = sqlite3.Row
         jobs = [dict(j) for j in db.execute("SELECT * FROM jobs")]
         check(r is not None and r["status"] == "done", "agent 存好排程並回報")
+        check((STATE / "schedules.db").exists(), f"排程存在複本的 runs/schedules.db（{STATE}）")
         check(len(jobs) == 1 and jobs[0]["cron"].split()[:2] == [str(at.minute), str(at.hour)]
               and "巡檢" in jobs[0]["prompt"], f"排程內容：{jobs}")
 
@@ -208,6 +220,7 @@ async def main():
             check(reached(first_path, stop), f"排程那趟車子到過 {stop}")
         check(reached(path[-30:], ROUTE["return"]), "最後回到 home")
         check(len(fake.spins) == 18 and all(abs(s - 90) < 1 for s in fake.spins), f"原地左轉 90° 共 18 次：{fake.spins}")
+        check(any((STATE / "agent").glob("*.jsonl")), "agent 紀錄也寫在複本的 runs/agent")
         check(all(p.stat().st_mtime == t for p, t in before.items())
               and ((ROOT / "runs" / "schedules.db").exists() == (ROOT / "runs" / "schedules.db" in before))
               and ((ROOT / "runs" / "memory" / "memory.db").exists() == (ROOT / "runs" / "memory" / "memory.db" in before)),
@@ -224,7 +237,7 @@ async def main():
         ftask.cancel()
         fserver.close()
         log.close()
-    print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}（server log：{ISO / 'server.log'}）")
+    print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}（複本：{COPY}；server log：{LOG}）")
     sys.exit(1 if failures else 0)
 
 

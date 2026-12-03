@@ -246,7 +246,6 @@ class App:
             except Exception:
                 pass
         self.be = Ros2Backend(url=self.args.url)
-        self._state_dir(self.be.cfg)
         await self.be.__aenter__()
         self.be.estopped = self.estopped
         await asyncio.sleep(0.3)
@@ -307,19 +306,10 @@ class App:
         if self.llm:
             await self.llm.aclose()
 
-    def _state_dir(self, cfg: dict) -> dict:
-        """--state-dir：記憶和排程改存到那裡（測試時不碰真的紀錄和排程）。"""
-        sd = getattr(self.args, "state_dir", None)
-        if sd:
-            cfg["memory"] = {**(cfg.get("memory") or {}), "dir": str(Path(sd) / "memory")}
-            cfg["schedule"] = {**(cfg.get("schedule") or {}), "db": str(Path(sd) / "schedules.db")}
-            cfg["operator"] = {**(cfg.get("operator") or {}), "log_dir": str(Path(sd) / "agent")}
-        return cfg
-
     # ── 排程 ──
     async def schedule_loop(self) -> None:
         """每 tick_s 秒看有沒有排程到點（robot/scheduler.py）。UI server 關著的時間錯過的不補跑。"""
-        cfg = self._state_dir(yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text())).get("schedule") or {}
+        cfg = yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text()).get("schedule") or {}
         runner = ScheduleRunner(ScheduleStore.from_cfg(cfg), self._schedule_blocked, self._schedule_start,
                                 log=self.on_log)
         last = time.time()
@@ -438,8 +428,6 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 讓同網段的電腦也能開（沒有登入，小心）")
     ap.add_argument("--dry-run", action="store_true", help="agent 只規劃、不動車")
-    ap.add_argument("--state-dir", default=None,
-                    help="記憶（照片、描述）和排程存在這裡，不用 perceptor.yaml 的 runs/memory、runs/schedules.db（測試用）")
     args = ap.parse_args()
     a = App(args)
     @web.middleware

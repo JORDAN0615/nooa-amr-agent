@@ -161,15 +161,36 @@ async def main():
             ([("stopped", 0), ("stopped", 0)], 2, "stopped"),        # 重試也逾時 → 只重試一次
             ([("stopped", 1)], 1, "stopped"),                        # 已經做了一步（例如被停）→ 不重試
             ([("done", 1)], 1, "done")):
-        app = App(SimpleNamespace(dry_run=False, url=None, state_dir=None))
+        app = App(SimpleNamespace(dry_run=False, url=None))
         app.agent = FakeAgent(results)
         status, message = await app._scheduled_turn(job, retry_s=0.01)
         assert (app.agent.calls, status) == (calls, final), (results, app.agent.calls, status, message)
-    app = App(SimpleNamespace(dry_run=False, url=None, state_dir=None))
+    app = App(SimpleNamespace(dry_run=False, url=None))
     app.agent = FakeAgent([("stopped", 0), ("done", 1)])
     app.agent._stop.set()                                            # 有人按了停
     assert (await app._scheduled_turn(job, retry_s=0.01))[0] == "stopped" and app.agent.calls == 1
     print("  ✅ 排程那句話模型逾時、什麼都沒做 → 重試一次；做過事、按了停 → 不重試")
+
+    # 6. 從別的目錄啟動：排程庫、記憶庫還是在專案的 runs/ 底下（沒有參數可以改到別處）
+    import os
+    import tempfile
+    from robot.memory import MemoryStore
+    from robot.paths import ROOT
+    here = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        try:
+            s = ScheduleStore.from_cfg({"db": "runs/test_scheduler/anchored.db"})
+            m = MemoryStore.from_cfg({"dir": "runs/test_scheduler/anchored_mem"})
+            assert s.path == ROOT / "runs/test_scheduler/anchored.db" and s.path.exists(), s.path
+            assert m.root == ROOT / "runs/test_scheduler/anchored_mem" and (m.root / "memory.db").exists(), m.root
+            assert not (Path(d) / "runs").exists(), "不該寫在啟動的目錄"
+            s.close()
+            m.close()
+        finally:
+            os.chdir(here)
+    assert "state_dir" not in App.__dict__ and "_state_dir" not in App.__dict__
+    print("  ✅ 從別的目錄啟動：排程庫、記憶庫還是在專案的 runs/ 底下")
     print("全部通過")
 
 

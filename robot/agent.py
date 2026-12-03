@@ -43,6 +43,7 @@ from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
+from robot.paths import project_path
 from robot.localization import LocalizationService, RelocalizationPolicy
 from robot.skills import CATALOG, MOVING_TOOLS, RobotSkills, Turn, pose_source, skills_guide  # noqa: F401
 
@@ -311,7 +312,7 @@ class RobotAgent:
 
     def _save(self, r: TurnResult) -> None:
         """每句話一行 JSON（runs/agent/YYYYMMDD.jsonl），事後查 agent 為什麼這樣做。"""
-        d = Path(self.cfg["log_dir"])
+        d = project_path(self.cfg["log_dir"])
         d.mkdir(parents=True, exist_ok=True)
         rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "dry_run": self.s.dry_run,
                "rules": getattr(self, "rules_hash", None), **r.model_dump()}
