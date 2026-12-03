@@ -7,9 +7,10 @@ const icon = (id, cls) => { const s = document.createElementNS("http://www.w3.or
   const u = document.createElementNS("http://www.w3.org/2000/svg", "use"); u.setAttribute("href", "#i-" + id); s.appendChild(u); return s; };
 
 const TOOL_GROUP = { go_to_place: "navigation", go_to_pose: "navigation", turn: "navigation",
-  look_for: "objects", go_to_object: "objects", look: "vision", list_people: "people", follow_person: "people",
+  look_for: "objects", go_to_object: "objects", look: "vision", list_people: "people", find_person: "people", follow_person: "people",
+  remember_here: "memory", recall: "memory",
   where_am_i: "localization", relocalize: "localization" };
-const GROUP_ICON = { navigation: "nav", objects: "box", vision: "eye", people: "users", localization: "loc" };
+const GROUP_ICON = { navigation: "nav", objects: "box", vision: "eye", people: "users", localization: "loc", memory: "list" };
 const COLORS = { yolo: "#5ed3dc", other: "rgba(214,211,209,.5)", cand: "rgba(224,168,79,.85)", chosen: "#e9c96b" };
 
 const S = {

@@ -1,0 +1,286 @@
+"""機器人的記憶：拍照 → VLM 描述 → 存起來；之後依時間、地點、關鍵字撈出來（2026-12-03）。
+
+設計（Jordan 2026-12-03 定的）：
+  - 存在 Mac：runs/memory/memory.db（SQLite）＋ runs/memory/<日期>/*.jpg。保存 retention_days（30）天，舊的自動刪。
+  - 每一張照片一筆 observation：時間、地點（最近的有名字地點，沒有就空白）、拍照時的地圖位置和朝向、
+    照片、VLM（deepseek，內網）的描述：摘要、人數、值得注意的、異常、跟上一次比的變化。
+  - 「跟上一次比」：同一個地點、朝向差 < match_heading_deg 的上一筆。把上一張和這一張並排成一張圖給 VLM，
+    再附上一筆的摘要，叫它只講真的變了的東西。
+  - 失敗也存（ok=0、error）：三天後才看得出「那次 205 沒拍到，原因是…」。
+  - 巡檢（之後的階段）：每 3 小時、只在上班時間；每站原地轉四個面各拍一張；一次巡檢一筆 patrol_runs。
+
+這個檔案只有資料庫和 VLM 描述；給 agent 用的 tools 在 robot/skills/memory.py。
+"""
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from nooa import Agent, Image, strategy
+from nooa.strategies import PredictStrategy
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS patrol_runs (
+    id INTEGER PRIMARY KEY,
+    route TEXT NOT NULL,
+    started REAL NOT NULL,
+    ended REAL,
+    status TEXT NOT NULL DEFAULT 'running',     -- running / done / partial / aborted / skipped
+    note TEXT NOT NULL DEFAULT ''               -- 每一站的結果、跳過或中止的原因
+);
+CREATE TABLE IF NOT EXISTS observations (
+    id INTEGER PRIMARY KEY,
+    t REAL NOT NULL,
+    run_id INTEGER REFERENCES patrol_runs(id),
+    source TEXT NOT NULL,                       -- manual（操作員叫它記）/ patrol
+    place TEXT NOT NULL DEFAULT '',             -- 最近的有名字地點；不在任何地點附近就是 ''
+    x REAL, y REAL, heading_deg REAL,           -- 拍照時的地圖位置和朝向（定位壞掉時是 NULL）
+    photo TEXT,                                 -- 相對 memory 目錄的路徑
+    ok INTEGER NOT NULL,                        -- 1 = 有描述；0 = 沒拍到或 VLM 失敗（看 error）
+    error TEXT NOT NULL DEFAULT '',
+    image_ok INTEGER,                           -- VLM 說照片太暗、糊、被擋住 = 0
+    summary TEXT NOT NULL DEFAULT '',
+    people INTEGER,
+    notable TEXT NOT NULL DEFAULT '[]',         -- JSON list
+    anomalies TEXT NOT NULL DEFAULT '[]',       -- JSON list
+    changes TEXT NOT NULL DEFAULT '[]',         -- JSON list（跟 prev_id 那筆比）
+    prev_id INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS obs_t ON observations(t);
+CREATE INDEX IF NOT EXISTS obs_place ON observations(place, t);
+"""
+
+
+class SceneReport(BaseModel):
+    image_ok: bool = Field(description="False if the NOW photo is too dark, blurred or blocked to judge the scene.")
+    summary: str = Field(description="1-3 sentences in Traditional Chinese (繁體中文): what this area looks like "
+                                     "NOW (room, furniture, people, state of doors / lights / screens).")
+    people_count: int = Field(description="How many people are visible in the NOW photo (legs only still count).")
+    notable: list[str] = Field(description="At most 5 short items in Traditional Chinese worth recording: state "
+                                           "of doors, lights, screens, things on tables or the floor. Skip fixed "
+                                           "decoration (walls, carpet, ceiling). Empty if nothing.")
+    anomalies: list[str] = Field(description="Short items in Traditional Chinese that look wrong or need "
+                                             "attention: something blocking a walkway, a spill, a fallen object, "
+                                             "smoke, a door or window that looks forced, water. People sitting or "
+                                             "walking normally are NOT anomalies. Empty if none.")
+    changes: list[str] = Field(description="Only when a BEFORE photo is given: short items in Traditional Chinese "
+                                           "on what really differs between BEFORE and NOW (people came or left, "
+                                           "objects moved / appeared / disappeared, door opened, lights). Ignore "
+                                           "small differences in viewpoint, exposure and colour. Empty if there is "
+                                           "no BEFORE photo or nothing changed.")
+
+
+class SceneDescriber(Agent):
+    """You are the inspection camera of an indoor office robot. You describe what a photo shows, factually and
+    briefly, so a person can read the records days later. Say only what is visible; never guess what is outside
+    the photo. The camera is at knee height and faces forward."""
+
+    @strategy(PredictStrategy())
+    async def describe(self, image: Image, place: str, heading: str, before: str) -> SceneReport:
+        """`image` is the robot's camera photo at `place`, facing `heading`.
+        If `before` is not empty, `image` is two photos side by side from the same spot and direction: LEFT =
+        BEFORE (an earlier record, described in `before`), RIGHT = NOW. Then describe the RIGHT photo (NOW) and
+        list in `changes` what differs from the LEFT one. The robot stops at slightly different spots each time,
+        so the view may be shifted a little; that is not a change.
+        If `before` is empty, `image` is a single photo (NOW) and `changes` is empty."""
+        ...
+
+
+@dataclass
+class Obs:
+    id: int
+    t: float
+    run_id: int | None
+    source: str
+    place: str
+    x: float | None
+    y: float | None
+    heading_deg: float | None
+    photo: str | None
+    ok: bool
+    error: str
+    image_ok: bool | None
+    summary: str
+    people: int | None
+    notable: list[str]
+    anomalies: list[str]
+    changes: list[str]
+    prev_id: int | None
+    note: str
+    model: str
+
+    @property
+    def when(self) -> str:
+        return time.strftime("%m/%d %H:%M", time.localtime(self.t))
+
+
+def heading_diff(a: float, b: float) -> float:
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+class MemoryStore:
+    """SQLite＋照片。單一程序用（UI server 或 agent），不考慮多程序同時寫。"""
+
+    def __init__(self, root: str | Path = "runs/memory", retention_days: float = 30.0,
+                 match_heading_deg: float = 30.0, match_dist_m: float = 1.0):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.retention_days = retention_days
+        self.match_heading_deg = match_heading_deg
+        self.match_dist_m = match_dist_m
+        self.db = sqlite3.connect(self.root / "memory.db")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.prune()
+
+    @classmethod
+    def from_cfg(cls, cfg: dict | None) -> "MemoryStore":
+        c = cfg or {}
+        return cls(c.get("dir", "runs/memory"), c.get("retention_days", 30), c.get("match_heading_deg", 30),
+                   c.get("match_dist_m", 1.0))
+
+    def close(self) -> None:
+        self.db.close()
+
+    # ── 照片位置 ─────────────────────────────────────────────────
+    def photo_path(self, t: float, place: str, heading_deg: float | None) -> Path:
+        """新照片要存的位置（runs/memory/2026-12-03/20261203_140501_meeting_204_h-90.jpg）。"""
+        lt = time.localtime(t)
+        h = "" if heading_deg is None else f"_h{round(heading_deg):d}"
+        p = self.root / time.strftime("%Y-%m-%d", lt) / f"{time.strftime('%Y%m%d_%H%M%S', lt)}_{place or 'spot'}{h}.jpg"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def abs_photo(self, o: Obs) -> Path | None:
+        return self.root / o.photo if o.photo else None
+
+    # ── 寫入 ─────────────────────────────────────────────────────
+    def add(self, *, t: float, source: str, place: str = "", x=None, y=None, heading_deg=None,
+            photo: Path | None = None, report: SceneReport | None = None, error: str = "",
+            prev_id: int | None = None, run_id: int | None = None, note: str = "", model: str = "") -> int:
+        rel = str(Path(photo).resolve().relative_to(self.root.resolve())) if photo else None
+        r = report
+        cur = self.db.execute(
+            "INSERT INTO observations (t, run_id, source, place, x, y, heading_deg, photo, ok, error, image_ok, "
+            "summary, people, notable, anomalies, changes, prev_id, note, model) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (t, run_id, source, place or "", x, y, heading_deg, rel, int(r is not None and not error), error,
+             None if r is None else int(r.image_ok), r.summary if r else "", r.people_count if r else None,
+             json.dumps(r.notable if r else [], ensure_ascii=False),
+             json.dumps(r.anomalies if r else [], ensure_ascii=False),
+             json.dumps(r.changes if r else [], ensure_ascii=False), prev_id, note, model))
+        self.db.commit()
+        self.prune()
+        return cur.lastrowid
+
+    def start_run(self, route: str, t: float | None = None) -> int:
+        cur = self.db.execute("INSERT INTO patrol_runs (route, started) VALUES (?, ?)", (route, t or time.time()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def end_run(self, run_id: int, status: str, note: str = "", t: float | None = None) -> None:
+        self.db.execute("UPDATE patrol_runs SET ended = ?, status = ?, note = ? WHERE id = ?",
+                        (t or time.time(), status, note, run_id))
+        self.db.commit()
+
+    # ── 讀取 ─────────────────────────────────────────────────────
+    @staticmethod
+    def _obs(row: sqlite3.Row) -> Obs:
+        d = dict(row)
+        for k in ("notable", "anomalies", "changes"):
+            d[k] = json.loads(d[k] or "[]")
+        d["ok"] = bool(d["ok"])
+        d["image_ok"] = None if d["image_ok"] is None else bool(d["image_ok"])
+        return Obs(**d)
+
+    def get(self, obs_id: int) -> Obs | None:
+        row = self.db.execute("SELECT * FROM observations WHERE id = ?", (obs_id,)).fetchone()
+        return self._obs(row) if row else None
+
+    def previous(self, place: str, x, y, heading_deg, before_t: float) -> Obs | None:
+        """同一個地點（有名字就比名字，沒有就比距離）、朝向相近的上一筆成功紀錄。"""
+        if heading_deg is None:
+            return None
+        if place:
+            rows = self.db.execute("SELECT * FROM observations WHERE ok = 1 AND place = ? AND t < ? "
+                                   "AND heading_deg IS NOT NULL ORDER BY t DESC LIMIT 200", (place, before_t))
+        else:
+            if x is None or y is None:
+                return None
+            rows = self.db.execute("SELECT * FROM observations WHERE ok = 1 AND place = '' AND t < ? AND x IS NOT "
+                                   "NULL AND heading_deg IS NOT NULL ORDER BY t DESC LIMIT 500", (before_t,))
+        for row in rows:
+            o = self._obs(row)
+            if heading_diff(o.heading_deg, heading_deg) > self.match_heading_deg:
+                continue
+            if not place and math.dist((o.x, o.y), (x, y)) > self.match_dist_m:
+                continue
+            if o.photo and not (self.root / o.photo).exists():
+                continue
+            return o
+        return None
+
+    def query(self, since: float, until: float | None = None, place: str = "", keyword: str = "") -> list[Obs]:
+        sql, args = "SELECT * FROM observations WHERE t >= ? AND t <= ?", [since, until or time.time() + 1]
+        if place:
+            sql += " AND place = ?"
+            args.append(place)
+        if keyword:
+            sql += (" AND (summary LIKE ? OR notable LIKE ? OR anomalies LIKE ? OR changes LIKE ? OR note LIKE ? "
+                    "OR place LIKE ?)")
+            args += [f"%{keyword}%"] * 6
+        return [self._obs(r) for r in self.db.execute(sql + " ORDER BY t", args)]
+
+    def runs(self, since: float, until: float | None = None) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM patrol_runs WHERE started >= ? AND started <= ? ORDER BY started",
+            (since, until or time.time() + 1))]
+
+    # ── 保存期限 ─────────────────────────────────────────────────
+    def prune(self, now: float | None = None) -> int:
+        """刪掉超過 retention_days 的紀錄和照片。回傳刪了幾筆。"""
+        cutoff = (now or time.time()) - self.retention_days * 86400
+        old = self.db.execute("SELECT id, photo FROM observations WHERE t < ?", (cutoff,)).fetchall()
+        for r in old:
+            if r["photo"]:
+                (self.root / r["photo"]).unlink(missing_ok=True)
+        if old:
+            self.db.execute("DELETE FROM observations WHERE t < ?", (cutoff,))
+        self.db.execute("DELETE FROM patrol_runs WHERE started < ?", (cutoff,))
+        self.db.commit()
+        for d in self.root.iterdir():                   # 空的日期資料夾
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+        return len(old)
+
+
+def side_by_side(before: Path, now: Path, out: Path, before_label: str, now_label: str, width: int = 960) -> Path:
+    """上一張（左）和這一張（右）並排成一張，上面標 BEFORE / NOW（NOOA 一次只附一張圖最穩）。"""
+    from PIL import Image as PImage, ImageDraw, ImageFile, ImageFont
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    ims = []
+    for p in (before, now):
+        im = PImage.open(p).convert("RGB")
+        ims.append(im.resize((width, round(im.height * width / im.width))))
+    bar = max(28, width // 24)
+    h = max(i.height for i in ims)
+    canvas = PImage.new("RGB", (width * 2 + 8, h + bar), (255, 255, 255))
+    d = ImageDraw.Draw(canvas)
+    try:
+        font = ImageFont.load_default(size=bar - 8)
+    except TypeError:
+        font = ImageFont.load_default()
+    for i, (im, label) in enumerate(zip(ims, (before_label, now_label))):
+        x = i * (width + 8)
+        canvas.paste(im, (x, bar))
+        d.text((x + 8, 3), label, fill=(0, 0, 0), font=font)
+    canvas.save(out, quality=88)
+    return out

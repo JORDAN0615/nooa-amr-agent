@@ -195,6 +195,17 @@ required_nodes:
   nav2: /bt_navigator      # ✔
   follower: /person_follower   # car/nooa_follow（跟隨人）；還沒上車（2026-11-29）
 
+# 記憶（robot/memory.py、robot/skills/memory.py）：remember_here 拍照 → VLM 描述 → 存；recall 依時間地點撈。
+#   照片和 memory.db 在 dir 底下，超過 retention_days 天自動刪。「跟上一次比」= 同地點、朝向差 match_heading_deg 內
+#   （不在有名字的地點時再加上距離 match_dist_m 內）的上一筆。
+memory:
+  dir: runs/memory
+  retention_days: 30
+  match_heading_deg: 30
+  match_dist_m: 1.0
+  describe_timeout_s: 90       # deepseek 描述一張（或並排兩張）最多等多久；逾時照片照存、標失敗
+  model: deepseek
+
 # 跟隨人（robot/agent.py 的 follow_person 技能 ↔ 車上 car/nooa_follow/person_follower_node.py）。
 # 偵測、編號、深度轉座標都在車上（yolo_ros），Mac 只送指令、收狀態；安全規則在車上的 follow_core.py。
 follow:
