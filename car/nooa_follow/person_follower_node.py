@@ -78,6 +78,10 @@ class PersonFollower(Node):
         # 車上 ~/workspaces/isaac_ros-dev/nooa_follow_bt/ = Perceptor 裡的 /workspaces/isaac_ros-dev/nooa_follow_bt/
         self.bt_xml = p("behavior_tree", "/workspaces/isaac_ros-dev/nooa_follow_bt/follow_person_v3.xml").value
         self.health_settling_s = p("health_settling_s", 8.0).value
+        # 沒開 guard 時（2F 不加 --wheel-odom，沒有 /planar_map_odom/status）：這裡只要求拿得到 map 位置（TF），
+        # 定位健康由 Mac 端 agent 檢查（cuVSLAM 狀態，跟隨中每 0.2 s 一次，不健康就送 stop）。
+        # guard 有發過狀態、又斷了 3 s → 照舊停（guard 掛了）。2026-12-03
+        self.allow_no_guard = p("allow_no_guard", True).value
         cfg = {k: p(k, v).value for k, v in DEFAULTS.items() if v is not None}
         b = p("bounds", [0.0, 0.0, 0.0, 0.0]).value             # x_min, x_max, y_min, y_max；全 0 = 不限
         if any(b):
@@ -305,7 +309,10 @@ class PersonFollower(Node):
             self.finish(self.ctrl._end("localization", "robot position in the map is unknown (no TF)"))
             return
         stale = time.monotonic() - getattr(self, "_health_at", 0.0) > 3.0
-        ok, why = (False, "no localization status for 3 s") if stale else self.health
+        if stale and self.allow_no_guard and getattr(self, "_health_at", 0.0) == 0.0:
+            ok, why = True, "no guard on this robot (TF only; the agent checks cuVSLAM)"
+        else:
+            ok, why = (False, "no localization status for 3 s") if stale else self.health
         tk = self.ctrl.step(self.now(), robot, self.people, ok, why)
         if tk.done:
             self.finish(tk)
