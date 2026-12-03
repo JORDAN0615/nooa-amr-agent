@@ -10,6 +10,12 @@
 # 兩個坑（2026-11-30）：
 #   - 一定要用 uid 1000 跑：用 root 看得到 topic、收不到資料（FastDDS 共享記憶體），跟 SOP「-u admin」同一件事。
 #   - yolo_ros 4.7.1 的 yolo_node 對 TensorRT .engine 呼叫 .to(device) 會卡在 Activating；車上這份已改掉。
+#
+# 降載（2026-12-03，Jordan 同意「先改 1、2」；tracking_node 75%、yolo_node 43% CPU）：
+#   - 追蹤器 BoT-SORT → ByteTrack：BoT-SORT 的 GMC 在 1920x1200 大圖上算光流，是 tracking_node 的大宗。
+#     代價：轉彎時編號比較容易換；person_follower 跟丟後會在最後位置附近重新認人（reacquire_m）。TRACKER=botsort.yaml 可換回。
+#   - YOLO_MAX_RATE_HZ（預設 6）：yolo_node 每秒最多處理幾張（patch_yolo_rate.py 加的跳幀）。0 = 不限。
+#     影像照樣收（rclpy 先反序列化），省的是轉換、前處理、推論；tracking_node 跟著偵測降頻。
 set -Eeuo pipefail
 
 CONTAINER=nooa-follow
@@ -17,6 +23,8 @@ ZED_NS=/zed_48131268/zed_node          # 前方 ZED X（只有這顆開深度）
 MODE="${1:-}"
 DEBUG=False
 [[ "${2:-}" == "--debug" ]] && DEBUG=True
+TRACKER="${TRACKER:-bytetrack.yaml}"
+YOLO_MAX_RATE_HZ="${YOLO_MAX_RATE_HZ:-6}"
 
 stop() {
   docker exec "$CONTAINER" pkill -INT -f yolo.launch.py 2>/dev/null || true
@@ -52,9 +60,10 @@ docker start "$CONTAINER" >/dev/null
 if docker exec "$CONTAINER" pgrep -f install/yolo_ros/lib >/dev/null; then
   echo "yolo_ros is already running in $CONTAINER (run: $0 stop)" >&2; exit 1
 fi
-docker exec -d -u 1000:1001 -e HOME=/tmp -e YOLO_CONFIG_DIR=/tmp/yolo_cfg -e YOLO_AUTOINSTALL=False "$CONTAINER" \
+docker exec -d -u 1000:1001 -e HOME=/tmp -e YOLO_CONFIG_DIR=/tmp/yolo_cfg -e YOLO_AUTOINSTALL=False \
+  -e YOLO_MAX_RATE_HZ="$YOLO_MAX_RATE_HZ" "$CONTAINER" \
   bash -c "source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /tmp && \
-    ros2 launch yolo_bringup yolo.launch.py model:=/work/yolov8n.engine tracker:=botsort.yaml device:=cuda:0 \
+    ros2 launch yolo_bringup yolo.launch.py model:=/work/yolov8n.engine tracker:=$TRACKER device:=cuda:0 \
       half:=True imgsz_height:=640 imgsz_width:=640 threshold:=0.35 image_reliability:=1 \
       use_debug:=$DEBUG $ARGS > /tmp/yolo.log 2>&1"
-echo "started yolo_ros ($MODE, debug=$DEBUG); log: docker exec $CONTAINER tail -f /tmp/yolo.log"
+echo "started yolo_ros ($MODE, tracker=$TRACKER, max ${YOLO_MAX_RATE_HZ} Hz, debug=$DEBUG); log: docker exec $CONTAINER tail -f /tmp/yolo.log"
