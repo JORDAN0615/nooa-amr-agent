@@ -25,7 +25,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from robot.ros2_backend import Ros2Backend
 
-HOST = "mic-732@172.17.16.49"
+HOST = "mic-732@172.17.16.68"
 OUT = Path("runs/live_detectors")
 YOLO_RE = re.compile(r"class_name='([^']*)', score=([\d.]+), id='([^']*)', bbox=yolo_msgs\.msg\.BoundingBox2D\("
                      r"center=yolo_msgs\.msg\.Pose2D\(position=yolo_msgs\.msg\.Point2D\(x=([\d.]+), y=([\d.]+)\).*?"

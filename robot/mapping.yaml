@@ -4,7 +4,7 @@ llm: deepseek
 
 # 車上（MIC-732）。錄 bag 透過 SSH 呼叫 ~/nooa_mapping/bagctl.py，它再用 docker exec -u admin 進 container。
 mic:
-  host: mic-732@172.17.16.49          # DHCP，IP 會變；也可以用 --host 或環境變數 AMR_HOST
+  host: mic-732@172.17.16.68          # DHCP，IP 會變；也可以用 --host 或環境變數 AMR_HOST
   container: isaac_ros_dev-aarch64-saetest3-container
   remote_dir: ~/nooa_mapping
 

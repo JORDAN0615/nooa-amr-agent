@@ -18,7 +18,7 @@
 # 不會碰：movensys / Nucleus container、hf-dl-superv、相機和 Perceptor 的設定檔。不用 sudo。
 set -uo pipefail
 
-HOST="${AMR_HOST:-mic-732@172.17.16.49}"
+HOST="${AMR_HOST:-mic-732@172.17.16.68}"
 ISAAC=isaac_ros_dev-aarch64-saetest3-container
 WS=/workspaces/isaac_ros-dev
 MODE="start"

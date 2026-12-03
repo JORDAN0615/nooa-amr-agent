@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 
 REF="${1:-HEAD}"
-HOST="${AMR_HOST:-mic-732@172.17.16.49}"
+HOST="${AMR_HOST:-mic-732@172.17.16.68}"
 cd "$(git rev-parse --show-toplevel)"
 git rev-parse --verify --quiet "$REF^{commit}" >/dev/null || { echo "沒有這個版本：$REF" >&2; exit 2; }
 
