@@ -397,6 +397,11 @@ class Ros2Backend:
             return
         msg, now = m.get("msg", ""), time.monotonic()
         if msg.startswith("Trying to localize"):
+            # cuVSLAM 一次只做一個定位：開始新的就代表前一個結束了。結果訊息漏收時（rosbridge 剛起、重連中），
+            # 不關掉的話那筆會一直「定位中」，之後每個結果又關錯筆（2026-12-03：UI 卡在「定位中 84 s」）。
+            for e in self._loc_events:
+                if e["end"] is None:
+                    e["end"], e["ok"] = now, None
             mm = re.search(r"around \[([-\d.]+), ([-\d.]+)", msg)
             self._loc_events.append({"start": now, "hint": (float(mm.group(1)), float(mm.group(2))) if mm else None,
                                      "end": None, "ok": None, "xy": None})
@@ -404,7 +409,7 @@ class Ros2Backend:
             return
         ok = msg.startswith("Successfully localized at")
         if ok or msg.startswith("Failed to localize"):
-            ev = next((e for e in self._loc_events if e["end"] is None), None)
+            ev = next((e for e in reversed(self._loc_events) if e["end"] is None), None)   # 最新那筆
             if ev is None:                  # 連上之前就開始的定位：補一筆，至少知道它結束了
                 ev = {"start": now, "hint": None, "end": None, "ok": None, "xy": None}
                 self._loc_events.append(ev)

@@ -40,7 +40,26 @@ async def check(name, fn):
     print(f"  ✅ {name}")
 
 
+def unit_missed_localization_result():
+    """2026-12-03：cuVSLAM 失敗兩次才成功，UI 漏收一則「失敗」→ 舊的那筆一直沒關，成功又關錯筆 → 卡在「定位中」。"""
+    be = _Ros2Backend(url=URL)
+    log = lambda msg: be._on_rosout({"name": "visual_slam_node", "msg": msg})
+    trying = "Trying to localize in map '/x/cuvslam_map' around [0.05, 1.75, 0.0]"
+    log(trying)                                    # 第 1 次
+    # （漏收）Failed to localize in map. Error 3
+    log(trying)                                    # 第 2 次
+    log("Failed to localize in map. Error 3")
+    log(trying)                                    # 第 3 次
+    assert be.cuvslam_localizing_s() is not None
+    log("Successfully localized at {0.051792, 1.752908, -0.021087}")
+    assert be.cuvslam_localizing_s() is None, be._loc_events
+    last = [e for e in be._loc_events if e["end"] is not None][-1]
+    assert last["ok"] and last["xy"] == (0.051792, 1.752908), last
+    print("  ✅ 漏收一則定位結果也不會卡在「定位中」")
+
+
 async def main():
+    unit_missed_localization_result()
     fake, server, task = await serve(PORT)
     try:
         async with Ros2Backend(url=URL) as be:
