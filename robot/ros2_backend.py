@@ -388,6 +388,10 @@ class Ros2Backend:
         # 和 planner_server 找不到路（導航時用來提早停止）
         self.ros.on_message("/rosout", self._on_rosout)
         await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log", queue_length=100)
+        # YOLO 框（很小，約 12 Hz）連上就訂：find_person 要的時候馬上有最新一則。臨時訂的話，
+        # 剛好排在 snapshot 的 1920x1200 大圖後面，2 s 內到不了（2026-12-03 跟人時誤報跟隨節點沒在發）
+        await self.ros.subscribe(self.cfg.get("follow", {}).get("boxes_topic", "/follow_person/boxes"),
+                                 "std_msgs/msg/String")
 
     # ── cuVGL 背景搜尋 ──────────────────────────────────────────
     def _on_diagnostics(self, msg: dict) -> None:
@@ -1159,7 +1163,7 @@ class Ros2Backend:
                                  "robot (person_follower + yolo_ros) is not running. Ask a person to start it.")
         return json.loads(msg["data"])
 
-    async def yolo_boxes(self, timeout: float = 2.0) -> dict:
+    async def yolo_boxes(self, timeout: float = 5.0) -> dict:
         """車上 YOLO 最新一張的 2D 框：{"stamp", "width", "height", "boxes": [{"id", "label", "score", "x1".."y2", "dist_m"}]}。"""
         f = self.cfg["follow"]
         topic = f.get("boxes_topic", "/follow_person/boxes")
@@ -1170,7 +1174,8 @@ class Ros2Backend:
                 msg = await self.ros.wait_message(topic, timeout)
             except asyncio.TimeoutError:
                 raise RobotError(f"No {topic} message in {timeout:.0f} s: person_follower on the robot is not "
-                                 "publishing YOLO boxes (old version, or not running).")
+                                 "publishing YOLO boxes (old version or not running), or the link to the robot "
+                                 "is congested. Ask a person to check.")
         return json.loads(msg["data"])
 
     async def follow_person(self, person_id: int, max_s: float | None = None, standoff_m: float | None = None,
