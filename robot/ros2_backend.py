@@ -540,6 +540,15 @@ class Ros2Backend:
             return None
         return {"x": x, "y": y, "yaw": math.degrees(math.atan2(math.sin(yaw), math.cos(yaw)))}
 
+    async def wait_pose(self) -> bool:
+        """位置（TF）短暫晚到時等一下（最多 tf_grace_s），不要一晚到就拒絕出發（2026-12-03：TF 晚 1.4 s 就不出發）。"""
+        end = time.monotonic() + self.health_cfg.get("tf_grace_s", 2.5)
+        while self._pose() is None:
+            if time.monotonic() > end:
+                return False
+            await asyncio.sleep(0.1)
+        return True
+
     def tf_gap_hint(self) -> str:
         """最近一次 TF 空檔出在哪（給錯誤訊息用）。"""
         g = self.tf.gaps[-1] if self.tf.gaps else None
@@ -835,7 +844,7 @@ class Ros2Backend:
             raise RobotError(f"Goal limit reached ({self.cfg['max_goals_per_mission']} per mission). "
                              "Stop and report to the operator.")
         await self.wait_localization_settled()
-        if self._pose() is None:
+        if not await self.wait_pose():
             raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}). Do not drive; "
                              "ask a person to check localization.")
         await self._require_node("nav2")
@@ -1046,7 +1055,7 @@ class Ros2Backend:
               "robot": {x, y, yaw(度)}}；depth["data"] 是 array（每列 width 個值，乘 scale = 公尺）。"""
         import array
         cam = self.cfg["camera"]
-        p0 = self._pose()
+        p0 = self._pose() if await self.wait_pose() else None
         if p0 is None:
             raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}).")
         compressed_depth = cam["depth_image"].endswith("/compressedDepth")
@@ -1193,7 +1202,7 @@ class Ros2Backend:
             raise RobotError(f"Goal limit reached ({self.cfg['max_goals_per_mission']} per mission). "
                              "Stop and report to the operator.")
         await self.wait_localization_settled()
-        if self._pose() is None:
+        if not await self.wait_pose():
             raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}). Do not drive.")
         await self._require_node("follower")
         f = await self._follow_topics()
