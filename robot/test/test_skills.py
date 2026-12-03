@@ -7,11 +7,14 @@ from robot.skills import CATALOG, MOVING_TOOLS, SKILLS, skills_guide
 
 EXPECTED = {"navigation": ["go_to_place", "turn", "go_to_pose"], "objects": ["look_for", "go_to_object"],
             "vision": ["look"], "localization": ["where_am_i", "relocalize"],
-            "people": ["list_people", "find_person", "follow_person"], "memory": ["remember_here", "recall"]}
+            "people": ["list_people", "find_person", "follow_person"], "memory": ["remember_here", "recall"],
+            "patrol": ["patrol"],
+            "schedule": ["schedule_task", "list_schedules", "pause_schedule", "resume_schedule", "delete_schedule"]}
 
 got = {cls.name: [t.name for t in cls.tool_specs()] for cls in SKILLS}
 assert got == EXPECTED, got
-assert set(MOVING_TOOLS) == {"go_to_place", "go_to_pose", "turn", "go_to_object", "relocalize", "follow_person"}
+assert set(MOVING_TOOLS) == {"go_to_place", "go_to_pose", "turn", "go_to_object", "relocalize", "follow_person",
+                            "patrol"}
 print(f"  ✅ {len(SKILLS)} 個 skill、{len(CATALOG)} 個 tool，其中 {len(MOVING_TOOLS)} 個會讓車子動")
 
 guide = skills_guide()

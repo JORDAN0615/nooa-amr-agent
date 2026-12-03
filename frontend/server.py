@@ -32,6 +32,7 @@ from robot import object_nav                                       # noqa: E402
 from robot.agent import LlmPlanner, RobotAgent, is_stop               # noqa: E402
 from robot.backend import RobotError                                  # noqa: E402
 from robot.localization import LocalizationService, RelocalizationPolicy   # noqa: E402
+from robot.scheduler import ScheduleRunner, ScheduleStore                # noqa: E402
 from robot.skills import RobotSkills                                  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -64,6 +65,7 @@ class App:
         self.be = self.llm = self.agent = None
         self.estopped = False          # 緊急停止鎖住（重連後也要保持）
         self.turn: asyncio.Task | None = None
+        self.turn_label = ""                         # 正在跑的是誰的指令（操作員／排程「巡檢」）
         self.frames: dict[str, dict] = {}            # 相機 id → 最新一張（JPEG bytes、時間）
         self.sent_at: dict[str, float] = {}
         self.history: list[dict] = []                # 新開的瀏覽器補看最近的事件
@@ -229,6 +231,7 @@ class App:
         asyncio.ensure_future(self.camera_loop())
         asyncio.ensure_future(self.robot_loop())
         asyncio.ensure_future(self.cam_link_loop())
+        asyncio.ensure_future(self.schedule_loop())
         try:
             await self.connect_agent()
         except Exception as e:                                     # 車子還沒好：robot_loop 會一直重試
@@ -303,17 +306,50 @@ class App:
         if self.llm:
             await self.llm.aclose()
 
+    # ── 排程 ──
+    async def schedule_loop(self) -> None:
+        """每 tick_s 秒看有沒有排程到點（robot/scheduler.py）。UI server 關著的時間錯過的不補跑。"""
+        cfg = yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text()).get("schedule") or {}
+        runner = ScheduleRunner(ScheduleStore.from_cfg(cfg), self._schedule_blocked, self._schedule_start,
+                                log=self.on_log)
+        last = time.time()
+        while True:
+            await asyncio.sleep(float(cfg.get("tick_s", 20)))
+            now = time.time()
+            try:
+                runner.tick(last, now)
+            except Exception as e:
+                self.on_log(f"[schedule] 檢查排程失敗：{e!r}")
+            last = now
+
+    def _schedule_blocked(self) -> str | None:
+        if self.agent is None:
+            return "not connected to the robot"
+        if self.estopped:
+            return "E-STOP is on"
+        if self.turn is not None and not self.turn.done():
+            return f"busy with {self.turn_label or 'another request'}"
+        return None
+
+    def _schedule_start(self, job):
+        self.turn_label = f"排程「{job.name}」"
+        self.turn = asyncio.ensure_future(self.run_turn(job.prompt, source=job.name))
+        return self.turn
+
     # ── 對話 ──
-    async def run_turn(self, text: str) -> None:
-        self.push({"type": "user", "t": time.time(), "text": text})
+    async def run_turn(self, text: str, source: str | None = None) -> tuple[str, str]:
+        """跑一句話（操作員打的，或排程 source 觸發的）。回傳 (status, message) 給排程記錄。"""
+        self.push({"type": "user", "t": time.time(), "text": text, "source": source})
         try:
             r = await self.agent.handle(text)
             self.push({"type": "result", "t": time.time(), "status": r.status, "message": r.message,
                        "final": r.final, "seconds": r.seconds, "steps": len(r.steps)})
+            return r.status, r.message
         except Exception as e:
             self.on_log(f"[ui] 這句話執行失敗：{e!r}")
             hint = "；跟車子的連線斷了，正在自動重連，請稍後再試一次" if not self.be.ros.alive else ""
             self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}{hint}"})
+            return "failed", repr(e)
 
     async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
@@ -344,12 +380,14 @@ class App:
                     self.push({"type": "log", "t": time.time(), "text": "[ui] 收到「停」，正在停止…"})
             elif d.get("type") == "prompt" and d.get("text", "").strip():
                 if busy:
-                    await self.hub.send(ws, {"type": "busy", "text": "還在執行上一句；要中斷請按「停」"})
+                    what = self.turn_label if self.turn_label.startswith("排程") else "上一句"
+                    await self.hub.send(ws, {"type": "busy", "text": f"還在執行{what}；要中斷請按「停」"})
                 elif self.estopped:
                     await self.hub.send(ws, {"type": "busy", "text": "緊急停止中；要先按「解除急停」才能下指令"})
                 elif self.agent is None:
                     await self.hub.send(ws, {"type": "busy", "text": "還沒連上車子"})
                 else:
+                    self.turn_label = "操作員的指令"
                     self.turn = asyncio.ensure_future(self.run_turn(d["text"].strip()))
         self.hub.clients.discard(ws)
         return ws

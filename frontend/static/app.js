@@ -8,9 +8,10 @@ const icon = (id, cls) => { const s = document.createElementNS("http://www.w3.or
 
 const TOOL_GROUP = { go_to_place: "navigation", go_to_pose: "navigation", turn: "navigation",
   look_for: "objects", go_to_object: "objects", look: "vision", list_people: "people", find_person: "people", follow_person: "people",
-  remember_here: "memory", recall: "memory",
+  remember_here: "memory", recall: "memory", patrol: "patrol", schedule_task: "schedule", list_schedules: "schedule",
+  pause_schedule: "schedule", resume_schedule: "schedule", delete_schedule: "schedule",
   where_am_i: "localization", relocalize: "localization" };
-const GROUP_ICON = { navigation: "nav", objects: "box", vision: "eye", people: "users", localization: "loc", memory: "list" };
+const GROUP_ICON = { navigation: "nav", objects: "box", vision: "eye", people: "users", localization: "loc", memory: "list", patrol: "shield", schedule: "list" };
 const COLORS = { yolo: "#5ed3dc", other: "rgba(214,211,209,.5)", cand: "rgba(224,168,79,.85)", chosen: "#e9c96b" };
 
 const S = {
@@ -37,7 +38,7 @@ function handle(m) {
     case "yolo": S.yolo = m; return;
     case "dino": return onDino(m);
     case "agent": return onAgent(m);
-    case "user": return addUser(m.text);
+    case "user": return addUser(m.text, m.source);
     case "result": return onResult(m);
     case "busy": return addSys(m.text);
     case "log": return onLog(m);
@@ -95,9 +96,14 @@ function onDino(m) {
 // ── 對話 ─────────────────────────────────────────────────────────
 function chatBox() { $("#chat-empty").classList.add("hidden"); return $("#messages"); }
 function scroll(box) { box.scrollTop = box.scrollHeight; }
-function addUser(text) {
-  const box = chatBox(), m = el("div", "msg user"), av = el("span", "avatar");
-  av.appendChild(icon("user")); m.append(av, el("div", "bubble", text)); box.appendChild(m); scroll(box);
+function addUser(text, source) {
+  // source：排程觸發的指令（排程名稱）；看得出車子為什麼自己動了
+  const box = chatBox(), m = el("div", "msg user" + (source ? " sched" : "")), av = el("span", "avatar");
+  av.appendChild(icon(source ? "list" : "user"));
+  const b = el("div", "bubble");
+  if (source) b.appendChild(el("span", "tag", "排程：" + source));
+  b.appendChild(document.createTextNode(text));
+  m.append(av, b); box.appendChild(m); scroll(box);
 }
 function addSys(text) { const box = chatBox(); box.appendChild(el("div", "msg sys", text)); scroll(box); }
 function onResult(m) {

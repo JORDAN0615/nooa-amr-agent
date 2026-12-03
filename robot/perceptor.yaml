@@ -204,7 +204,24 @@ memory:
   match_heading_deg: 30
   match_dist_m: 1.0
   describe_timeout_s: 90       # deepseek 描述一張（或並排兩張）最多等多久；逾時照片照存、標失敗
+  describe_concurrency: 2      # 巡檢時同時最多幾張在描述（車子先開往下一站）
   model: deepseek
+
+# 巡檢路線（robot/skills/patrol.py）：依序開到 stops，每站原地轉 views 個方向各拍一張（描述存進記憶），最後回 return。
+#   settle_s：轉完等多久再拍（避免糊掉）。某站到不了就跳過；E-STOP 或定位壞掉就整趟中止、停在原地。
+patrols:
+  inspection:
+    stops: [meeting_204, room_205, seating]
+    views: 4
+    return: home
+    settle_s: 1.0
+
+# 排程（robot/scheduler.py、robot/skills/schedule.py）：一句指令 + cron；只有 UI server 開著時會觸發，每 tick_s 秒檢查。
+#   到點時車子在忙、E-STOP、沒連上就跳過並記下原因（不排隊、不補跑）。min_interval_min：兩次之間至少隔多久。
+schedule:
+  db: runs/schedules.db
+  tick_s: 20
+  min_interval_min: 30
 
 # 跟隨人（robot/agent.py 的 follow_person 技能 ↔ 車上 car/nooa_follow/person_follower_node.py）。
 # 偵測、編號、深度轉座標都在車上（yolo_ros），Mac 只送指令、收狀態；安全規則在車上的 follow_core.py。

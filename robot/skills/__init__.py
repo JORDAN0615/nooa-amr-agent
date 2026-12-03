@@ -6,6 +6,8 @@
     people.py        跟隨人      list_people、follow_person
     vision.py        看畫面      look（照片附在下一步給規劃模型自己看）
     memory.py        記憶        remember_here、recall（拍照＋VLM 描述存進 runs/memory，之後依時間地點撈）
+    patrol.py        巡檢        patrol（固定路線、每站拍四面、存進記憶、回家）
+    schedule.py      排程        schedule_task、list_schedules、pause/resume/delete_schedule（觸發在 UI server）
 
 這個檔案把所有 skill 的 tools 收集成一張表（CATALOG：tool 名稱 → 定義），agent 靠名稱呼叫。
 加一個 tool：在對應的 skill 類別裡加一個 @tool 方法（見 base.py）；加一個 skill：新檔案＋加進 SKILLS。
@@ -21,12 +23,14 @@ from robot.recovery_agent import LlmDecider, agentic_recover
 from robot.skills.base import RobotSkill, ToolSpec, Turn, tool
 from robot.skills.localization import Localization
 from robot.skills.memory import Memory
+from robot.skills.patrol import Patrol
 from robot.skills.navigation import Navigation, pose_source
 from robot.skills.objects import Objects
 from robot.skills.people import People
+from robot.skills.schedule import Schedule
 from robot.skills.vision import Vision
 
-SKILLS: list[type[RobotSkill]] = [Navigation, Objects, Vision, Localization, People, Memory]
+SKILLS: list[type[RobotSkill]] = [Navigation, Objects, Vision, Localization, People, Memory, Patrol, Schedule]
 
 
 def _catalog() -> dict[str, ToolSpec]:

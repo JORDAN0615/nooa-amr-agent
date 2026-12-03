@@ -64,6 +64,11 @@ class Memory(RobotSkill):
     async def observe(self, source: str, note: str = "", run_id: int | None = None,
                       place: str | None = None) -> Obs:
         """拍一張 → 跟同地點同朝向的上一筆並排 → VLM 描述 → 存。拍照或描述失敗也存一筆（ok=False）。"""
+        return await self.describe_and_store(await self.capture(source, note, run_id, place))
+
+    async def capture(self, source: str, note: str = "", run_id: int | None = None,
+                      place: str | None = None) -> dict:
+        """只拍照（車子要停在那個方向的時候）；描述可以之後再做（巡檢時邊開往下一站邊描述）。"""
         st = self.ctx.state()
         t = time.time()
         place = st.get("place") or "" if place is None else place
@@ -81,9 +86,15 @@ class Memory(RobotSkill):
                 break
             except Exception as e:
                 err = e
-        if err is not None:
-            oid = s.add(**common, photo=photo if photo.exists() else None, error=f"photo failed: {err}")
+        return {"common": common, "photo": photo, "error": None if err is None else f"photo failed: {err}"}
+
+    async def describe_and_store(self, cap: dict, sem: asyncio.Semaphore | None = None) -> Obs:
+        """capture() 拍的那張：找上一筆、並排、VLM 描述、存。sem：同時最多幾個描述在跑（巡檢用）。"""
+        s, common, photo = self.store, cap["common"], cap["photo"]
+        if cap["error"]:
+            oid = s.add(**common, photo=photo if photo.exists() else None, error=cap["error"])
             return s.get(oid)
+        t, place, x, y, yaw = (common[k] for k in ("t", "place", "x", "y", "heading_deg"))
         prev = s.previous(place, x, y, yaw, before_t=t)
         image, before = photo, ""
         if prev is not None:
@@ -94,7 +105,11 @@ class Memory(RobotSkill):
                       + f" People: {prev.people}.")
         heading = "unknown" if yaw is None else f"{yaw:.0f}° on the map"
         try:
-            rep = await self._describe(image, place or "an unnamed spot", heading, before)
+            if sem is None:
+                rep = await self._describe(image, place or "an unnamed spot", heading, before)
+            else:
+                async with sem:
+                    rep = await self._describe(image, place or "an unnamed spot", heading, before)
         except Exception as e:
             why = "timed out" if isinstance(e, asyncio.TimeoutError) else repr(e)
             oid = s.add(**common, photo=photo, error=f"description failed: {why}",

@@ -1,0 +1,182 @@
+"""巡檢：固定路線、每站轉四面各拍一張（描述在背景）、失敗跳過、E-STOP／定位壞掉中止、「停」（2026-12-03）。
+
+不連車：開車和轉向換成只改假位置的函式；VLM 換成照劇本回答的 describer。
+執行：uv run python -m robot.test.test_patrol
+"""
+import asyncio
+import shutil
+from pathlib import Path
+
+from PIL import Image as PImage
+
+from robot.agent import RobotSkills
+from robot.backend import RobotError
+from robot.memory import SceneReport
+from robot.skills.base import Turn
+
+OUT = Path("runs/test_patrol")
+PLACES = {"home": {"x": -0.5, "y": 2.0, "yaw": -90}, "meeting_204": {"x": 6.15, "y": 0.29, "yaw": 0},
+          "room_205": {"x": 8.07, "y": -3.03, "yaw": -90}, "seating": {"x": 0.1, "y": -2.67, "yaw": -130}}
+
+
+class FakeBe:
+    n = 0
+
+    def __init__(self):
+        FakeBe.n += 1                                   # 每個情境各自一個記憶庫
+        self.cfg = {"agent_image_dir": str(OUT / "img"),
+                    "memory": {"dir": str(OUT / f"mem{FakeBe.n}"), "describe_concurrency": 2},
+                    "patrols": {"inspection": {"stops": ["meeting_204", "room_205", "seating"], "views": 4,
+                                               "return": "home", "settle_s": 0}}}
+        self.places = PLACES
+        self.pose = {"x": -0.5, "y": 2.0, "yaw_deg": -90.0}
+        self.estopped = False
+        self.loc_ok = True
+        self.cuvslam = True
+        self.missions = 0
+
+    def new_mission(self):
+        self.missions += 1
+
+    async def snapshot(self, path):
+        path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+        PImage.new("RGB", (640, 400), (100, 100, 100)).save(path)
+        return path
+
+    def localization(self):
+        near = next((n for n, p in PLACES.items() if abs(p["x"] - self.pose["x"]) + abs(p["y"] - self.pose["y"]) < 0.1),
+                    None)
+        return {"tracking": True, **self.pose, "place": near}
+
+    def localization_health(self):
+        return {"ok": self.loc_ok, "why": "" if self.loc_ok else "cuVSLAM lost tracking"}
+
+
+def setup(fail=None, on_arrive=None, dry_run=False):
+    be = FakeBe()
+    sk = RobotSkills(be, llm=None, locator=object(), log=lambda *a: None, dry_run=dry_run)
+    visits, conc = [], {"now": 0, "max": 0}
+
+    async def go(place):
+        visits.append(place)
+        await asyncio.sleep(0.01)
+        if fail and place in fail:
+            fail[place](be)
+            raise RobotError(f"Nav2 could not reach {place}: no valid path")
+        p = PLACES[place]
+        be.pose = {"x": p["x"], "y": p["y"], "yaw_deg": float(p["yaw"])}
+        if on_arrive:
+            on_arrive(place, be)
+        return f"arrived at {place}"
+
+    async def turn(angle_deg):
+        y = be.pose["yaw_deg"] + angle_deg
+        be.pose["yaw_deg"] = (y + 180) % 360 - 180
+        return "turned"
+
+    async def describer(image, place, heading, before):
+        conc["now"] += 1
+        conc["max"] = max(conc["max"], conc["now"])
+        await asyncio.sleep(0.03)
+        conc["now"] -= 1
+        return SceneReport(image_ok=True, summary=f"{place} 的畫面", people_count=1 if place == "seating" else 0,
+                           notable=[], anomalies=["走道上有紙箱"] if place == "room_205" else [],
+                           changes=["多了一個人"] if before else [])
+
+    if not dry_run:
+        sk.skills["navigation"].go_to_place = go
+        sk.skills["navigation"].turn = turn
+    sk.scene_describer = describer
+    return be, sk, visits, conc
+
+
+async def main():
+    shutil.rmtree(OUT, ignore_errors=True)
+
+    # 1. 完整一趟：三站 × 四面 = 12 張，描述同時最多 2 張，最後回家
+    be, sk, visits, conc = setup()
+    out = await sk.patrol(route="inspection")
+    store = sk.skills["memory"].store
+    obs = store.query(0)
+    assert visits == ["meeting_204", "room_205", "seating", "home"], visits
+    assert len(obs) == 12 and all(o.ok and o.source == "patrol" and o.run_id == 1 for o in obs), len(obs)
+    heads = sorted(round(o.heading_deg) for o in obs if o.place == "meeting_204")
+    assert heads == [-180, -90, 0, 90], heads
+    assert conc["max"] == 2, conc
+    assert be.missions == 4, "每一段各自算導航目標上限"
+    assert "(run #1) done" in out and "3/3 stops, 12/12 photos" in out and "ANOMALIES: 走道上有紙箱" in out, out
+    assert store.runs(0)[0]["status"] == "done"
+    print("  ✅ 完整一趟：三站各轉四面拍 12 張，描述在背景（同時最多 2 張），回家")
+
+    # 2. 再跑一趟：每張都跟上一趟同地點同方向那張比
+    out = await sk.patrol(route="inspection")
+    obs2 = [o for o in store.query(0) if o.run_id == 2]
+    assert len(obs2) == 12 and all(o.prev_id for o in obs2), [o.prev_id for o in obs2]
+    assert all(store.get(o.prev_id).run_id == 1 and store.get(o.prev_id).place == o.place for o in obs2)
+    assert "changes: 多了一個人" in out, out
+    print("  ✅ 第二趟：每張都跟上一趟同地點同方向的照片比較")
+
+    # 3. 205 到不了：記下原因、跳過，座位區照跑，回家
+    be, sk, visits, _ = setup(fail={"room_205": lambda be: None})
+    out = await sk.patrol()
+    assert visits == ["meeting_204", "room_205", "seating", "home"], visits
+    assert "partial" in out and "room_205: MISSED — Nav2 could not reach room_205" in out, out
+    assert len(sk.skills["memory"].store.query(0)) == 8
+    assert "room_205: Nav2" in sk.skills["memory"].store.runs(0)[0]["note"]
+    print("  ✅ 某站到不了：跳過並記原因，其他站照跑")
+
+    # 4. 開往 205 時按了 E-STOP：整趟中止，不回家
+    def estop(be):
+        be.estopped = True
+    be, sk, visits, _ = setup(fail={"room_205": estop})
+    out = await sk.patrol()
+    assert visits == ["meeting_204", "room_205"], visits
+    assert "aborted" in out and "ABORTED: E-STOP is on" in out and "seating: MISSED" in out, out
+    assert sk.skills["memory"].store.runs(0)[0]["status"] == "aborted"
+
+    # 5. 在 204 拍完後定位壞了：中止，停在原地
+    def lose(place, be):
+        if place == "meeting_204":
+            be.loc_ok = False
+    be, sk, visits, _ = setup(on_arrive=lose)
+    out = await sk.patrol()
+    assert visits == ["meeting_204"] and "ABORTED: localization is not healthy" in out, (visits, out)
+    assert len(sk.skills["memory"].store.query(0)) == 4, "204 的四張照樣存"
+    print("  ✅ E-STOP、定位壞掉：整趟中止、不硬開回家，已拍的照樣存")
+
+    # 6. 操作員說「停」（這個 tool 被取消）：記成 aborted，已拍的照片照樣在背景描述存起來
+    def slow(place, be):
+        pass
+    be, sk, visits, _ = setup(on_arrive=slow)
+    task = asyncio.ensure_future(sk.patrol())
+    while len(visits) < 2:
+        await asyncio.sleep(0.005)
+    task.cancel()
+    try:
+        await task
+        raise AssertionError("should be cancelled")
+    except asyncio.CancelledError:
+        pass
+    await asyncio.sleep(0.3)
+    st = sk.skills["memory"].store
+    assert st.runs(0)[0]["status"] == "aborted" and "stopped by the operator" in st.runs(0)[0]["note"]
+    assert len(st.query(0)) == 4 and all(o.ok for o in st.query(0)), len(st.query(0))
+    print("  ✅ 說「停」：中止並記錄，204 已拍的四張在背景描述完存起來")
+
+    # 7. dry-run：只檢查，不拍、不存；8. 路線名稱檢查
+    be, sk, visits, _ = setup(dry_run=True)
+
+    async def dry_go(place):
+        return f"[dry-run] would drive to {place}"
+    sk.skills["navigation"].go_to_place = dry_go
+    out = await sk.patrol()
+    assert out.startswith("[dry-run] patrol inspection") and "would drive to home" in out, out
+    assert sk.skills["memory"].store.query(0) == []
+    assert "unknown patrol route 'night'" in sk.check("patrol", {"route": "night"}, Turn())
+    assert sk.check("patrol", {}, Turn()) is None
+    print("  ✅ dry-run 只檢查不拍；不存在的路線會擋")
+    print("全部通過")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

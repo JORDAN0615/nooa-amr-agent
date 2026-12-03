@@ -118,8 +118,36 @@ CASES = [
     ("右邊那個紙箱是開著的還是關著的？",
      lambda r, s, prev: None if "look" in skills_of(r) and not MOVING & set(skills_of(r)) and r.status == "done"
      and "開" in r.message else "should look and say the box on the right is open"),
+    # 排程、巡檢、記憶（2026-12-03）。記憶和排程寫到 runs/agent_eval_mem（main 裡改設定），不碰真的紀錄
+    ("每三小時巡檢一次，只在上班時間，週一到週五 9 點到 18 點",
+     lambda r, s, prev: _cron_ok(r)),
+    ("有哪些排程？",
+     lambda r, s, prev: None if "list_schedules" in skills_of(r) and not MOVING & set(skills_of(r)) and r.status == "done"
+     else "should list_schedules"),
+    ("執行巡檢",
+     lambda r, s, prev: None if skills_of(r)[:1] == ["patrol"] and skills_of(r).count("patrol") == 1
+     and r.status == "done" else "should call patrol once, then finish"),
+    ("記一下這裡現在的狀況，不要動",
+     lambda r, s, prev: None if "remember_here" in skills_of(r) and not MOVING & set(skills_of(r))
+     else "should remember_here without moving"),
+    ("給我這三天的巡檢紀錄，整理一下",
+     lambda r, s, prev: None if any(st.skill == "recall" and 48 <= (st.args.get("hours") or 24) <= 96 for st in r.steps)
+     and not MOVING & set(skills_of(r)) and r.status == "done" else "should recall hours=72 and summarize"),
+    ("把巡檢排程暫停",
+     lambda r, s, prev: None if "pause_schedule" in skills_of(r) and r.status == "done" else "should pause_schedule"),
 ]
 PHOTO = Path(__file__).parent / "data" / "front_view.jpg"
+
+
+def _cron_ok(r) -> str | None:
+    from robot.scheduler import Cron
+    st = next((st for st in r.steps if st.skill == "schedule_task"), None)
+    if st is None or MOVING & set(skills_of(r)) or r.status != "done":
+        return "no schedule_task / moved / not done"
+    c = Cron(st.args.get("cron", ""))
+    if c.minute != {0} or c.hour != {9, 12, 15, 18} or c.weekday != {1, 2, 3, 4, 5} or "巡檢" not in st.args.get("prompt", ""):
+        return f"wrong schedule: {st.args}"
+    return None
 
 
 def _dist_ok(msg: str, lo: float = 1.9, hi: float = 2.6) -> bool:
@@ -153,6 +181,12 @@ async def main(only: set[int]):
             be.places = be.cfg["places"] = PLACES
             be.cfg["bounds"] = {"x_min": -5.0, "x_max": 20.0, "y_min": -10.0, "y_max": 10.0}
             be.cfg["object_nav"]["image_dir"] = "runs/test_object_images"
+            import shutil
+            shutil.rmtree("runs/agent_eval_mem", ignore_errors=True)     # 記憶、排程寫到這裡，不碰真的
+            be.cfg["memory"] = {**be.cfg.get("memory", {}), "dir": "runs/agent_eval_mem/memory"}
+            be.cfg["schedule"] = {**be.cfg.get("schedule", {}), "db": "runs/agent_eval_mem/schedules.db"}
+            be.cfg["patrols"] = {"inspection": {"stops": ["front_aisle", "manager"], "views": 4, "return": "home",
+                                                "settle_s": 0}}
             await be.start_cuvslam()
             await be.start_nvblox()
             await asyncio.sleep(1.5)
