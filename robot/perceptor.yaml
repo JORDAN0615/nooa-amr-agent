@@ -18,7 +18,7 @@ frame_id: map
 # 對照圖：Mac ~/Desktop/zed_maps/small_map_place_candidates.png（P1=home、P2=meeting_204、P3=room_205、P4=seating）。
 # 還沒在車上實際開過去確認。
 places:
-  home:        {x: 0.00, y: 0.00,  yaw: 0,    desc: "家 / 回家 / 起點 / home, where the small map starts"}
+  home:        {x: -0.50, y: 2.00, yaw: -90,  desc: "家 / 回家 / 起點 / home"}
   meeting_204: {x: 6.15, y: 0.29,  yaw: 0,    desc: "204會議室 / meeting room 204"}
   room_205:    {x: 8.07, y: -3.03, yaw: -90,  desc: "205 / room 205"}
   seating:     {x: 0.10, y: -2.67, yaw: -130, desc: "座位區 / seating area"}
