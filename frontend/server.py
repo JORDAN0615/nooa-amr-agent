@@ -246,6 +246,7 @@ class App:
             except Exception:
                 pass
         self.be = Ros2Backend(url=self.args.url)
+        self._state_dir(self.be.cfg)
         await self.be.__aenter__()
         self.be.estopped = self.estopped
         await asyncio.sleep(0.3)
@@ -306,10 +307,19 @@ class App:
         if self.llm:
             await self.llm.aclose()
 
+    def _state_dir(self, cfg: dict) -> dict:
+        """--state-dir：記憶和排程改存到那裡（測試時不碰真的紀錄和排程）。"""
+        sd = getattr(self.args, "state_dir", None)
+        if sd:
+            cfg["memory"] = {**(cfg.get("memory") or {}), "dir": str(Path(sd) / "memory")}
+            cfg["schedule"] = {**(cfg.get("schedule") or {}), "db": str(Path(sd) / "schedules.db")}
+            cfg["operator"] = {**(cfg.get("operator") or {}), "log_dir": str(Path(sd) / "agent")}
+        return cfg
+
     # ── 排程 ──
     async def schedule_loop(self) -> None:
         """每 tick_s 秒看有沒有排程到點（robot/scheduler.py）。UI server 關著的時間錯過的不補跑。"""
-        cfg = yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text()).get("schedule") or {}
+        cfg = self._state_dir(yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text())).get("schedule") or {}
         runner = ScheduleRunner(ScheduleStore.from_cfg(cfg), self._schedule_blocked, self._schedule_start,
                                 log=self.on_log)
         last = time.time()
@@ -333,23 +343,35 @@ class App:
 
     def _schedule_start(self, job):
         self.turn_label = f"排程「{job.name}」"
-        self.turn = asyncio.ensure_future(self.run_turn(job.prompt, source=job.name))
+        self.turn = asyncio.ensure_future(self._scheduled_turn(job))
         return self.turn
 
+    async def _scheduled_turn(self, job, retry_s: float = 10.0) -> tuple[str, str]:
+        """排程的那句話。規劃模型第一步就沒做出決定（DeepSeek 偶爾 60 s 逾時；2026-12-03 端到端測試遇到）、
+        什麼都還沒做時，等 retry_s 秒再試一次；已經做了任何一步、或有人按停／E-STOP，就不重試。"""
+        status, message, steps = await self.run_turn(job.prompt, source=job.name)
+        if status == "stopped" and steps == 0 and not self.estopped and not self.agent._stop.is_set():
+            self.on_log(f"[schedule] {job.name}：模型沒做出決定（{message[:80]}），{retry_s:.0f} 秒後再試一次")
+            await asyncio.sleep(retry_s)
+            if not self.estopped and not self.agent._stop.is_set():
+                status, message, steps = await self.run_turn(job.prompt, source=job.name)
+                message = f"(retried once) {message}"
+        return status, message
+
     # ── 對話 ──
-    async def run_turn(self, text: str, source: str | None = None) -> tuple[str, str]:
-        """跑一句話（操作員打的，或排程 source 觸發的）。回傳 (status, message) 給排程記錄。"""
+    async def run_turn(self, text: str, source: str | None = None) -> tuple[str, str, int]:
+        """跑一句話（操作員打的，或排程 source 觸發的）。回傳 (status, message, 做了幾步) 給排程記錄。"""
         self.push({"type": "user", "t": time.time(), "text": text, "source": source})
         try:
             r = await self.agent.handle(text)
             self.push({"type": "result", "t": time.time(), "status": r.status, "message": r.message,
                        "final": r.final, "seconds": r.seconds, "steps": len(r.steps)})
-            return r.status, r.message
+            return r.status, r.message, len([s for s in r.steps if s.skill not in ("finish", "ask_operator")])
         except Exception as e:
             self.on_log(f"[ui] 這句話執行失敗：{e!r}")
             hint = "；跟車子的連線斷了，正在自動重連，請稍後再試一次" if not self.be.ros.alive else ""
             self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}{hint}"})
-            return "failed", repr(e)
+            return "failed", repr(e), 0
 
     async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
@@ -416,6 +438,8 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 讓同網段的電腦也能開（沒有登入，小心）")
     ap.add_argument("--dry-run", action="store_true", help="agent 只規劃、不動車")
+    ap.add_argument("--state-dir", default=None,
+                    help="記憶（照片、描述）和排程存在這裡，不用 perceptor.yaml 的 runs/memory、runs/schedules.db（測試用）")
     args = ap.parse_args()
     a = App(args)
     @web.middleware

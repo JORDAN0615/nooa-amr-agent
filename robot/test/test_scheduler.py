@@ -140,6 +140,36 @@ async def main():
     r2.tick(t1730 - 20, t1730 + 1)
     assert store.runs("note204", 1)[0]["status"] == "failed"
     store.close()
+
+    # 5. UI server：排程那句話第一步模型就逾時（什麼都沒做）→ 10 秒後重試一次；做過事或按了停就不重試
+    from types import SimpleNamespace
+    from frontend.server import App
+
+    class FakeAgent:
+        def __init__(self, results):
+            self.results, self.calls, self._stop = results, 0, asyncio.Event()
+
+        async def handle(self, text):
+            self.calls += 1
+            status, nsteps = self.results.pop(0)
+            steps = [SimpleNamespace(skill="patrol")] * nsteps + [SimpleNamespace(skill="finish")] * (status == "done")
+            return SimpleNamespace(status=status, message=f"{status} {nsteps}", steps=steps, final={}, seconds=1.0)
+
+    job = SimpleNamespace(name="inspection", prompt="執行巡檢 inspection")
+    for results, calls, final in ((
+            [("stopped", 0), ("done", 1)], 2, "done"),              # 逾時 → 重試成功
+            ([("stopped", 0), ("stopped", 0)], 2, "stopped"),        # 重試也逾時 → 只重試一次
+            ([("stopped", 1)], 1, "stopped"),                        # 已經做了一步（例如被停）→ 不重試
+            ([("done", 1)], 1, "done")):
+        app = App(SimpleNamespace(dry_run=False, url=None, state_dir=None))
+        app.agent = FakeAgent(results)
+        status, message = await app._scheduled_turn(job, retry_s=0.01)
+        assert (app.agent.calls, status) == (calls, final), (results, app.agent.calls, status, message)
+    app = App(SimpleNamespace(dry_run=False, url=None, state_dir=None))
+    app.agent = FakeAgent([("stopped", 0), ("done", 1)])
+    app.agent._stop.set()                                            # 有人按了停
+    assert (await app._scheduled_turn(job, retry_s=0.01))[0] == "stopped" and app.agent.calls == 1
+    print("  ✅ 排程那句話模型逾時、什麼都沒做 → 重試一次；做過事、按了停 → 不重試")
     print("全部通過")
 
 
