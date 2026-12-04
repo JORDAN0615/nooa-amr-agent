@@ -338,7 +338,7 @@ class Ros2Backend:
         self.arm = None
         self.log: list[str] = []
         self._goals_sent = 0
-        self._failures: dict[tuple, int] = {}   # (x, y) -> 失敗次數
+        self._failures: dict[tuple, int] = {}   # (x, y) -> 這句話裡失敗幾次（new_mission 清掉）
         self.tf_cfg = cfg["tf"]
         self.health_cfg = cfg.get("localization_health", {"enabled": False})
         self._reason_since: tuple[str, float] | None = None   # (reason, 第一次看到的時間)
@@ -838,7 +838,7 @@ class Ros2Backend:
             raise RobotError("Obstacle map not confirmed. Check nvblox before navigating.")
         key = (round(x, 1), round(y, 1))
         if self._failures.get(key, 0) >= self.cfg["max_attempts_per_goal"]:
-            raise RobotError(f"Navigation to {label} already failed {self._failures[key]} times. "
+            raise RobotError(f"Navigation to {label} already failed {self._failures[key]} times in this request. "
                              "Do not retry or probe nearby points; stop and report to the operator.")
         if self._goals_sent >= self.cfg["max_goals_per_mission"]:
             raise RobotError(f"Goal limit reached ({self.cfg['max_goals_per_mission']} per mission). "
@@ -1016,9 +1016,11 @@ class Ros2Backend:
         return path
 
     def new_mission(self) -> None:
-        """agent 每處理一句新的指令就呼叫：重新計算「每次任務最多幾個目標」。
-        同一個目標失敗幾次的紀錄保留（不能換句話說就繞過）。"""
+        """agent 每處理一句新的指令就呼叫：重新計算「每次任務最多幾個目標」和「同一個目標失敗幾次」。
+        失敗次數只在同一句話裡算（擋模型一段一段試探）；下一句話可以再試（2026-12-04 Jordan：以前保留到
+        UI server 重開，車子移開、Nav2 重開後「回家」還是一直被擋）。"""
         self._goals_sent = 0
+        self._failures.clear()
 
     # ── 相機安裝位置（/tf_static，完整 3D）────────────────────────
     def _on_tf_static(self, msg: dict) -> None:

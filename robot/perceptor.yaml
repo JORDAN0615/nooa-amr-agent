@@ -44,7 +44,7 @@ nav_assumed_speed_mps: 0.3
 nav_abort_after_plan_failures: 3
 
 # 安全上限：LLM 遇到失敗時可能會自己「一段一段試探」，在真機上很危險。
-# 每個 Ros2Backend（= 每次任務）最多送幾個導航目標；同一個目標失敗幾次後就拒絕再送。
+# 每句話最多送幾個導航目標；同一句話裡同一個目標失敗幾次後就拒絕再送（下一句話重新算）。
 max_goals_per_mission: 6
 max_attempts_per_goal: 2
 

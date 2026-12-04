@@ -119,7 +119,11 @@ async def main():
 
             async def retry_limit():
                 await expect_error(be.navigate_pose(16.0, 0.0, 0), "ABORTED")   # 第 2 次失敗
-                await expect_error(be.navigate_pose(16.0, 0.0, 0), "already failed 2 times")
+                await expect_error(be.navigate_pose(16.0, 0.0, 0), "already failed 2 times in this request")
+                n = len(fake.goals)
+                be.new_mission()                                                  # 下一句話：可以再試
+                await expect_error(be.navigate_pose(16.0, 0.0, 0), "ABORTED")
+                assert len(fake.goals) == n + 1, "下一句話應該真的再送一次目標"
 
             async def cancel_mid_way():
                 fake.speed = 0.5
@@ -279,7 +283,7 @@ async def main():
                              ("拒絕範圍外座標", pose_outside_bounds),
                              ("導航到任意座標", nav_pose),
                              ("Nav2 ABORTED 轉成清楚的錯誤", aborted),
-                             ("同一目標失敗 2 次後拒絕再送", retry_limit),
+                             ("同一句話裡同一目標失敗 2 次後拒絕再送，下一句話可以再試", retry_limit),
                              ("中途取消", cancel_mid_way),
                              ("緊急停止：零速度、跟隨停、取消目標、鎖住直到解除", estop),
                              ("TF 組出的 map 位置 = 真實位置（不是 odom）", tf_pose),
