@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import threading
+import time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -307,6 +308,31 @@ async def main():
             r = await RobotAgent(dry, p, cfg, log).handle("重新定位")
             assert "[dry-run] would re-localize" in r.steps[0].result, r.steps[0]
             print("  ✅ dry-run 的 relocalize 只說會做什麼，不動")
+
+            # 13. 模型還在想時按停：馬上停（不用等到 decide_timeout_s 300 s），這一步不執行、不送導航目標
+            class Hang:
+                cancelled = False
+
+                async def next_action(self, obs, rules=""):
+                    try:
+                        await asyncio.sleep(30)
+                    except asyncio.CancelledError:
+                        Hang.cancelled = True
+                        raise
+                    return A("go_to_place", place="shelf_a")
+            n = len(goals(fake))
+            ag = RobotAgent(skills, Hang(), cfg, log)
+            t = asyncio.ensure_future(ag.handle("去 A 貨架"))
+            await asyncio.sleep(0.5)
+            t0 = time.monotonic()
+            ag.request_stop()
+            r = await t
+            assert time.monotonic() - t0 < 1.0, time.monotonic() - t0
+            assert r.status == "stopped" and "模型還在決定第 1 步" in r.message and r.steps == [], r
+            assert Hang.cancelled and len(goals(fake)) == n, "模型的請求被取消，車子沒動"
+            ag._stop.set()                                   # 上一步一做完就按了停：不再問模型
+            assert await ag._decide(Hang().next_action(None), 5.0) is None
+            print("  ✅ 模型還在想時按停：馬上停、請求取消、沒送導航目標（不用等 300 s）")
 
             # 9. 每句話一行 JSON 紀錄
             lines = [json.loads(l) for f in sorted(__import__("pathlib").Path("runs/test_agent").glob("*.jsonl"))

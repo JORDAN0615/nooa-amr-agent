@@ -183,7 +183,8 @@ relocalization:
 # 操作員 agent（robot/agent.py）：人說一句話，agent 一步一步選技能（go_to_place / go_to_object / look_for…）。
 operator:
   max_steps: 8              # 一句話最多幾步（含 finish / ask_operator）
-  decide_timeout_s: 60      # 每一步決策最多等多久；逾時就停下來回報（不會自己亂動）
+  decide_timeout_s: 300     # 每一步決策最多等多久；逾時就停下來回報（不會自己亂動）。2026-12-04 從 60 放寬：
+                            # 整理整份巡檢紀錄時一步要寫 3000+ tokens，60 s 寫不完。等的時候按「停」會馬上停
   max_invalid: 2            # 模型連續給出不合格的決定幾次就停
   max_retries_same: 1       # 同一個失敗的動作最多再試幾次
   max_recoveries_per_request: 2   # 每句話最多修幾次定位（操作員要求的＋開車途中自動的）；不用每小時額度

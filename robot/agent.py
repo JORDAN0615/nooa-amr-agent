@@ -48,7 +48,7 @@ from robot.paths import project_path
 from robot.localization import LocalizationService, RelocalizationPolicy
 from robot.skills import CATALOG, MOVING_TOOLS, RobotSkills, Turn, pose_source, skills_guide  # noqa: F401
 
-AGENT_DEFAULTS = {"max_steps": 8, "decide_timeout_s": 60, "max_invalid": 2, "max_retries_same": 1,
+AGENT_DEFAULTS = {"max_steps": 8, "decide_timeout_s": 300, "max_invalid": 2, "max_retries_same": 1,
                   "max_recoveries_per_request": 2,
                   "log_dir": "runs/agent", "rules_path": str(Path(__file__).with_name("AGENT.md"))}
 
@@ -226,6 +226,28 @@ class RobotAgent:
         await asyncio.gather(run, return_exceptions=True)
         return None
 
+    async def _decide(self, ask, timeout_s: float):
+        """等規劃模型決定下一步（最多 timeout_s 秒，逾時丟 TimeoutError）。操作員說停就不等了：請求也斷掉
+        （model_call 負責），回傳 None。不這樣的話，按「停」要等模型想完（最多 timeout_s）才會停。"""
+        if self._stop.is_set():                           # 上一步一做完就按了停：不用再問模型
+            ask.close()
+            return None
+        call = asyncio.ensure_future(model_call(ask, timeout_s))
+        stop = asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait({call, stop}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            call.cancel()
+            stop.cancel()
+            await asyncio.gather(call, stop, return_exceptions=True)
+            raise
+        if call.done():
+            stop.cancel()
+            return call.result()                          # 逾時、模型錯誤照樣往上丟
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        return None
+
     async def handle(self, request: str) -> TurnResult:
         t0 = time.monotonic()
         c = self.cfg
@@ -254,7 +276,7 @@ class RobotAgent:
             try:
                 ask = self.planner.next_action(obs, rules, images=images) if images else \
                     self.planner.next_action(obs, rules)
-                a = await model_call(ask, c["decide_timeout_s"])      # 逾時或被停：請求真的斷掉，不佔 DeepSeek
+                a = await self._decide(ask, c["decide_timeout_s"])     # 逾時或被停：請求真的斷掉，不佔 DeepSeek
             except Exception as e:                       # 模型掛掉：停下來，不猜使用者的意思
                 status, message = "stopped", (
                     f"the planner model did not decide within {c['decide_timeout_s']} s; nothing more was done. "
@@ -264,6 +286,10 @@ class RobotAgent:
                 self._emit("error", step=i, message=message)
                 break
             dsec = round(time.monotonic() - td, 1)
+            if a is None:                                # 模型還在想時操作員說停
+                status, message = "stopped", f"已依照指示停止（模型還在決定第 {i} 步，這一步沒有執行）。"
+                self.log(f"[agent] 操作員要求停止：模型想了 {dsec} s 還沒決定第 {i} 步，不等了")
+                break
             images = []                                  # 照片只附一步
             why = validate(a, self.s, steps, c["max_retries_same"], request, known)
             if why:
