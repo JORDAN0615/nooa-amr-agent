@@ -17,14 +17,14 @@ const COLORS = { yolo: "#5ed3dc", other: "rgba(214,211,209,.5)", cand: "rgba(224
 const S = {
   ws: null, cfg: null, cams: {}, active: new Map(),
   yolo: null, yoloHoldUntil: 0, dino: null, dinoHoldUntil: 0,
-  steps: new Map(), thinking: null, busy: false,
+  steps: new Map(), thinking: null, busy: false, online: null,
 };
 
 // ── 連線 ─────────────────────────────────────────────────────────
 function connect() {
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   S.ws = ws;
-  ws.onopen = () => setStat("#conn", "已連線", "ok");
+  ws.onopen = () => { S.online = null; setStat("#conn", "已連線", "ok"); };      // hello／robot 會再說車子有沒有連上
   ws.onclose = () => { setStat("#conn", "重新連線中", "bad"); setTimeout(connect, 1500); };
   ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (e) { console.error(e); } };
 }
@@ -51,6 +51,7 @@ function handle(m) {
 function onHello(m) {
   S.cfg = m.config;
   $("#dry").classList.toggle("hidden", !S.cfg.dry_run);
+  if (S.cfg.online != null) setOnline(S.cfg.online);
   const cams = S.cfg.cameras; S.cams = {};
   const main = $("#cam-front");
   $(".cam-name", main).textContent = cams[0].name;
@@ -114,9 +115,11 @@ function onResult(m) {
   head.appendChild(document.createTextNode({ done: "完成", asked: "需要你回答", stopped: "已停止" }[m.status] || m.status));
   b.append(head, document.createTextNode(m.message));
   if (m.final) {
-    const meta = el("div", "meta");
-    meta.append(el("span", null, `(${m.final.x}, ${m.final.y}) ${m.final.yaw_deg}°${m.final.place ? " " + m.final.place : ""}`),
-                el("span", null, `定位 ${m.final.localization}`), el("span", null, `${m.steps} 步 · ${m.seconds} s`));
+    const meta = el("div", "meta"), f = m.final;
+    if (f.connected === false) meta.append(el("span", null, "車子沒連上（離線模式）"));
+    else meta.append(el("span", null, f.x == null ? "位置不明" : `(${f.x}, ${f.y}) ${f.yaw_deg}°${f.place ? " " + f.place : ""}`),
+                     el("span", null, `定位 ${f.localization}`));
+    meta.append(el("span", null, `${m.steps} 步 · ${m.seconds} s`));
     b.appendChild(meta);
   }
   msg.append(av, b); box.appendChild(msg); scroll(box);
@@ -215,9 +218,23 @@ function onRobot(m) {
   if (m.estop != null && m.estop !== document.body.classList.contains("estopped")) {
     $("#estop-banner").classList.toggle("hidden", !m.estop); document.body.classList.toggle("estopped", m.estop);
   }
-  if (m.x != null) setStat("#pose", `${m.x}, ${m.y} · ${m.yaw_deg}°${m.place ? " · " + m.place : ""}`);
-  if (m.localization != null) setStat("#loc", "定位 " + m.localization, m.localization_ok ? "ok" : "bad");
+  if (m.online != null) setOnline(m.online);
+  if (m.online === false) { setStat("#pose", "—"); setStat("#loc", "定位 —"); }   // 離線：不顯示舊的位置
+  else {
+    if (m.x != null) setStat("#pose", `${m.x}, ${m.y} · ${m.yaw_deg}°${m.place ? " · " + m.place : ""}`);
+    if (m.localization != null) setStat("#loc", "定位 " + m.localization, m.localization_ok ? "ok" : "bad");
+  }
   if (m.busy !== S.busy) setBusy(!!m.busy);
+}
+// 車子有沒有連上（UI server 跟車子的連線；不是瀏覽器跟 UI server 的連線）
+const PROMPT_HINT = { on: "輸入指令，例如：走到紙箱前面", off: "車子沒連上：可以查記憶、管排程，例如：今天巡檢有什麼異常？" };
+function setOnline(on) {
+  if (S.online === on) return;
+  S.online = on;
+  $("#offline-banner").classList.toggle("hidden", on);
+  document.body.classList.toggle("offline", !on);
+  if (S.ws && S.ws.readyState === 1) setStat("#conn", on ? "已連線" : "車子沒連上", on ? "ok" : "bad");
+  $("#prompt").placeholder = on ? PROMPT_HINT.on : PROMPT_HINT.off;
 }
 
 // ── 畫框 ─────────────────────────────────────────────────────────

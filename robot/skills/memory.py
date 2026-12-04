@@ -140,7 +140,7 @@ class Memory(RobotSkill):
             raise RobotError(f"record #{o.id} at {where} was stored without a description: {o.error}")
         return f"remembered as record #{o.id}: " + _line(o, self.store, with_time=False)
 
-    @tool(moving=False)
+    @tool(moving=False, offline=True)
     async def recall(self,
                      hours: Annotated[float, Field(description=(
                          "recall: how far back to look, in hours (這三天 = 72; 今天 = hours since midnight)."))] = 24,

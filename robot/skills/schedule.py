@@ -45,7 +45,7 @@ class Schedule(RobotSkill):
     def min_interval_min(self) -> float:
         return float((self.be.cfg.get("schedule") or {}).get("min_interval_min", 30))
 
-    @tool(moving=False)
+    @tool(moving=False, offline=True)
     async def schedule_task(self, job: Annotated[str, JOB],
                             cron: Annotated[str, Field(description=(
                                 "schedule_task: 5-field cron in local time: minute hour day month weekday "
@@ -58,7 +58,7 @@ class Schedule(RobotSkill):
         j, new = self.store.upsert(job.strip(), cron.strip(), prompt.strip())
         nxt = Cron(j.cron).next_times(time.time(), 3)
         return (f"{'saved new' if new else 'updated'} schedule '{j.name}': cron '{j.cron}', request "
-                f"'{j.prompt}'; next runs: {', '.join(fmt(t) for t in nxt)}")
+                f"'{j.prompt}'; next runs: {', '.join(fmt(t) for t in nxt)}" + self._offline_note())
 
     def check_schedule_task(self, args: dict, turn: Turn) -> str | None:
         job, cron, prompt = (args.get(k, "").strip() for k in ("job", "cron", "prompt"))
@@ -78,7 +78,7 @@ class Schedule(RobotSkill):
             return "prompt must be 1-300 characters"
         return None
 
-    @tool(moving=False)
+    @tool(moving=False, offline=True)
     async def list_schedules(self) -> str:
         """All schedules with their times, request, next run, and the results of their last runs (done,
         skipped and why, failed)."""
@@ -94,6 +94,13 @@ class Schedule(RobotSkill):
                 out.append(f"  {fmt(r['due'])}: {r['status']}" + (f" — {r['message'][:160]}" if r["message"] else ""))
         return "\n".join(out)
 
+    def _offline_note(self) -> str:
+        """車子沒連上時建立／恢復排程：提醒到點時還沒連上會跳過（不要讓操作員以為排好就一定會跑）。"""
+        if self.ctx.connected:
+            return ""
+        return (". NOTE: the robot is not connected right now; if it is still not connected at a run time, that "
+                "run is skipped (tell the operator).")
+
     def _need(self, job: str):
         j = self.store.get(job)
         if j is None:
@@ -101,22 +108,22 @@ class Schedule(RobotSkill):
             raise RobotError(f"no schedule named '{job}' (schedules: {names or 'none'})")
         return j
 
-    @tool(moving=False)
+    @tool(moving=False, offline=True)
     async def pause_schedule(self, job: Annotated[str, JOB]) -> str:
         """Stop a schedule from running until resumed (it is kept)."""
         self._need(job)
         self.store.set_enabled(job, False)
         return f"schedule '{job}' paused"
 
-    @tool(moving=False)
+    @tool(moving=False, offline=True)
     async def resume_schedule(self, job: Annotated[str, JOB]) -> str:
         """Let a paused schedule run again. Returns the next run time."""
         j = self._need(job)
         self.store.set_enabled(job, True)
         nxt = Cron(j.cron).next_after(time.time())
-        return f"schedule '{job}' resumed; next run {fmt(nxt) if nxt else 'never'}"
+        return f"schedule '{job}' resumed; next run {fmt(nxt) if nxt else 'never'}" + self._offline_note()
 
-    @tool(moving=False)
+    @tool(moving=False, offline=True)
     async def delete_schedule(self, job: Annotated[str, JOB]) -> str:
         """Delete a schedule (its past run records stay)."""
         self._need(job)

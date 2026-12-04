@@ -27,10 +27,11 @@ from nooa import Skill
 from pydantic.fields import FieldInfo
 
 
-def tool(*, moving: bool):
-    """標記 skill 的方法是一個 tool。moving=True：會讓車子動（「不要動」時不能用）。"""
+def tool(*, moving: bool, offline: bool = False):
+    """標記 skill 的方法是一個 tool。moving=True：會讓車子動（「不要動」時不能用）。
+    offline=True：車子沒連上也能用（只讀寫這台電腦上的資料，例如記憶庫、排程庫）。"""
     def deco(fn):
-        fn.__robot_tool__ = {"moving": moving}
+        fn.__robot_tool__ = {"moving": moving, "offline": offline}
         return fn
     return deco
 
@@ -51,6 +52,7 @@ class ToolSpec:
     moving: bool
     params: list[Param]
     doc: str
+    offline: bool = False  # 車子沒連上也能用
 
     def signature(self) -> str:
         return f"{self.name}(" + ", ".join(p.name if p.required else f"{p.name}?" for p in self.params) + ")"
@@ -98,14 +100,16 @@ class RobotSkill(Skill):
                     desc = next((e.description for e in extra if isinstance(e, FieldInfo) and e.description), "")
                 required = p.default is inspect.Parameter.empty
                 params.append(Param(p.name, typ, required, None if required else p.default, desc))
-            out.append(ToolSpec(attr, cls.name, meta["moving"], params, _clean(fn.__doc__)))
+            out.append(ToolSpec(attr, cls.name, meta["moving"], params, _clean(fn.__doc__), meta["offline"]))
         return out
 
     @classmethod
-    def guide(cls) -> str:
-        """給模型看的段落：這個 skill 的規則＋它的 tools。"""
+    def guide(cls, offline: bool = False) -> str:
+        """給模型看的段落：這個 skill 的規則＋它的 tools。offline=True：只列車子沒連上也能用的 tools。"""
         lines = [f"## {cls.title} (`{cls.name}`)", "", _clean(cls.__doc__), "", "Tools:"]
         for t in cls.tool_specs():
+            if offline and not t.offline:
+                continue
             lines.append(f"- `{t.signature()}`{' — MOVES the robot' if t.moving else ' — does not move'}. "
                          + " ".join(t.doc.split()))
             for p in t.params:

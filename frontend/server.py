@@ -10,6 +10,10 @@
   - DINO 框：robot.object_nav.OBSERVERS（look_for / go_to_object 每次偵測都通知：照片、候選框、選中的框）
   - agent 過程：RobotAgent.on_event（每一步選的 tool、參數、理由、結果）＋ log 文字
 同時只跑一句話；執行中可以按「停」（跟終端機說「停」一樣）。
+
+車子沒連上（車子關機、重開後 rosbridge 還沒起來）時 agent 用離線模式（robot/offline_backend.py）：可以查記憶、
+管排程、回答問題，要用到車的 tool 一律拒絕、不送任何東西；排程到點照樣跳過。連上後自動換成真的連線，
+換的時候一定等正在跑的那句話做完（一句話跑到一半不換 agent），前面的對話保留。
 """
 from __future__ import annotations
 
@@ -63,6 +67,9 @@ class App:
         self.cfg = yaml.safe_load((HERE / "config.yaml").read_text())
         self.hub = Hub()
         self.be = self.llm = self.agent = None
+        self.online = False            # agent 現在用的是連上車子的連線（False：離線模式或還在啟動）
+        self._ready = None             # 連上了、還沒換上的 (連線, svc, policy)：等沒有指令在跑時換
+        self._perc_check = 0.0
         self.estopped = False          # 緊急停止鎖住（重連後也要保持）
         self.turn: asyncio.Task | None = None
         self.turn_label = ""                         # 正在跑的是誰的指令（操作員／排程「巡檢」）
@@ -138,20 +145,19 @@ class App:
         self.yolo_last = d
         self.push({"type": "yolo", "t": time.time(), **d}, keep=False)
 
+    def busy(self) -> bool:
+        return self.turn is not None and not self.turn.done()
+
     async def robot_loop(self) -> None:
+        next_try = 0.0
         while True:
             await asyncio.sleep(1.0)
-            busy = self.turn is not None and not self.turn.done()
-            if self.be is not None and not self.be.ros.alive and not busy:     # agent 的連線斷了：重連
-                self.on_log("[ui] agent 的 rosbridge 連線斷了，重新連線…")
-                try:
-                    await self.connect_agent()
-                except Exception as e:
-                    self.on_log(f"[ui] 重新連線失敗（{e!r}），稍後再試")
-                    await asyncio.sleep(3.0)
-                continue
-            if (self.be is not None and not self.be.cuvslam and not busy
-                    and time.monotonic() - getattr(self, "_perc_check", 0) > 10):
+            self.robot_tick()
+            if self._ready is None and (self.be is None or not self.be.ros.alive) and time.monotonic() >= next_try:
+                if not await self.try_connect():                 # 沒連上或連線斷了：重連；連不上就用離線模式
+                    next_try = time.monotonic() + 3.0
+            elif (self.online and self._ready is None and not self.be.cuvslam and not self.busy()
+                    and time.monotonic() - self._perc_check > 10):
                 self._perc_check = time.monotonic()       # 連上時 Perceptor 沒開：每 10 s 看一次，開了就重連（啟用導航／定位）
                 if self.be.ros.latest(self.be.t["vslam_status"], max_age_s=2.0) is not None or \
                         await self._vslam_up():
@@ -160,15 +166,31 @@ class App:
                         await self.connect_agent()
                     except Exception as e:
                         self.on_log(f"[ui] 重新連線失敗（{e!r}），稍後再試")
-                    continue
-            if not self.be or not self.agent or not self.hub.clients:
+            if not self.agent or not self.hub.clients:
                 continue
             try:
                 st = self.agent.s.state()
             except Exception as e:
                 st = {"error": repr(e)}
-            self.push({"type": "robot", "t": time.time(), "busy": self.turn is not None and not self.turn.done(),
+            self.push({"type": "robot", "t": time.time(), "busy": self.busy(), "online": self.online,
                        "dry_run": self.args.dry_run, "estop": self.estopped, **st}, keep=False)
+
+    def robot_tick(self) -> None:
+        """連上了就等沒有指令在跑時換上；連線斷了、又沒在跑指令，就先換成離線模式。"""
+        if self._ready is not None and not self.busy():
+            self._apply_ready()
+        if self.online and self._ready is None and not self.be.ros.alive and not self.busy():
+            self.go_offline("agent 的 rosbridge 連線斷了")
+
+    async def try_connect(self) -> bool:
+        """試著連上車子。連不上：還沒有 agent 就先用離線模式（之後每次失敗不再印，免得洗版）。"""
+        try:
+            await self.connect_agent()
+            return True
+        except Exception as e:
+            if self.agent is None or (self.online and not self.busy()):
+                self.go_offline(f"連不上車子（{e!r}）")
+            return False
 
     async def estop(self) -> None:
         """E-STOP：先鎖住、中斷 agent，再叫車停（零速度、跟隨停、取消所有 Nav2 目標）。
@@ -229,44 +251,71 @@ class App:
         self.llm = get_llm_client("deepseek")
         object_nav.OBSERVERS.append(self.on_dino)
         asyncio.ensure_future(self.camera_loop())
-        asyncio.ensure_future(self.robot_loop())
         asyncio.ensure_future(self.cam_link_loop())
         asyncio.ensure_future(self.schedule_loop())
-        try:
-            await self.connect_agent()
-        except Exception as e:                                     # 車子還沒好：robot_loop 會一直重試
-            self.on_log(f"[ui] 連不上車子（{e!r}），會自動重試")
+        await self.try_connect()                                   # 車子還沒好：先用離線模式，robot_loop 會一直重試
+        asyncio.ensure_future(self.robot_loop())
+
+    def _make_agent(self, be, svc=None, policy=None) -> RobotAgent:
+        skills = RobotSkills(be, self.llm, svc, policy, dry_run=self.args.dry_run, log=self.on_log)
+        agent = RobotAgent(skills, LlmPlanner(self.llm), be.cfg.get("operator"), log=self.on_log)
+        agent.turns = self.agent.turns if self.agent else []      # 換連線後記得前面說過的話
+        agent.on_event = self.on_agent_event
+        return agent
+
+    def go_offline(self, why: str) -> None:
+        """agent 換成離線模式（只在沒有指令在跑時呼叫）。"""
+        from robot.offline_backend import OfflineBackend
+        self.agent = self._make_agent(OfflineBackend())
+        self.online = False
+        self.on_log(f"[ui] {why}：agent 先用離線模式（可以查記憶、管排程、回答問題；要用到車子的指令會拒絕），"
+                    "連上後自動切換")
 
     async def connect_agent(self) -> None:
-        """agent 用的連線（控制車子、TF、狀態）。斷線時 robot_loop 會再呼叫一次。"""
+        """agent 用的連線（控制車子、TF、狀態）。斷線時 robot_loop 會再呼叫一次。
+        連上後先放在 _ready，沒有指令在跑時才換上（_apply_ready）：一句話跑到一半不換 agent。"""
         from robot.ros2_backend import Ros2Backend
-        if self.be is not None:
-            try:
-                await self.be.__aexit__(None, None, None)
-            except Exception:
-                pass
-        self.be = Ros2Backend(url=self.args.url)
-        await self.be.__aenter__()
-        self.be.estopped = self.estopped
+        be = Ros2Backend(url=self.args.url)
+        try:
+            await be.__aenter__()
+        except BaseException:
+            await _close(be)
+            raise
         await asyncio.sleep(0.3)
         perception = True
         try:                    # Perceptor 沒開（例如停掉在錄 bag）時照樣連上：看、找人、問答都能用，只有導航和定位會拒絕
-            await self.be.start_cuvslam()
-            await self.be.start_nvblox()
+            await be.start_cuvslam()
+            await be.start_nvblox()
         except RobotError as e:
             perception = False
             self.on_log(f"[ui] 感知沒在跑，導航／定位先不能用，其他能力照常：{e}")
         svc = policy = None
-        rc = self.be.cfg.get("relocalization", {})
+        rc = be.cfg.get("relocalization", {})
         if perception and rc.get("enabled") and not self.args.dry_run:
-            svc = LocalizationService(self.be)
+            svc = LocalizationService(be)
             await svc.start()
             policy = RelocalizationPolicy(rc)
-        skills = RobotSkills(self.be, self.llm, svc, policy, dry_run=self.args.dry_run, log=self.on_log)
-        turns = self.agent.turns if self.agent else []          # 重連後記得前面說過的話
-        self.agent = RobotAgent(skills, LlmPlanner(self.llm), self.be.cfg.get("operator"), log=self.on_log)
-        self.agent.turns = turns
-        self.agent.on_event = self.on_agent_event
+        if self._ready is not None:                                 # 之前連上但還沒換上的：用新的
+            asyncio.ensure_future(_close(self._ready[0]))
+        self._ready = (be, svc, policy)
+        if self.busy():
+            self.on_log("[ui] 連上 rosbridge；等這句話做完再換上")
+        else:
+            self._apply_ready()
+
+    def _apply_ready(self) -> None:
+        """把 connect_agent 準備好的連線換上（只在沒有指令在跑時呼叫）。"""
+        be, svc, policy = self._ready
+        self._ready = None
+        if not be.ros.alive:                                         # 等的時候又斷了：robot_loop 會再連
+            asyncio.ensure_future(_close(be))
+            return
+        old, self.be = self.be, be
+        be.estopped = self.estopped                                  # 等的時候可能按了 E-STOP
+        self.agent = self._make_agent(be, svc, policy)
+        self.online = True
+        if old is not None and old is not be:
+            asyncio.ensure_future(_close(old))
         self.on_log(f"[ui] 連上 rosbridge，agent 就緒（dry-run={self.args.dry_run}）")
 
     async def cam_link_loop(self) -> None:
@@ -301,8 +350,10 @@ class App:
         if self.turn and not self.turn.done():
             self.agent.request_stop()
             await asyncio.sleep(1.0)
+        if self._ready is not None:
+            await _close(self._ready[0])
         if self.be:
-            await self.be.__aexit__(None, None, None)
+            await _close(self.be)
         if self.llm:
             await self.llm.aclose()
 
@@ -323,7 +374,7 @@ class App:
             last = now
 
     def _schedule_blocked(self) -> str | None:
-        if self.agent is None:
+        if self.agent is None or not self.online:                  # 離線模式照樣跳過（排程多半要用車）
             return "not connected to the robot"
         if self.estopped:
             return "E-STOP is on"
@@ -359,7 +410,8 @@ class App:
             return r.status, r.message, len([s for s in r.steps if s.skill not in ("finish", "ask_operator")])
         except Exception as e:
             self.on_log(f"[ui] 這句話執行失敗：{e!r}")
-            hint = "；跟車子的連線斷了，正在自動重連，請稍後再試一次" if not self.be.ros.alive else ""
+            hint = ("；跟車子的連線斷了，正在自動重連，請稍後再試一次"
+                    if self.online and self.be is not None and not self.be.ros.alive else "")
             self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}{hint}"})
             return "failed", repr(e), 0
 
@@ -370,7 +422,8 @@ class App:
         await self.hub.send(ws, {"type": "hello", "config": {
             "cameras": [{k: c.get(k) for k in ("id", "name", "enabled", "yolo")} for c in self.cfg["cameras"]],
             "yolo_tools": self.cfg["yolo_tools"], "dino_tools": self.cfg["dino_tools"],
-            "overlay_hold_s": self.cfg["overlay_hold_s"], "dry_run": self.args.dry_run},
+            "overlay_hold_s": self.cfg["overlay_hold_s"], "dry_run": self.args.dry_run,
+            "online": self.online if self.agent is not None else None},
             "history": self.history})
         async for m in ws:
             if m.type != WSMsgType.TEXT:
@@ -397,12 +450,19 @@ class App:
                 elif self.estopped:
                     await self.hub.send(ws, {"type": "busy", "text": "緊急停止中；要先按「解除急停」才能下指令"})
                 elif self.agent is None:
-                    await self.hub.send(ws, {"type": "busy", "text": "還沒連上車子"})
+                    await self.hub.send(ws, {"type": "busy", "text": "agent 還在啟動，請過幾秒再試"})
                 else:
                     self.turn_label = "操作員的指令"
                     self.turn = asyncio.ensure_future(self.run_turn(d["text"].strip()))
         self.hub.clients.discard(ws)
         return ws
+
+
+async def _close(be) -> None:
+    try:
+        await be.__aexit__(None, None, None)
+    except Exception:
+        pass
 
 
 def _shrink(raw: bytes, maxw: int, q: int, PILImage):

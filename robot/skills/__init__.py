@@ -47,10 +47,29 @@ CATALOG = _catalog()
 MOVING_TOOLS = tuple(n for n, t in CATALOG.items() if t.moving)
 
 
-def skills_guide() -> str:
-    """給規劃模型看的 # Skills 段落：每個 skill 的規則和 tools（從程式產生，跟實作不會對不上）。"""
-    return "# Skills\n\nEach skill has usage rules and tools. Choose tools only from this list.\n\n" + \
-        "\n\n".join(cls.guide() for cls in SKILLS)
+OFFLINE_TOOLS = tuple(n for n, t in CATALOG.items() if t.offline)
+
+OFFLINE_NOTE = ("**The robot is NOT connected right now.** Only the tools below work: they read and write data kept on "
+                "this computer (stored records, schedules). Everything else (driving, turning, photos, looking for "
+                "objects or people, following, where_am_i, relocalize, remember_here, patrol) is unavailable until "
+                "the robot is connected again. If the request needs any of that, use finish to tell the operator "
+                "the robot is not connected and nothing was done; do not guess where the robot is or what it sees.")
+
+
+def skills_guide(offline: bool = False) -> str:
+    """給規劃模型看的 # Skills 段落：每個 skill 的規則和 tools（從程式產生，跟實作不會對不上）。
+    offline=True（車子沒連上）：開頭說明車子沒連上，只列不用車的 tools，沒有這種 tool 的 skill 整段不列。"""
+    if not offline:
+        return "# Skills\n\nEach skill has usage rules and tools. Choose tools only from this list.\n\n" + \
+            "\n\n".join(cls.guide() for cls in SKILLS)
+    return "# Skills\n\n" + OFFLINE_NOTE + "\n\n" + \
+        "\n\n".join(cls.guide(offline=True) for cls in SKILLS if any(t.offline for t in cls.tool_specs()))
+
+
+def needs_robot(name: str) -> str:
+    """車子沒連上時叫了要車的 tool：給模型的拒絕原因。"""
+    return (f"{name} needs the robot, which is not connected right now; nothing was sent to the robot. "
+            f"Tools that work now: {', '.join(OFFLINE_TOOLS)}. Tell the operator the robot is not connected.")
 
 
 class RobotSkills:
@@ -70,6 +89,11 @@ class RobotSkills:
         self.max_recoveries = max_recoveries
         self.skills: dict[str, RobotSkill] = {cls.name: cls(self) for cls in SKILLS}
 
+    @property
+    def connected(self) -> bool:
+        """車子有沒有連上（離線模式的 OfflineBackend 是 False；Ros2Backend 和測試用的假後端沒有這個欄位＝有連上）。"""
+        return getattr(self.be, "connected", True)
+
     # ── tool 表 ──────────────────────────────────────────────────
     def tool(self, name: str):
         """名稱 → 綁好 skill 的 tool 方法。"""
@@ -84,6 +108,8 @@ class RobotSkills:
     def check(self, name: str, args: dict, turn: Turn) -> str | None:
         """執行前檢查：必填參數、該 skill 的 check_<tool>。不能執行就回傳原因。"""
         spec = CATALOG[name]
+        if not self.connected and not spec.offline:
+            return needs_robot(name)
         missing = [p.name for p in spec.params if p.required and
                    (args.get(p.name) is None or (isinstance(args[p.name], str) and not args[p.name].strip()))]
         if missing:
@@ -92,6 +118,8 @@ class RobotSkills:
 
     async def call(self, name: str, args: dict) -> str:
         spec = CATALOG[name]
+        if not self.connected and not spec.offline:          # check 已經擋了；這裡是保險
+            raise RobotError(needs_robot(name))
         return await self.tool(name)(**{p.name: args[p.name] for p in spec.params if args.get(p.name) is not None})
 
     def take_images(self) -> list:
@@ -101,6 +129,9 @@ class RobotSkills:
 
     # ── 共用 ─────────────────────────────────────────────────────
     def state(self) -> dict:
+        if not self.connected:                               # 離線：沒有位置可報，不拿舊的位置充數
+            return {"x": None, "y": None, "yaw_deg": None, "place": None, "localization_ok": False,
+                    "localization": self.be.localization_health()["why"], "connected": False}
         loc = self.be.localization()
         h = self.be.localization_health()
         why = h.get("why")
@@ -149,5 +180,5 @@ class RobotSkills:
         return f"arrived at {label}"
 
 
-__all__ = ["CATALOG", "MOVING_TOOLS", "SKILLS", "RobotSkill", "RobotSkills", "ToolSpec", "Turn", "pose_source",
+__all__ = ["CATALOG", "MOVING_TOOLS", "OFFLINE_TOOLS", "SKILLS", "RobotSkill", "RobotSkills", "ToolSpec", "Turn", "pose_source",
            "skills_guide", "tool"]

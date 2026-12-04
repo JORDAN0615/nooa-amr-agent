@@ -53,10 +53,11 @@ AGENT_DEFAULTS = {"max_steps": 8, "decide_timeout_s": 60, "max_invalid": 2, "max
                   "log_dir": "runs/agent", "rules_path": str(Path(__file__).with_name("AGENT.md"))}
 
 
-def load_rules(path: str) -> tuple[str, str]:
+def load_rules(path: str, offline: bool = False) -> tuple[str, str]:
     """給規劃模型的規則 = AGENT.md（跨領域的規則）＋ # Skills（每個 skill 的規則和 tools，從 robot/skills 產生）。
-    每句話都重讀，改了 md 不用重開程式。回傳 (內容, 短雜湊)；雜湊寫進紀錄，之後才比得出改規則前後的差別。"""
-    text = Path(path).read_text().rstrip() + "\n\n" + skills_guide() + "\n"
+    每句話都重讀，改了 md 不用重開程式。回傳 (內容, 短雜湊)；雜湊寫進紀錄，之後才比得出改規則前後的差別。
+    offline=True：車子沒連上，# Skills 只列不用車的 tools（skills_guide）。"""
+    text = Path(path).read_text().rstrip() + "\n\n" + skills_guide(offline) + "\n"
     return text, hashlib.sha1(text.encode()).hexdigest()[:8]
 
 
@@ -230,7 +231,7 @@ class RobotAgent:
         c = self.cfg
         self.s.be.new_mission()                          # 每句話重新計算目標上限
         self.s.recoveries, self.s.max_recoveries = 0, c["max_recoveries_per_request"]   # 修定位的次數也是每句話
-        rules, self.rules_hash = load_rules(c["rules_path"])
+        rules, self.rules_hash = load_rules(c["rules_path"], offline=not self.s.connected)
         st = self.s.state()                              # 這句話開始時的位置：由程式記，不靠模型
         start = {k: st[k] for k in ("x", "y", "yaw_deg", "place")}
         known = {"request_start": start, **{f"earlier_turns[{i}].ended_at": t.ended_at
@@ -315,7 +316,7 @@ class RobotAgent:
         """每句話一行 JSON（runs/agent/YYYYMMDD.jsonl），事後查 agent 為什麼這樣做。"""
         d = project_path(self.cfg["log_dir"])
         d.mkdir(parents=True, exist_ok=True)
-        rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "dry_run": self.s.dry_run,
+        rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "dry_run": self.s.dry_run, "connected": self.s.connected,
                "rules": getattr(self, "rules_hash", None), **r.model_dump()}
         with open(d / f"{time.strftime('%Y%m%d')}.jsonl", "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
