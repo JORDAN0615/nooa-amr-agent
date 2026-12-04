@@ -31,7 +31,7 @@ class Patrol(RobotSkill):
       do not drive, turn, look or remember before or after it.
     - When it returns, `finish` with its summary in the operator's language: stops done and missed (and why),
       people seen, anomalies, changes since last time.
-    - Past patrol results: `recall` (memory).
+    - Past patrol results (巡檢報告, 第幾次, comparing runs): `list_patrol_runs` then `recall_patrol` (memory).
     """
 
     name = "patrol"

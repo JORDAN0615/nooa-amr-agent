@@ -5,7 +5,8 @@
     localization.py  定位        where_am_i、relocalize
     people.py        跟隨人      list_people、follow_person
     vision.py        看畫面      look（照片附在下一步給規劃模型自己看）
-    memory.py        記憶        remember_here、recall（拍照＋VLM 描述存進 runs/memory，之後依時間地點撈）
+    memory.py        記憶        remember_here、recall（拍照＋VLM 描述存進 runs/memory，之後依時間地點撈）、
+                                 list_patrol_runs、recall_patrol（列出巡檢趟次；只撈指定的一趟或幾趟來比較）
     patrol.py        巡檢        patrol（固定路線、每站拍四面、存進記憶、回家）
     schedule.py      排程        schedule_task、list_schedules、pause/resume/delete_schedule（觸發在 UI server）
 

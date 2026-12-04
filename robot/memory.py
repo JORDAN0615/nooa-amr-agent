@@ -246,6 +246,41 @@ class MemoryStore:
             "SELECT * FROM patrol_runs WHERE started >= ? AND started <= ? ORDER BY started",
             (since, until or time.time() + 1))]
 
+    def patrol_runs(self) -> list[dict]:
+        """所有巡檢趟次，新的在前（list_patrol_runs、recall_patrol 用）。每趟除了 patrol_runs 的欄位，再加上：
+          day_no         當天第幾次（照開始時間排；每一趟都算，包括一張照片都沒拍到的）
+          photos         拍了幾張（包括描述失敗的）       described  有描述的張數
+          anomaly_photos 有異常的張數                    by_place   每個地點幾張（照第一次拍的順序）"""
+        runs = [dict(r) for r in self.db.execute("SELECT * FROM patrol_runs ORDER BY started, id")]
+        per_day: dict[str, int] = {}
+        for r in runs:
+            day = time.strftime("%Y%m%d", time.localtime(r["started"]))
+            per_day[day] = per_day.get(day, 0) + 1
+            r["day_no"] = per_day[day]
+        stats = {row["run_id"]: row for row in self.db.execute(
+            "SELECT run_id, count(*) AS n, sum(ok) AS ok, sum(json_array_length(anomalies) > 0) AS an "
+            "FROM observations WHERE run_id IS NOT NULL GROUP BY run_id")}
+        places: dict[int, dict[str, int]] = {}
+        for row in self.db.execute("SELECT run_id, place, count(*) AS n FROM observations WHERE run_id IS NOT NULL "
+                                   "GROUP BY run_id, place ORDER BY run_id, min(t)"):
+            places.setdefault(row["run_id"], {})[row["place"] or "unnamed spot"] = row["n"]
+        for r in runs:
+            st = stats.get(r["id"])
+            r["photos"] = st["n"] if st else 0
+            r["described"] = (st["ok"] or 0) if st else 0
+            r["anomaly_photos"] = (st["an"] or 0) if st else 0
+            r["by_place"] = places.get(r["id"], {})
+        return runs[::-1]
+
+    def run_obs(self, run_ids) -> list[Obs]:
+        """這幾趟巡檢拍的所有照片紀錄（照時間排）。"""
+        ids = list(run_ids)
+        if not ids:
+            return []
+        q = ",".join("?" * len(ids))
+        return [self._obs(r) for r in self.db.execute(
+            f"SELECT * FROM observations WHERE run_id IN ({q}) ORDER BY t", ids)]
+
     # ── 保存期限 ─────────────────────────────────────────────────
     def prune(self, now: float | None = None) -> int:
         """刪掉超過 retention_days 的紀錄和照片。回傳刪了幾筆。"""

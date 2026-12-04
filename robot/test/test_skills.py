@@ -7,7 +7,8 @@ from robot.skills import CATALOG, MOVING_TOOLS, SKILLS, skills_guide
 
 EXPECTED = {"navigation": ["go_to_place", "turn", "go_to_pose"], "objects": ["look_for", "go_to_object"],
             "vision": ["look"], "localization": ["where_am_i", "relocalize"],
-            "people": ["list_people", "find_person", "follow_person"], "memory": ["remember_here", "recall"],
+            "people": ["list_people", "find_person", "follow_person"],
+            "memory": ["remember_here", "recall", "list_patrol_runs", "recall_patrol"],
             "patrol": ["patrol"],
             "schedule": ["schedule_task", "list_schedules", "pause_schedule", "resume_schedule", "delete_schedule"]}
 

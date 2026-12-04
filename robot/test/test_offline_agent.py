@@ -67,8 +67,8 @@ async def main():
     shutil.rmtree(OUT, ignore_errors=True)
 
     # 1. 工具清單
-    assert set(OFFLINE_TOOLS) == {"recall", "schedule_task", "list_schedules", "pause_schedule", "resume_schedule",
-                                  "delete_schedule"}, OFFLINE_TOOLS
+    assert set(OFFLINE_TOOLS) == {"recall", "list_patrol_runs", "recall_patrol", "schedule_task", "list_schedules",
+                                  "pause_schedule", "resume_schedule", "delete_schedule"}, OFFLINE_TOOLS
     off, on = skills_guide(offline=True), skills_guide()
     assert "The robot is NOT connected" in off and "NOT connected" not in on
     for name, spec in CATALOG.items():
