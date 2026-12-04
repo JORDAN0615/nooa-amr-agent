@@ -11,18 +11,21 @@ agent 只負責「決定做什麼」，所有會動車的事都經過確定性�
 
 ## Demo 影片
 
-左邊是終端機下指令、agent 一步一步選技能，右邊是同一時間的實車畫面（5 fps 預覽，完整影片在下面）：
+**巡檢任務**：在 NOOA AMR Console 輸入「執行巡檢任務」，agent 選了 `patrol` 技能，自己開完巡檢路線、在每一站拍照，最後回家。左邊是前方 ZED X 的即時畫面和 YOLO 框，右邊是對話和 agent 每一步的決策（3 倍速、5 fps 預覽，完整影片在下面）：
 
-![NOOA agent 控制 AMR（終端機和實車並排）](docs/media/demo_side_by_side.gif)
+![NOOA 巡檢任務：agent 執行 patrol 技能](docs/media/demo_patrol.gif)
 
-| 影片（H.264，瀏覽器可以直接播） | 內容 | 原始檔 |
-|---|---|---|
-| [demo_side_by_side.mp4](docs/media/demo_side_by_side.mp4)（4 MB） | 終端機和實車畫面並排同步 | [mp4](DEMO%20VIDEO/NOOA_Agent_side_by_side_synced.mp4) |
-| [demo_amr.mp4](docs/media/demo_amr.mp4)（9 MB） | 實車：agent 控制 AMR 導航、找物體 | [MOV（HEVC）](DEMO%20VIDEO/NOOA%20Agent%20control%20AMR%20DEMO.MOV) |
-| [demo_terminal.mp4](docs/media/demo_terminal.mp4)（1 MB） | 終端機：下指令、agent 選技能、回報結果 | [mov](DEMO%20VIDEO/NOOA%20Agent%20Demo.mov) |
+| 影片（H.264，瀏覽器可以直接播） | 內容 |
+|---|---|
+| [demo_patrol.mp4](docs/media/demo_patrol.mp4)（16 MB，3 分 24 秒） | **巡檢任務**：「執行巡檢任務」→ `patrol` 技能開完整條路線、每站拍照、回家 |
+| [demo_2f.mp4](docs/media/demo_2f.mp4)（13 MB，1 分 42 秒） | 2F 多段導航：「開到 205 再開回家」→ 拆成兩步 `go_to_place` |
+| [demo_yolo.mp4](docs/media/demo_yolo.mp4)（1 MB，10 秒） | 「你離盆栽多遠」：YOLO 看到盆栽；定位不健康時先 `relocalize` |
+| [demo_side_by_side.mp4](docs/media/demo_side_by_side.mp4)（4 MB） | 終端機和實車畫面並排同步（[原始檔](DEMO%20VIDEO/NOOA_Agent_side_by_side_synced.mp4)） |
+| [demo_amr.mp4](docs/media/demo_amr.mp4)（9 MB） | 實車：agent 控制 AMR 導航、找物體（[原始 MOV，HEVC](DEMO%20VIDEO/NOOA%20Agent%20control%20AMR%20DEMO.MOV)） |
+| [demo_terminal.mp4](docs/media/demo_terminal.mp4)（1 MB） | 終端機：下指令、agent 選技能、回報結果（[原始 mov](DEMO%20VIDEO/NOOA%20Agent%20Demo.mov)） |
 
 （GitHub 不會在 README 裡播放 repo 裡的影片檔，所以上面放 GIF 預覽；點 mp4 連結再按 “View raw” 就能在瀏覽器播放。
-原始的 `.MOV` 是 HEVC 編碼，很多瀏覽器播不了，請下載後播放。）
+原始的 `.MOV` 是 HEVC 編碼，很多瀏覽器播不了，請下載後播放。新的三支影片的原始錄影太大（最大 738 MB），只放壓縮版。）
 
 ---
 
