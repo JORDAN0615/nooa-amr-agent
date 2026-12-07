@@ -6,7 +6,7 @@
 # 需要在 Perceptor container 裡以 admin 身分、ROS_DOMAIN_ID=99 啟動，
 # 否則 DDS 看不到 Perceptor 的 topic。
 # ✔ container 已裝 ros-humble-rosbridge-suite 2.0.1（含 rosapi），但沒有在跑。
-rosbridge_url: ws://172.17.16.68:9090   # 2026-11-26: MIC-732 on WiFi (DHCP, may change); 8765 is foxglove_bridge, not rosbridge
+rosbridge_url: ws://172.17.16.78:9090   # MIC-732 on WiFi: DHCP, the IP changes when the car reboots (2026-12-07: .78); 8765 is foxglove_bridge, not rosbridge
 
 frame_id: map
 
@@ -287,7 +287,7 @@ object_nav:
   # 框物體用偵測模型（detector/detect_server.py，Grounding DINO）。關掉或連不到網址時改回只用 VLM。
   detector:
     enabled: true
-    url: http://172.17.16.68:8095   # AMR 上的 nooa-detector（離線：HF_HUB_OFFLINE=1，模型在 ~/nooa_detect/hf）。最終 AMR 沒有網路；sky http://172.17.5.205:8095 只是開發備用
+    url: http://172.17.16.78:8095   # AMR 上的 nooa-detector（離線：HF_HUB_OFFLINE=1，模型在 ~/nooa_detect/hf）。最終 AMR 沒有網路；sky http://172.17.5.205:8095 只是開發備用
     threshold: 0.25
     timeout_s: 10
     max_area_frac: 0.4               # 框超過畫面 40% 就不是我們要找的東西（例如「floor」）
