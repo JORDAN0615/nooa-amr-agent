@@ -83,7 +83,11 @@ class FakePerceptor:
         self.spin_blocked_if = lambda target_yaw_deg: False   # 轉到這個朝向會撞 → 中止（不轉）
         self.spins: list[float] = []        # 收到的 /spin 角度（度）
         self.shift_blocked_if = lambda distance_m: False      # Nav2 /drive_on_heading、/backup 會撞 → 中止
+        self.shift_speed_mps = 1.0          # 測試用，走快一點（真車 0.1 m/s）
         self.shifts: list[float] = []       # 收到的直線移動（m，正值前進）
+        self.action_cancels: list[tuple[str, str]] = []   # 收到的取消：("op", goal id) 或 ("service", action)
+        self._running_actions: dict[str, str] = {}       # 還在跑的 spin／直走／後退：goal id -> action
+        self._cancelled_ids: set[str] = set()
         self.image_jpeg = b"\xff\xd8\xff\xe0fakejpeg\xff\xd9"
         # 深度相機（Orbbec 的縮小版，640x360）：彩色和深度內參不同、左右差 2.4 cm，跟真車一樣沒對齊
         self.cam_w, self.cam_h = 640, 360
@@ -407,13 +411,29 @@ class FakePerceptor:
         else:
             steps = max(1, int(abs(deg) / self.spin_rate_dps / 0.05))
             self.w = math.radians(deg) / (steps * 0.05)
+            self._running_actions[m["id"]] = m["action"]
             for _ in range(steps):
+                if m["id"] in self._cancelled_ids:      # Nav2 收到取消：停在現在的朝向
+                    status = 5
+                    break
                 self.yaw += deg / steps
                 await asyncio.sleep(0.05)
+            self._running_actions.pop(m["id"], None)
             self.w = 0.0
-        await ws.send(json.dumps({"op": "action_result", "id": m["id"], "action": m["action"],
-                                  "values": {"total_elapsed_time": {"sec": 1, "nanosec": 0}},
-                                  "status": status, "result": status == 4}))
+        await self._send_result(ws, {"op": "action_result", "id": m["id"], "action": m["action"],
+                                     "values": {"total_elapsed_time": {"sec": 1, "nanosec": 0}},
+                                     "status": status, "result": status == 4})
+
+    async def _send_result(self, ws, msg: dict) -> None:
+        try:
+            await ws.send(json.dumps(msg))
+        except websockets.ConnectionClosed:
+            pass
+
+    def drop_connections(self) -> None:
+        """模擬車子當機／WiFi 斷：直接切斷 TCP，不送 close frame（客戶端看到的是不正常斷線，1006）。"""
+        for ws in list(self.clients):
+            ws.transport.abort()
 
     async def run_shift(self, ws, m: dict) -> None:
         """Nav2 /drive_on_heading（前進）、/backup（後退）：沿車頭方向直線移動。"""
@@ -424,16 +444,21 @@ class FakePerceptor:
             await asyncio.sleep(0.2)
             status = 6
         else:
-            steps = 5
+            steps = max(5, int(abs(d) / self.shift_speed_mps / 0.05))
             h = math.radians(self.yaw)
             self.v = d / (steps * 0.05)
+            self._running_actions[m["id"]] = m["action"]
             for _ in range(steps):
+                if m["id"] in self._cancelled_ids:
+                    status = 5
+                    break
                 self.x += math.cos(h) * d / steps
                 self.y += math.sin(h) * d / steps
                 await asyncio.sleep(0.05)
+            self._running_actions.pop(m["id"], None)
             self.v = 0.0
-        await ws.send(json.dumps({"op": "action_result", "id": m["id"], "action": m["action"],
-                                  "values": {}, "status": status, "result": status == 4}))
+        await self._send_result(ws, {"op": "action_result", "id": m["id"], "action": m["action"],
+                                     "values": {}, "status": status, "result": status == 4})
 
     async def handler(self, ws) -> None:
         self.clients[ws] = set()
@@ -467,9 +492,18 @@ class FakePerceptor:
                     asyncio.create_task(self.run_compute_path(ws, m))
                 elif op == "send_action_goal" and m["action"] in ("/drive_on_heading", "/backup"):
                     asyncio.create_task(self.run_shift(ws, m))
+                elif op == "cancel_action_goal":
+                    self.action_cancels.append(("op", m["id"]))
+                    self._cancelled_ids.add(m["id"])
                 elif op == "call_service":
                     if m["service"] == "/rosapi/nodes":
                         values = {"nodes": self.nodes}
+                    elif m["service"] in ("/spin/_action/cancel_goal", "/drive_on_heading/_action/cancel_goal",
+                                          "/backup/_action/cancel_goal"):
+                        action = m["service"].split("/_action")[0]
+                        self.action_cancels.append(("service", action))
+                        self._cancelled_ids |= {i for i, a in self._running_actions.items() if a == action}
+                        values = {"return_code": 0}
                     elif m["service"] == "/navigate_to_pose/_action/cancel_goal":
                         for k, s in self.goals.items():
                             if s in (1, 2):
@@ -483,6 +517,8 @@ class FakePerceptor:
                         continue
                     await ws.send(json.dumps({"op": "service_response", "id": m["id"],
                                               "service": m["service"], "result": True, "values": values}))
+        except websockets.ConnectionClosed:
+            pass                                # drop_connections()／客戶端斷線
         finally:
             self.clients.pop(ws, None)
 

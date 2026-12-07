@@ -218,7 +218,7 @@ class App:
                     await be.__aexit__(None, None, None)
                 except Exception:
                     pass
-        if self.be is not None:
+        if self.be is not None and self.estopped:       # 送的途中（最多十幾秒）有人按了解除：不要再鎖回去
             self.be.estopped = True
         if self.turn is not None and not self.turn.done():
             try:
@@ -227,9 +227,11 @@ class App:
                 self.turn.cancel()
         failed = [o for o in out if o.startswith("FAILED")]
         self.on_log("[ui] E-STOP：" + "；".join(out))
-        self.push({"type": "estop", "t": time.time(), "on": True,
-                   "text": ("已送出：零速度、停止跟隨、取消所有導航目標" if not failed else
-                            f"有 {len(failed)} 項沒送成功（詳見 log）。請用遙控器或車上的急停按鈕確認車子停了")})
+        text = ("已送出：零速度、停止跟隨、取消所有導航目標" if not failed else
+                f"有 {len(failed)} 項沒送成功（詳見 log）。請用遙控器或車上的急停按鈕確認車子停了")
+        if not self.estopped:
+            text += "（送的途中已解除急停）"
+        self.push({"type": "estop", "t": time.time(), "on": self.estopped, "text": text})
 
     def estop_release(self) -> None:
         self.estopped = False

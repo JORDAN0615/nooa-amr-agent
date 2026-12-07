@@ -89,11 +89,30 @@ class RosbridgeClient:
     async def _send(self, msg: dict) -> None:
         if self._ws is None:
             raise RobotError("Not connected to rosbridge. Call connect() first.")
-        await self._ws.send(json.dumps(msg))
+        try:
+            await self._ws.send(json.dumps(msg))
+        except websockets.ConnectionClosed as e:        # 斷線後再送：給上層看得懂的 RobotError，不是 websockets 的例外
+            raise RobotError(f"rosbridge connection closed ({e}).") from e
 
     async def _read_loop(self) -> None:
+        try:
+            await self._read_messages()
+        except websockets.ConnectionClosed:
+            pass        # 不正常斷線（車子當機、WiFi 斷、keepalive 逾時）：跟正常關閉一樣處理
+        finally:
+            # 連線斷了：還在等的 service／action 呼叫馬上失敗，不要各自等到逾時（導航可能要等好幾分鐘）。
+            # 以前只有正常關閉才會走到這裡，不正常斷線時 async for 直接丟例外，這段不會執行（2026-12-07）
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(RobotError("rosbridge connection closed."))
+            self._pending.clear()
+
+    async def _read_messages(self) -> None:
         async for raw in self._ws:
-            msg = json.loads(raw)
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue        # 一則壞掉的訊息不能讓整條連線停掉
             op = msg.get("op")
             if op == "publish":
                 topic = msg["topic"]
@@ -111,10 +130,6 @@ class RosbridgeClient:
                 fut = self._pending.pop(msg.get("id"), None)
                 if fut and not fut.done():
                     fut.set_result(msg)
-        # 連線斷了：讓還在等的 service 呼叫失敗，而不是永遠卡住
-        for fut in self._pending.values():
-            if not fut.done():
-                fut.set_exception(RobotError("rosbridge connection closed."))
 
     async def publish(self, topic: str, msg_type: str, msg: dict) -> None:
         if topic not in self._advertised:
@@ -184,7 +199,8 @@ class RosbridgeClient:
 
     async def send_action_goal(self, action: str, action_type: str, args: dict, timeout: float) -> dict:
         """rosbridge v2 的 ROS 2 action（send_action_goal → action_result）。
-        回傳 {"status": GoalStatus（4 成功、5 取消、6 中止）, "values": result}。逾時會送 cancel。"""
+        回傳 {"status": GoalStatus（4 成功、5 取消、6 中止）, "values": result}。
+        逾時或被取消（操作員說停、Ctrl-C）都會送 cancel：只取消 Python 這邊的話，車上的 Nav2 會把動作做完。"""
         goal_id = f"goal_{next(self._ids)}"
         fut = asyncio.get_running_loop().create_future()
         self._pending[goal_id] = fut
@@ -194,9 +210,19 @@ class RosbridgeClient:
             resp = await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError as e:
             self._pending.pop(goal_id, None)
-            await self._send({"op": "cancel_action_goal", "id": goal_id, "action": action})
+            await self._cancel_action_goal(goal_id, action)
             raise RobotError(f"Action {action} did not finish within {timeout:.0f} s; cancelled.") from e
+        except asyncio.CancelledError:
+            self._pending.pop(goal_id, None)
+            await self._cancel_action_goal(goal_id, action)
+            raise
         return {"status": resp.get("status"), "values": resp.get("values", {}), "result": resp.get("result")}
+
+    async def _cancel_action_goal(self, goal_id: str, action: str) -> None:
+        try:
+            await asyncio.wait_for(self._send({"op": "cancel_action_goal", "id": goal_id, "action": action}), 2.0)
+        except Exception:
+            pass        # 連線斷了也送不出去；呼叫端照原本的錯誤往上丟
 
 
 class TfBuffer:
@@ -891,6 +917,10 @@ class Ros2Backend:
             deadline = accepted + timeout
             abort_n = self.cfg.get("nav_abort_after_plan_failures", 3)
             while True:
+                if not self.ros.alive:                # 連線斷了：等不到結果，也取消不了
+                    raise RobotError(f"Lost the connection to the robot (rosbridge) on the way to {label}. The goal "
+                                     "could not be cancelled, so Nav2 on the robot may still be driving to it; a "
+                                     "person must check the robot.")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     await self.cancel()
@@ -964,7 +994,7 @@ class Ros2Backend:
         if st and any(g["status"] in (1, 2, 3) for g in st["status_list"]):
             raise RobotError("Spin refused: a navigation goal is active.")
         allow = sc.get("spin_time_allowance_s", 10)
-        r = await self.ros.send_action_goal(
+        r = await self._motion_action(
             self.t["spin_action"], "nav2_msgs/action/Spin",
             {"target_yaw": math.radians(angle_deg), "time_allowance": {"sec": int(allow), "nanosec": 0}},
             timeout=allow + 5)
@@ -976,6 +1006,8 @@ class Ros2Backend:
     async def shift(self, distance_m: float) -> None:
         """直線前進（正）或後退（負）distance_m 公尺。走 Nav2 的 /drive_on_heading 與 /backup，
         它們用 local costmap 和車身做碰撞檢查，會撞就中止。給重新定位「換個視角」用。"""
+        if self.estopped:
+            raise RobotError("Emergency stop is engaged. Do not drive; a person must release it in the UI.")
         ag = self.cfg.get("relocalization", {}).get("agent", {})
         lim = ag.get("max_shift_m", 0.3)
         if abs(distance_m) > lim + 1e-6:
@@ -986,7 +1018,7 @@ class Ros2Backend:
         speed = ag.get("shift_speed_mps", 0.1)
         allow = int(abs(distance_m) / speed + 5)
         fwd = distance_m > 0
-        r = await self.ros.send_action_goal(
+        r = await self._motion_action(
             self.t["drive_on_heading_action"] if fwd else self.t["backup_action"],
             "nav2_msgs/action/DriveOnHeading" if fwd else "nav2_msgs/action/BackUp",
             {"target": {"x": abs(distance_m), "y": 0.0, "z": 0.0}, "speed": speed,
@@ -996,6 +1028,25 @@ class Ros2Backend:
         if r["status"] != 4:
             raise RobotError(f"Shift {distance_m:+.2f} m did not complete (status {r['status']}): "
                              "Nav2 stops a move that would collide, so this direction is blocked.")
+
+    async def _motion_action(self, action: str, action_type: str, args: dict, timeout: float) -> dict:
+        """會動車的 Nav2 action（spin、drive_on_heading、backup）。被取消（操作員說停、Ctrl-C）時，除了 rosbridge 的
+        cancel_action_goal，再呼叫一次這個 action 的 cancel_goal 服務（跟 E-STOP 走同一條路），車才會停。
+        以前只取消 Python 這邊，Nav2 會把這次轉向／直走做完（2026-12-07）。"""
+        try:
+            return await self.ros.send_action_goal(action, action_type, args, timeout)
+        except asyncio.CancelledError:
+            self.log.append(f"{action}: interrupted, cancelling")
+            try:
+                await asyncio.wait_for(self._cancel_action(action), 3.0)
+            except Exception:
+                pass
+            raise
+
+    async def _cancel_action(self, action: str) -> None:
+        """取消這個 action 的所有目標（goal_id 全 0 + stamp 0 = 全部）。"""
+        await self.ros.call_service(f"{action}/_action/cancel_goal", "action_msgs/srv/CancelGoal",
+                                    {"goal_info": {"goal_id": {"uuid": [0] * 16}, "stamp": {"sec": 0, "nanosec": 0}}})
 
     async def snapshot(self, path: str | Path, timeout: float = 5.0) -> Path:
         """存一張前鏡頭彩色畫面（compressed，WiFi 上比較輕），給 VLM 看。"""
@@ -1284,8 +1335,7 @@ class Ros2Backend:
             return "follower stop sent"
 
         async def cancel(action: str):
-            await self.ros.call_service(f"{action}/_action/cancel_goal", "action_msgs/srv/CancelGoal",
-                                        {"goal_info": {"goal_id": {"uuid": [0] * 16}, "stamp": {"sec": 0, "nanosec": 0}}})
+            await self._cancel_action(action)
             return f"cancelled {action}"
 
         actions = ["/navigate_to_pose", self.t["spin_action"], self.t.get("drive_on_heading_action"),
