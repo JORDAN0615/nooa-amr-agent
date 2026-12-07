@@ -91,8 +91,8 @@ class LocalizationService:
         self.dropped_vgl: list[dict] = []    # 因為影像是轉動中拍的而不採用的 cuVGL 結果
 
     async def start(self) -> None:
-        if not self.be.vgl_guard.get("enabled"):   # 有開 vgl_guard 時，backend 已經在追蹤 cuVSLAM 的定位事件
-            self.ros.on_message("/rosout", self.be._on_rosout)
+        # /rosout 的 callback（cuVSLAM 定位事件、規劃器找不到路）backend 連上時就掛了（Ros2Backend.connect）。
+        # 以前 vgl_guard 關掉時這裡再掛一次，每則處理兩次：規劃失敗次數算兩倍、導航提早放棄（2026-12-07）
         await self.ros.subscribe("/rosout", "rcl_interfaces/msg/Log", queue_length=100)
         self.ros.on_message(self.t["vgl_pose"], lambda m: self._vgl.append((time.monotonic(), m)))
         await self.ros.subscribe(self.t["vgl_pose"], "geometry_msgs/msg/PoseWithCovarianceStamped")

@@ -9,3 +9,7 @@ wheels/
 # Virtual environments
 .venv
 runs/
+
+# macOS、NOOA 的本機追蹤紀錄
+.DS_Store
+.nooa/traces.db

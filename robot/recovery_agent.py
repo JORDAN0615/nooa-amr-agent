@@ -34,6 +34,7 @@ from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
+from robot.paths import project_path
 from robot.model_call import model_call
 from robot.localization import (Gate, Pose, RelocResult, VglResult, _dead, _vgl_pair, _wheel_yaw_deg,
                                 _wrap)
@@ -343,7 +344,7 @@ class RecoverySession:
     def write_log(self, problem: str) -> None:
         """每次修復一行 JSON：runs/recovery/<日期>.jsonl（事後查「為什麼位置被改成這樣」）。"""
         try:
-            d = Path(self.acfg.get("log_dir", "runs/recovery"))
+            d = project_path(self.acfg.get("log_dir", "runs/recovery"))
             d.mkdir(parents=True, exist_ok=True)
             rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "problem": problem,
                    **getattr(self, "final", {"accepted": False, "reason": "ended without a result"}),

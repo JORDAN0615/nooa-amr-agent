@@ -330,6 +330,25 @@ async def main():
             await expect_error(be.start_nvblox(), "/nvblox_node is not running")
             print("  ✅ nvblox 沒在跑時拒絕")
 
+        # 還有人在等同一個 topic（wait_message／stream）時，snapshot 做完不取消訂閱
+        async with Ros2Backend(url=URL) as be:
+            topic = be.cfg["camera"]["color_image"]
+            other = be.ros.stream(topic)                     # 例如同時在抓 RGBD
+            await be.snapshot("runs/test_ros2_backend/snap.jpg")
+            assert topic in be.ros._subscribed, "另一個還在等：不能取消訂閱"
+            be.ros.unstream(topic, other)
+            await be.ros.unsubscribe(topic)
+            assert topic not in be.ros._subscribed, "都用完了才取消"
+            print("  ✅ 同一個 topic 還有人在等時，先做完的不會把訂閱取消掉")
+
+        # /rosout 每則只處理一次（以前 vgl_guard 關掉時 LocalizationService 會再掛一次）
+        from robot.localization import LocalizationService
+        async with Ros2Backend(url=URL) as be:
+            be.vgl_guard = {**be.vgl_guard, "enabled": False}
+            await LocalizationService(be).start()
+            assert be.ros._callbacks["/rosout"].count(be._on_rosout) == 1, be.ros._callbacks["/rosout"]
+            print("  ✅ /rosout 只處理一次（規劃失敗次數不會算兩倍）")
+
         await expect_error(Ros2Backend(url="ws://127.0.0.1:9").connect(), "Cannot reach rosbridge")
         print("  ✅ 連不到 rosbridge 時給清楚訊息")
         print("全部通過")

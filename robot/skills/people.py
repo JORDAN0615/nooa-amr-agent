@@ -13,6 +13,7 @@ from nooa.strategies import PredictStrategy
 
 from robot import object_nav
 from robot.backend import RobotError
+from robot.paths import project_path, stamp
 from robot.model_call import model_call
 from robot.skills.base import RobotSkill, Turn, tool
 
@@ -100,9 +101,9 @@ class People(RobotSkill):
         """Check the person detections against the camera photo (drops things mistaken for people) and pick the
         person who matches `description` (or the only real person). Returns their tracker numbers. Does not move."""
         cfg = self.be.cfg["follow"]
-        d = Path(self.be.cfg.get("agent_image_dir", "runs/agent_images"))
+        d = project_path(self.be.cfg.get("agent_image_dir", "runs/agent_images"))
         boxes = await self.be.yolo_boxes()       # 先拿框（小訊息），再拍照：不然框會卡在大張照片後面
-        photo = await self.be.snapshot(d / f"{time.strftime('%Y%m%d_%H%M%S')}_people.jpg")
+        photo = await self.be.snapshot(d / f"{stamp()}_people.jpg")
         try:
             dist = {p["id"]: p for p in (await self.be.people())["people"]}
         except RobotError:

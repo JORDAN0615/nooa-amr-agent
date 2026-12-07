@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,3 +16,9 @@ def project_path(p: str | Path) -> Path:
     """相對路徑接在專案根目錄下（runs/memory → <專案>/runs/memory）；絕對路徑照用。"""
     p = Path(p).expanduser()
     return p if p.is_absolute() else ROOT / p
+
+
+def stamp() -> str:
+    """檔名用的時間（到毫秒）：20261207_101530_123。以前只到秒，同一秒拍兩張會互蓋。"""
+    t = time.time()
+    return time.strftime("%Y%m%d_%H%M%S", time.localtime(t)) + f"_{int(t * 1000) % 1000:03d}"

@@ -170,6 +170,7 @@ async def main():
     fake, server, ftask = await serve(FAKE_PORT)
     try:
         offline_agent = a.agent
+        offline_agent.s.skills["memory"].store, offline_agent.s.skills["schedule"].store   # 開著資料庫
         offline_agent.planner = Script(A("finish", message="想很久"), delay_s=1.5)
         a.turn = asyncio.ensure_future(a.run_turn("你好"))
         await asyncio.sleep(0.2)
@@ -183,6 +184,9 @@ async def main():
         assert status == "done" and message == "想很久"
         a.robot_tick()
         assert a.online and a._ready is None and a.agent is not offline_agent and a.agent.s.connected
+        await asyncio.sleep(0.05)
+        assert offline_agent.s.skills["memory"]._store is None and offline_agent.s.skills["schedule"]._store is None, \
+            "換下來的 agent 的資料庫連線關掉了"
         assert a.be.estopped is True, "E-STOP 帶到新連線"
         assert [t.request for t in a.agent.turns] == ["現在有哪些排程？", "你好"], a.agent.turns
         reqs = [json.loads(x)["request"] for f in (OUT / "agent").glob("*.jsonl") for x in f.read_text().splitlines()]
@@ -204,6 +208,7 @@ async def main():
         assert not a.be.ros.alive
         a.robot_tick()
         assert not a.online and not a.agent.s.connected
+        assert a.be is None, "斷掉的連線關掉了"
         assert any("連線斷了" in x and "離線模式" in x for x in logs), logs[-3:]
         assert [t.request for t in a.agent.turns] == ["現在有哪些排程？", "你好"]
         assert not await a.try_connect() and a._schedule_blocked() == "not connected to the robot"

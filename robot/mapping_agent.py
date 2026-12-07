@@ -41,6 +41,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from robot.backend import RobotError
+from robot.paths import project_path
 from robot.model_call import model_call
 from robot.mapping.bag import BagCtlError, BagRecorder, DryBagCtl, SshBagCtl
 from robot.mapping.loop_planner import LoopCandidate, plan_loops, render
@@ -338,7 +339,7 @@ class MappingSession:
     def write_log(self, task: str, result: MappingResult | None) -> Path | None:
         """每次執行一行 JSON：runs/mapping/<日期>.jsonl。"""
         try:
-            d = Path(self.acfg.get("log_dir", "runs/mapping"))
+            d = project_path(self.acfg.get("log_dir", "runs/mapping"))
             d.mkdir(parents=True, exist_ok=True)
             rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "task": task, "dry_run": self.dry_run,
                    **(result.model_dump() if result else {"ok": False, "reason": "ended without a result"}),

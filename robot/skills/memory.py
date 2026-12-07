@@ -16,6 +16,7 @@ from nooa import Image
 from robot.backend import RobotError
 from robot.memory import MemoryStore, Obs, SceneDescriber, SceneReport, heading_diff, side_by_side
 from robot.model_call import model_call
+from robot.paths import project_path
 from robot.photo import photo_problem
 from robot.skills.base import RobotSkill, Turn, tool
 
@@ -140,7 +141,7 @@ class Memory(RobotSkill):
         return s.get(oid)
 
     def _tmp(self, name: str) -> Path:
-        d = Path(self.be.cfg.get("agent_image_dir", "runs/agent_images"))
+        d = project_path(self.be.cfg.get("agent_image_dir", "runs/agent_images"))
         d.mkdir(parents=True, exist_ok=True)
         return d / name
 

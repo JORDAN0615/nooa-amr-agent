@@ -17,14 +17,22 @@ def _numbers(text: str) -> list[float]:
     return [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", text)]
 
 
+def _operator_pairs(text: str) -> list[tuple[float, float]]:
+    """操作員說的座標：相鄰的兩個數字（「(1.5, -2)」「x=1.5 y=-2」），或標了 x、y 的（「y=-2 x=1.5」）。
+    以前只要兩個數字各自出現在句子裡就算：「去 204 拍 3 張，再去 (1, 2)」連 (3, 2) 都會過（2026-12-07）。"""
+    nums = _numbers(text)
+    xs = [float(n) for n in re.findall(r"(?<![A-Za-z])[xX]\s*[=:：]?\s*(-?\d+(?:\.\d+)?)", text)]
+    ys = [float(n) for n in re.findall(r"(?<![A-Za-z])[yY]\s*[=:：]?\s*(-?\d+(?:\.\d+)?)", text)]
+    return list(zip(nums, nums[1:])) + [(a, b) for a in xs for b in ys]
+
+
 def pose_source(x: float, y: float, request: str, known: dict[str, dict]) -> str | None:
-    """go_to_pose 的座標是從哪來的？要嘛是記錄過的位置（相差 5 cm 內），要嘛是操作員親口說的數字。
+    """go_to_pose 的座標是從哪來的？要嘛是記錄過的位置（相差 5 cm 內），要嘛是操作員親口說的一組座標。
     都不是就回傳 None：模型自己編的或抄錯的座標不准開過去。"""
     for name, p in known.items():
         if p and p.get("x") is not None and math.dist((x, y), (p["x"], p["y"])) <= 0.05:
             return name
-    nums = _numbers(request)
-    if any(abs(x - n) < 1e-6 for n in nums) and any(abs(y - n) < 1e-6 for n in nums):
+    if any(abs(x - a) < 1e-6 and abs(y - b) < 1e-6 for a, b in _operator_pairs(request)):
         return "operator's numbers"
     return None
 
@@ -134,5 +142,6 @@ class Navigation(RobotSkill):
             return f"({x}, {y}) is outside the allowed area {b}"
         if turn.known is not None and pose_source(x, y, turn.request, turn.known) is None:
             return (f"({x}, {y}) is not a recorded position (request_start, earlier_turns[i].ended_at) "
-                    "and not numbers the operator gave; copy the coordinates exactly")
+                    "and not a coordinate pair the operator gave (two numbers next to each other, or x=… y=…); "
+                    "copy the coordinates exactly, or ask the operator")
         return None

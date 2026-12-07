@@ -45,6 +45,7 @@ from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
+from robot.paths import project_path
 from robot.model_call import model_call
 from robot.parking import choose_parking
 from robot.geometry import (CameraIntrinsics, CameraMount, Pose2D, base_pose_to_map, base_to_map,
@@ -424,7 +425,7 @@ async def go_to_object(backend, locator, target: str, go: bool = True, log=print
     """在目前畫面裡找 target，算出停車點；go=True 就送 Nav2 走過去。找不到或不合理就丟 RobotError，車子不動。"""
     cfg = {**DEFAULTS, **backend.cfg.get("object_nav", {})}
     await backend.wait_localization_settled()   # 物體座標是用現在的定位算的
-    cap = await backend.capture_rgbd(cfg["image_dir"], timeout=cfg["capture_timeout_s"])
+    cap = await backend.capture_rgbd(project_path(cfg["image_dir"]), timeout=cfg["capture_timeout_s"])
     c = cap["color_info"]
     log(f"[object] 拍照：{cap['color_path']}，車子在 ({cap['robot']['x']:.2f}, {cap['robot']['y']:.2f}, "
         f"{cap['robot']['yaw']:.0f}°)")

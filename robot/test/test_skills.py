@@ -35,4 +35,15 @@ assert OperatorAction.model_fields["object"].description.startswith("look_for / 
 a = OperatorAction(skill="go_to_pose", x=1.0, y=2.0, reason="t")
 assert a.yaw_deg is None and a.place is None
 print("  ✅ 模型回答的欄位從 tool 參數產生（同名參數共用，例如 object）")
+
+from robot.skills import pose_source  # noqa: E402
+ok = "operator's numbers"
+for req, xy in (("去 x=2.5 y=-1.0", (2.5, -1.0)), ("去 (1.5, -2)", (1.5, -2)), ("y=-1 x=2 朝向 0 度", (2, -1)),
+                ("到 3.2, 0.5 那裡", (3.2, 0.5)), ("去 204 拍 3 張，再去 (1, 2)", (1, 2))):
+    assert pose_source(*xy, req, {}) == ok, (req, xy)
+for req, xy in (("去 204 拍 3 張，再去 (1, 2)", (3, 2)), ("去 204 拍 3 張，再去 (1, 2)", (2, 1)),
+                ("走回來", (1.234, -0.777)), ("去 x=2.5 y=-1.0", (-1.0, 2.5))):
+    assert pose_source(*xy, req, {}) is None, (req, xy)
+assert pose_source(1.0, 2.0, "回剛剛那裡", {"request_start": {"x": 1.02, "y": 2.01}}) == "request_start"
+print("  ✅ go_to_pose 的座標：操作員說的一組座標（相鄰兩個數字或 x=… y=…）才算；散在句子裡的數字不算")
 print("全部通過")

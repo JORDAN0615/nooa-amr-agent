@@ -90,6 +90,11 @@ class RobotSkills:
         self.max_recoveries = max_recoveries
         self.skills: dict[str, RobotSkill] = {cls.name: cls(self) for cls in SKILLS}
 
+    def close(self) -> None:
+        """關掉各 skill 開的資料庫連線（以前每次換連線都新開一組、舊的不關）。"""
+        for sk in self.skills.values():
+            sk.close()
+
     @property
     def connected(self) -> bool:
         """車子有沒有連上（離線模式的 OfflineBackend 是 False；Ros2Backend 和測試用的假後端沒有這個欄位＝有連上）。"""

@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 from robot.backend import RobotError
+from robot.paths import project_path, stamp
 from robot.photo import photo_problem
 from robot.skills.base import RobotSkill, tool
 
@@ -34,8 +35,8 @@ class Vision(RobotSkill):
     @tool(moving=False)
     async def look(self) -> str:
         """Take a photo with the front camera now. The photo is attached to your next step."""
-        d = Path(self.be.cfg.get("agent_image_dir", "runs/agent_images"))
-        p = await self.be.snapshot(d / f"{time.strftime('%Y%m%d_%H%M%S')}_look.jpg")
+        d = project_path(self.be.cfg.get("agent_image_dir", "runs/agent_images"))
+        p = await self.be.snapshot(d / f"{stamp()}_look.jpg")
         why = photo_problem(p)                     # 壞掉的照片（傳輸中斷）不要附給模型：模型伺服器會整個拒絕
         if why:
             raise RobotError(f"the camera photo could not be read ({why}); try look again")

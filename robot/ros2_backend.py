@@ -31,6 +31,7 @@ import websockets
 import yaml
 
 from robot.backend import RobotError
+from robot.paths import project_path
 
 # action_msgs/msg/GoalStatus
 _STATUS_NAMES = {0: "UNKNOWN", 1: "ACCEPTED", 2: "EXECUTING", 3: "CANCELING",
@@ -190,8 +191,9 @@ class RosbridgeClient:
 
     async def unsubscribe(self, topic: str) -> None:
         # 有人用 on_message 一直在收（例如網頁 UI 的相機）就不取消：snapshot / capture_rgbd 用完會取消訂閱，
-        # 2026-12-01 網頁 UI 的相機在 look_for 之後就斷了
-        if self._callbacks.get(topic):
+        # 2026-12-01 網頁 UI 的相機在 look_for 之後就斷了。還有人在等（wait_message、stream）也不取消：
+        # 同時拍照和抓深度時，先做完的會把另一個的訂閱取消掉，另一個只能等到逾時（2026-12-07）
+        if self._callbacks.get(topic) or self._waiters.get(topic):
             return
         if topic in self._subscribed:
             await self._send({"op": "unsubscribe", "topic": topic})
@@ -637,7 +639,7 @@ class Ros2Backend:
             g = self.tf.gaps[-1]
             self.log.append(f"TF gap {g['link']} {g['arrive_gap_s']} s ({g['where']})")
             try:
-                d = Path("runs")
+                d = project_path("runs")
                 d.mkdir(parents=True, exist_ok=True)
                 with open(d / "tf_gaps.jsonl", "a") as fh:
                     fh.write(json.dumps(g) + "\n")

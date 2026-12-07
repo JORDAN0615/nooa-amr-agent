@@ -84,6 +84,13 @@ class RobotSkill(Skill):
     def be(self):
         return self.ctx.be
 
+    def close(self) -> None:
+        """關掉這個 skill 開的資料庫（memory、schedule 的 _store）。換連線、換 agent 時呼叫。"""
+        s = getattr(self, "_store", None)
+        if s is not None:
+            self._store = None
+            s.close()
+
     @classmethod
     def tool_specs(cls) -> list[ToolSpec]:
         out = []

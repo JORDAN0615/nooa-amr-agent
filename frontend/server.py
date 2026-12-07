@@ -267,11 +267,20 @@ class App:
         agent.on_event = self.on_agent_event
         return agent
 
+    def _set_agent(self, agent: RobotAgent) -> None:
+        """換 agent（離線 ↔ 連上）。舊 agent 的記憶庫、排程庫連線等背景的巡檢描述做完再關（以前一直開著）。"""
+        old, self.agent = self.agent, agent
+        if old is not None:
+            asyncio.ensure_future(_retire(old))
+
     def go_offline(self, why: str) -> None:
-        """agent 換成離線模式（只在沒有指令在跑時呼叫）。"""
+        """agent 換成離線模式（只在沒有指令在跑時呼叫）。斷掉的連線關掉；robot_loop 看到沒有連線會一直重連。"""
         from robot.offline_backend import OfflineBackend
-        self.agent = self._make_agent(OfflineBackend())
+        self._set_agent(self._make_agent(OfflineBackend()))
         self.online = False
+        old_be, self.be = self.be, None
+        if old_be is not None:
+            asyncio.ensure_future(_close(old_be))
         self.on_log(f"[ui] {why}：agent 先用離線模式（可以查記憶、管排程、回答問題；要用到車子的指令會拒絕），"
                     "連上後自動切換")
 
@@ -316,7 +325,7 @@ class App:
             return
         old, self.be = self.be, be
         be.estopped = self.estopped                                  # 等的時候可能按了 E-STOP
-        self.agent = self._make_agent(be, svc, policy)
+        self._set_agent(self._make_agent(be, svc, policy))
         self.online = True
         if old is not None and old is not be:
             asyncio.ensure_future(_close(old))
@@ -478,6 +487,14 @@ async def _close(be) -> None:
         await be.__aexit__(None, None, None)
     except Exception:
         pass
+
+
+async def _retire(agent: RobotAgent) -> None:
+    """換下來的 agent：等被停掉的巡檢在背景描述完照片（它們用的是舊的記憶庫），再關資料庫。"""
+    from robot.skills import patrol
+    while patrol.BACKGROUND:
+        await asyncio.gather(*list(patrol.BACKGROUND), return_exceptions=True)
+    agent.s.close()
 
 
 def _shrink(raw: bytes, maxw: int, q: int, PILImage):

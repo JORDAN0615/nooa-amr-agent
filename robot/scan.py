@@ -22,6 +22,7 @@ from nooa import Agent, Image, strategy
 from nooa.strategies import PredictStrategy
 
 from robot.backend import RobotError
+from robot.paths import project_path
 
 
 def _wrap(a: float) -> float:
@@ -107,7 +108,7 @@ class VlmScan:
         self.llm = llm
         self.fallback = fallback or FixedScan(cfg)
         self.angles = [int(a) for a in cfg["vlm_angles_deg"]]
-        self.image_dir = Path(cfg.get("image_dir", "runs/scan_images"))
+        self.image_dir = project_path(cfg.get("image_dir", "runs/scan_images"))
         self.last_image: Path | None = None
         self.last_advice: ScanAdvice | None = None
 
