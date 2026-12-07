@@ -18,6 +18,10 @@ Mac 上用 `uv run python -m robot.test.test_follow` 測過。之後每一步（
 - TensorRT：`YOLO("yolov8n.pt").export(format="engine", half=True, imgsz=640, device=0, simplify=False)`
   （`simplify=False`＋`YOLO_AUTOINSTALL=False`：不用 onnxslim / onnxruntime，ultralytics 不會自己 pip install）。
   實測 Perceptor 沒跑時每張約 16 ms（含前後處理），真車照片框到 person 0.84；BoT-SORT（lap）有編號。
+- **2026-12-07 換成 YOLO26s**（Jordan 選的）：`~/nooa_follow/yolo26s.pt`（Ultralytics assets v8.4.0 官方檔，sha256 646f8bc3…）
+  在車上轉成 `yolo26s.engine`（FP16、640，不用 NMS：輸出 1×300×6）。ultralytics 8.4.6、yolo_ros 4.7.1 原本就支援，
+  套件沒動。`start_yolo.sh` 預設用它；換回舊的：`YOLO_MODEL=/work/yolov8n.engine ~/nooa_follow/start_yolo.sh zed`。
+  不要轉 INT8（TensorRT 10.3 對不用 NMS 的模型有已知問題）。
 - Nav2（`amr_navigation_narrow.yaml`）：planner `GridBased`、controller `FollowPath`（MPPI），bt_navigator 已載入
   GoalUpdater / RateController / ComputePathToPose / FollowPath，`follow_person_v3.xml` 不用改。
 - **2026-11-30 實測（Hawk 開機模式，Perceptor 沒跑，只有相機）**：
