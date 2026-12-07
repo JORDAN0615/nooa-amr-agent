@@ -301,12 +301,13 @@ class MemoryStore:
 
 def side_by_side(before: Path, now: Path, out: Path, before_label: str, now_label: str, width: int = 960) -> Path:
     """上一張（左）和這一張（右）並排成一張，上面標 BEFORE / NOW（NOOA 一次只附一張圖最穩）。"""
-    from PIL import Image as PImage, ImageDraw, ImageFile, ImageFont
-    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    from PIL import Image as PImage, ImageDraw, ImageFont
+    from robot.photo import tolerate_truncated
     ims = []
-    for p in (before, now):
-        im = PImage.open(p).convert("RGB")
-        ims.append(im.resize((width, round(im.height * width / im.width))))
+    with tolerate_truncated():                   # 舊照片可能截斷：照樣並排（只在這裡容忍，見 robot/photo.py）
+        for p in (before, now):
+            im = PImage.open(p).convert("RGB")
+            ims.append(im.resize((width, round(im.height * width / im.width))))
     bar = max(28, width // 24)
     h = max(i.height for i in ims)
     canvas = PImage.new("RGB", (width * 2 + 8, h + bar), (255, 255, 255))

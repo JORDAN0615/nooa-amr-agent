@@ -149,9 +149,10 @@ class People(RobotSkill):
 
     @staticmethod
     def _draw(photo: Path, out: Path, cands: list, W: int, H: int) -> None:
-        from PIL import Image as PImage, ImageDraw, ImageFile, ImageFont
-        ImageFile.LOAD_TRUNCATED_IMAGES = True       # 車上偶爾拍到結尾被截斷的 JPEG，照樣能畫
-        im = PImage.open(photo).convert("RGB")
+        from PIL import Image as PImage, ImageDraw, ImageFont
+        from robot.photo import tolerate_truncated
+        with tolerate_truncated():                   # 車上偶爾拍到結尾被截斷的 JPEG，照樣能畫（只在這裡容忍）
+            im = PImage.open(photo).convert("RGB")
         sx, sy = im.width / W, im.height / H
         d = ImageDraw.Draw(im)
         fs = max(16, im.width // 25)

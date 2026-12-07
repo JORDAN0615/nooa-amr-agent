@@ -31,6 +31,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Literal
 
@@ -49,7 +50,7 @@ from robot.localization import LocalizationService, RelocalizationPolicy
 from robot.skills import CATALOG, MOVING_TOOLS, RobotSkills, Turn, pose_source, skills_guide  # noqa: F401
 
 AGENT_DEFAULTS = {"max_steps": 8, "decide_timeout_s": 300, "max_invalid": 2, "max_retries_same": 1,
-                  "max_recoveries_per_request": 2,
+                  "max_recoveries_per_request": 2, "max_earlier_turns": 20,
                   "log_dir": "runs/agent", "rules_path": str(Path(__file__).with_name("AGENT.md"))}
 
 
@@ -317,6 +318,14 @@ class RobotAgent:
                 out, ok = await self._run_stoppable(a), True
             except RobotError as e:
                 out, ok = f"ERROR: {e}", False
+            except Exception as e:                       # 程式自己的錯（bug），不是車子拒絕：記下來、這句話停下來
+                self.log(f"[agent] {a.skill} 程式出錯：{traceback.format_exc()}")
+                steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
+                                        result=f"INTERNAL ERROR (a bug in the robot code): {e!r}", decide_s=dsec))
+                status, message = "stopped", (f"執行 {a.skill} 時程式出錯（{e!r}），這句話先停下來；"
+                                              "請把這段訊息給開發的人看。")
+                self._emit("error", step=i, message=message)
+                break
             if out is None:
                 steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
                                         result="STOPPED by the operator", decide_s=dsec))
@@ -332,6 +341,7 @@ class RobotAgent:
         final = self.s.state()
         self.turns.append(PastTurn(request=request, outcome=f"{status}: {message}",
                                    ended_at={k: final[k] for k in ("x", "y", "yaw_deg", "place")}))
+        del self.turns[:-max(1, int(c["max_earlier_turns"]))]   # 每一步都整份送給模型：只留最近幾句
         r = TurnResult(request=request, status=status, message=message, steps=steps, final=final,
                        seconds=round(time.monotonic() - t0, 1))
         self._emit("turn_end", status=status, message=message, final=final, seconds=r.seconds, steps=len(steps))

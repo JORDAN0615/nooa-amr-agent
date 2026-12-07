@@ -163,6 +163,48 @@ async def main():
     assert len(st.query(0)) == 4 and all(o.ok for o in st.query(0)), len(st.query(0))
     print("  ✅ 說「停」：中止並記錄，204 已拍的四張在背景描述完存起來")
 
+    # 6b. 走完回到家、在等照片描述的時候說「停」：以前這一趟會一直是 running、描述也被一起取消
+    be, sk, visits, _ = setup()
+    describe = sk.scene_describer
+
+    async def slow_describe(image, place, heading, before):
+        await asyncio.sleep(0.2)
+        return await describe(image, place, heading, before)
+    sk.scene_describer = slow_describe
+    task = asyncio.ensure_future(sk.patrol())
+    while "home" not in visits:
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+        raise AssertionError("should be cancelled")
+    except asyncio.CancelledError:
+        pass
+    st = sk.skills["memory"].store
+    assert st.runs(0)[0]["status"] == "aborted" and "stopped by the operator" in st.runs(0)[0]["note"], st.runs(0)
+    for _ in range(100):
+        if len(st.query(0)) == 12:
+            break
+        await asyncio.sleep(0.05)
+    assert len(st.query(0)) == 12 and all(o.ok for o in st.query(0)), len(st.query(0))
+    print("  ✅ 等照片描述時說「停」：這一趟記成 aborted，12 張照樣在背景描述完存起來")
+
+    # 6c. 程式出錯（不是 RobotError）：這一趟記成 aborted 並寫原因，錯誤照樣往上丟
+    be, sk, visits, _ = setup()
+
+    async def broken_turn(angle_deg):
+        raise ValueError("bad angle")
+    sk.skills["navigation"].turn = broken_turn
+    try:
+        await sk.patrol()
+        raise AssertionError("should raise")
+    except ValueError:
+        pass
+    run = sk.skills["memory"].store.runs(0)[0]
+    assert run["status"] == "aborted" and run["note"].startswith("failed: ValueError"), run
+    print("  ✅ 程式出錯：這一趟記成 aborted、寫下原因（不會一直是 running）")
+
     # 7. dry-run：只檢查，不拍、不存；8. 路線名稱檢查
     be, sk, visits, _ = setup(dry_run=True)
 

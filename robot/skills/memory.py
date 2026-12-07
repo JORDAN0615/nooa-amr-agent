@@ -9,7 +9,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Annotated
 
-from PIL import Image as PILImage
 from pydantic import Field
 
 from nooa import Image
@@ -17,6 +16,7 @@ from nooa import Image
 from robot.backend import RobotError
 from robot.memory import MemoryStore, Obs, SceneDescriber, SceneReport, heading_diff, side_by_side
 from robot.model_call import model_call
+from robot.photo import photo_problem
 from robot.skills.base import RobotSkill, Turn, tool
 
 MAX_LINES = 200          # recall 一次最多列幾筆（三天巡檢約 3 站 × 4 面 × 8 次 × 3 天 = 288）
@@ -97,8 +97,9 @@ class Memory(RobotSkill):
         for _ in range(2):                                           # 傳輸中斷的壞照片：重拍一次
             try:
                 await self.be.snapshot(photo)
-                with PILImage.open(photo) as im:
-                    im.load()
+                why = photo_problem(photo)                       # 不靠 PIL 的全域設定（robot/photo.py）
+                if why:
+                    raise RobotError(why)
                 err = None
                 break
             except Exception as e:

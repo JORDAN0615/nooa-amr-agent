@@ -188,6 +188,7 @@ operator:
   max_invalid: 2            # 模型連續給出不合格的決定幾次就停
   max_retries_same: 1       # 同一個失敗的動作最多再試幾次
   max_recoveries_per_request: 2   # 每句話最多修幾次定位（操作員要求的＋開車途中自動的）；不用每小時額度
+  max_earlier_turns: 20     # 對話記憶留最近幾句（每一步都整份送給模型；以前沒上限，UI server 開越久越長）
   log_dir: runs/agent       # 每句話一行 JSON
 
 # 用 rosapi 檢查這些 node 是否存在（rosbridge launch 會一起啟動 rosapi）。

@@ -194,6 +194,30 @@ async def main():
     s2.close()
     print("  ✅ 300 筆時只列重點（有異常的一定在）")
 
+    # 截斷的照片（傳輸中斷）：並排、畫框照樣能畫，但不能打開 PIL 的全域設定；拍到截斷的要被認出來
+    from PIL import ImageFile
+    from robot.memory import side_by_side
+    from robot.photo import photo_problem
+    good = OUT / "good.jpg"
+    PImage.effect_noise((320, 200), 64).convert("RGB").save(good, quality=90)
+    cut = OUT / "cut.jpg"
+    cut.write_bytes(good.read_bytes()[: len(good.read_bytes()) * 6 // 10])
+    assert photo_problem(good) is None and "cut off" in photo_problem(cut), photo_problem(cut)
+    side_by_side(cut, good, OUT / "sbs.jpg", "BEFORE", "NOW")
+    assert (OUT / "sbs.jpg").exists() and ImageFile.LOAD_TRUNCATED_IMAGES is False, "只在並排時容忍"
+    assert "cut off" in photo_problem(cut), "並排過之後照樣認得出截斷"
+    real_snapshot = be.snapshot
+
+    async def cut_snapshot(path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(cut.read_bytes())
+        return Path(path)
+    be.snapshot = cut_snapshot
+    cap = await sk.skills["memory"].capture("manual")
+    assert cap["error"] and "cut off" in cap["error"], cap["error"]
+    be.snapshot = real_snapshot
+    print("  ✅ 截斷的照片：認得出來（重拍、記錯誤）；並排照樣能畫，但不改 PIL 的全域設定")
+
     store.close()
     print("全部通過")
 

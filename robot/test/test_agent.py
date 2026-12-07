@@ -82,6 +82,7 @@ async def main():
             be.places = be.cfg["places"] = PLACES
             be.cfg["bounds"] = {"x_min": -5.0, "x_max": 20.0, "y_min": -10.0, "y_max": 10.0}
             be.cfg["object_nav"]["image_dir"] = "runs/test_object_images"
+            be.cfg["agent_image_dir"] = "runs/test_agent/img"      # look 的照片不寫進真的 runs/agent_images
             await be.start_cuvslam()
             await be.start_nvblox()
             await asyncio.sleep(1.5)

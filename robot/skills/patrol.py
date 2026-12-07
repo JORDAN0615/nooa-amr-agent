@@ -88,18 +88,21 @@ class Patrol(RobotSkill):
                     await self._go(home)
                 except RobotError as e:
                     notes.append(f"return to {home} failed: {e}")
-        except asyncio.CancelledError:                               # 操作員說停
-            store.end_run(run_id, "aborted", "; ".join(["stopped by the operator"] + failed + notes))
+            if abort:
+                notes.insert(0, f"ABORTED: {abort}")
+            if pending:
+                self.ctx.log(f"[patrol] {route}：等 {sum(not f.done() for f in pending)} 張照片描述完")
+            # shield：等描述的時候被停，描述照樣在背景做完、存起來，不跟著被取消
+            obs = await asyncio.gather(*(asyncio.shield(f) for f in pending))
+        except (asyncio.CancelledError, Exception) as e:
+            # 操作員說停（包括在等描述的時候）或程式出錯：這一趟一定要收尾，不能一直是 running（2026-12-07）
+            why = "stopped by the operator" if isinstance(e, asyncio.CancelledError) else f"failed: {e!r}"
+            store.end_run(run_id, "aborted", "; ".join([why] + failed + notes))
             for f in pending:                    # 已拍的照片照樣在背景描述、存（不等）；留著參照，免得被回收
                 if not f.done():
                     BACKGROUND.add(f)
                     f.add_done_callback(BACKGROUND.discard)
             raise
-        if abort:
-            notes.insert(0, f"ABORTED: {abort}")
-        if pending:
-            self.ctx.log(f"[patrol] {route}：等 {sum(not f.done() for f in pending)} 張照片描述完")
-        obs = await asyncio.gather(*pending)
         status = "aborted" if abort else "done" if len(done) == len(stops) and not failed else "partial"
         store.end_run(run_id, status, "; ".join(failed + notes))
         return self._summary(route, run_id, status, stops, done, failed, notes, obs, time.monotonic() - t0)
