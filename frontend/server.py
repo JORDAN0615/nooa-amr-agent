@@ -21,10 +21,12 @@ import argparse
 import asyncio
 import base64
 import io
+import ipaddress
 import json
 import os
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 from aiohttp import WSMsgType, web
@@ -417,47 +419,58 @@ class App:
             self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}{hint}"})
             return "failed", repr(e), 0
 
-    async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+    async def handle_ws(self, request: web.Request) -> web.StreamResponse:
+        origin = request.headers.get("Origin")
+        if origin is not None and urlsplit(origin).netloc.lower() != request.host.lower():
+            # 別的網站的頁面（瀏覽器對 WebSocket 不擋跨網站）：以前 Mac 上任何一個網頁都能連進來下指令開車（2026-12-07）
+            self.on_log(f"[ui] 拒絕別的網站的頁面連 /ws（Origin {origin}，網址 {request.host}）")
+            return web.Response(status=403, text="only the NOOA console page itself may connect")
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
         await ws.prepare(request)
         self.hub.clients.add(ws)
-        await self.hub.send(ws, {"type": "hello", "config": {
-            "cameras": [{k: c.get(k) for k in ("id", "name", "enabled", "yolo")} for c in self.cfg["cameras"]],
-            "yolo_tools": self.cfg["yolo_tools"], "dino_tools": self.cfg["dino_tools"],
-            "overlay_hold_s": self.cfg["overlay_hold_s"], "dry_run": self.args.dry_run,
-            "online": self.online if self.agent is not None else None},
-            "history": self.history})
-        async for m in ws:
-            if m.type != WSMsgType.TEXT:
-                continue
-            try:
-                d = json.loads(m.data)
-            except ValueError:
-                continue
-            busy = self.turn is not None and not self.turn.done()
-            if d.get("type") == "estop":
-                asyncio.ensure_future(self.estop())
-                continue
-            if d.get("type") == "estop_release":
-                self.estop_release()
-                continue
-            if d.get("type") == "stop" or (d.get("type") == "prompt" and busy and is_stop(d.get("text", ""))):
-                if busy:
-                    self.agent.request_stop()
-                    self.push({"type": "log", "t": time.time(), "text": "[ui] 收到「停」，正在停止…"})
-            elif d.get("type") == "prompt" and d.get("text", "").strip():
-                if busy:
-                    what = self.turn_label if self.turn_label.startswith("排程") else "上一句"
-                    await self.hub.send(ws, {"type": "busy", "text": f"還在執行{what}；要中斷請按「停」"})
-                elif self.estopped:
-                    await self.hub.send(ws, {"type": "busy", "text": "緊急停止中；要先按「解除急停」才能下指令"})
-                elif self.agent is None:
-                    await self.hub.send(ws, {"type": "busy", "text": "agent 還在啟動，請過幾秒再試"})
-                else:
-                    self.turn_label = "操作員的指令"
-                    self.turn = asyncio.ensure_future(self.run_turn(d["text"].strip()))
-        self.hub.clients.discard(ws)
+        try:
+            await self.hub.send(ws, {"type": "hello", "config": {
+                "cameras": [{k: c.get(k) for k in ("id", "name", "enabled", "yolo")} for c in self.cfg["cameras"]],
+                "yolo_tools": self.cfg["yolo_tools"], "dino_tools": self.cfg["dino_tools"],
+                "overlay_hold_s": self.cfg["overlay_hold_s"], "dry_run": self.args.dry_run,
+                "online": self.online if self.agent is not None else None},
+                "history": self.history})
+            async for m in ws:
+                if m.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    d = json.loads(m.data)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                await self._on_ws_message(ws, d)
+        finally:
+            self.hub.clients.discard(ws)
         return ws
+
+    async def _on_ws_message(self, ws, d: dict) -> None:
+        text = d.get("text") if isinstance(d.get("text"), str) else ""
+        busy = self.turn is not None and not self.turn.done()
+        if d.get("type") == "estop":
+            asyncio.ensure_future(self.estop())
+        elif d.get("type") == "estop_release":
+            self.estop_release()
+        elif d.get("type") == "stop" or (d.get("type") == "prompt" and busy and is_stop(text)):
+            if busy:
+                self.agent.request_stop()
+                self.push({"type": "log", "t": time.time(), "text": "[ui] 收到「停」，正在停止…"})
+        elif d.get("type") == "prompt" and text.strip():
+            if busy:
+                what = self.turn_label if self.turn_label.startswith("排程") else "上一句"
+                await self.hub.send(ws, {"type": "busy", "text": f"還在執行{what}；要中斷請按「停」"})
+            elif self.estopped:
+                await self.hub.send(ws, {"type": "busy", "text": "緊急停止中；要先按「解除急停」才能下指令"})
+            elif self.agent is None:
+                await self.hub.send(ws, {"type": "busy", "text": "agent 還在啟動，請過幾秒再試"})
+            else:
+                self.turn_label = "操作員的指令"
+                self.turn = asyncio.ensure_future(self.run_turn(text.strip()))
 
 
 async def _close(be) -> None:
@@ -484,27 +497,67 @@ async def index(_request):
     return web.FileResponse(STATIC / "index.html")
 
 
+RUNS_FILES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
+
+async def runs_file(request: web.Request) -> web.FileResponse:
+    """/runs/...：只給照片（look、DINO、巡檢）。以前整個 runs/ 都能下載，包括 memory.db、schedules.db、
+    agent 紀錄（2026-12-07）。"""
+    base = (ROOT / "runs").resolve()
+    p = (base / request.match_info["path"]).resolve()
+    if p.suffix.lower() not in RUNS_FILES or not p.is_relative_to(base) or not p.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(p)
+
+
+def host_ok(host: str) -> bool:
+    """網址的主機是 IP、localhost、*.localhost、*.local（同網段 mDNS）才給開。一般網域名稱擋掉：DNS rebinding
+    （惡意網域先指到攻擊者的伺服器、再改指 127.0.0.1）會讓瀏覽器以為是同一個網站，能讀這裡的資料、連 /ws 開車。"""
+    name = (urlsplit("//" + host).hostname or "").rstrip(".").lower()
+    if name == "localhost" or name.endswith((".localhost", ".local")):
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+@web.middleware
+async def local_only(request, handler):
+    if not host_ok(request.host):
+        return web.Response(status=403, text="open the NOOA console by IP address or localhost")
+    return await handler(request)
+
+
+@web.middleware
+async def no_cache(request, handler):                             # 改了 UI 檔案，重新整理就看得到
+    resp = await handler(request)
+    if request.path == "/" or request.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+def build_app(a: App) -> web.Application:
+    """網頁的路由（不含啟動、關閉：main 加）。測試直接用這個。"""
+    app = web.Application(middlewares=[local_only, no_cache])
+    app.router.add_get("/", index)
+    app.router.add_get("/ws", a.handle_ws)
+    app.router.add_static("/static", STATIC)
+    app.router.add_get("/runs/{path:.+}", runs_file)              # look／DINO／巡檢的照片
+    return app
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="NOOA AMR agent 網頁 UI")
     ap.add_argument("--url", default=None, help="rosbridge（預設用 perceptor.yaml 的設定）")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 讓同網段的電腦也能開（沒有登入，小心）")
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 讓同網段的電腦也能開（用 IP 開；沒有登入，小心）")
     ap.add_argument("--dry-run", action="store_true", help="agent 只規劃、不動車")
     args = ap.parse_args()
     a = App(args)
-    @web.middleware
-    async def no_cache(request, handler):                         # 改了 UI 檔案，重新整理就看得到
-        resp = await handler(request)
-        if request.path == "/" or request.path.startswith("/static/"):
-            resp.headers["Cache-Control"] = "no-cache"
-        return resp
-
-    app = web.Application(middlewares=[no_cache])
-    app.router.add_get("/", index)
-    app.router.add_get("/ws", a.handle_ws)
-    app.router.add_static("/static", STATIC)
+    app = build_app(a)
     (ROOT / "runs").mkdir(exist_ok=True)
-    app.router.add_static("/runs", ROOT / "runs")                 # look／DINO 的照片
     app.on_startup.append(a.start)
     app.on_cleanup.append(a.stop)
     os.chdir(ROOT)                                                 # agent 的 runs/、perceptor.yaml 都以這裡為準
