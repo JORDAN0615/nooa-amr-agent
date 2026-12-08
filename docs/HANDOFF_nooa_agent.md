@@ -109,6 +109,7 @@ uv run python -m robot.test.live_detectors "cardboard box" person   # 只看 YOL
 - ⚠️ **還沒在真車上跑過**。第一次先用不加 `--go` 的版本，看 `runs/object_images/*_box.jpg` 和 JSON 的座標對不對，再加 `--go`。
 - 真車上待確認：深度圖 encoding（程式支援 16UC1／32FC1）、經 WiFi 抓一張深度圖要多久（`capture_timeout_s: 8`）、`/tf_static` 有沒有相機 frame（沒有就用 `camera.color_mount`／`depth_mount`）。
 - 目前只看前鏡頭當下的畫面；看不到就直接回報，不會自己轉頭找。
+- 2026-12-08 起三顆相機：前、左、右三顆都拍（彩色＋深度）、都偵測；一顆一顆拍，拍下一顆時同時偵測上一顆。前方有候選就用前方，沒有才用左右分數最高的。每顆只偵測一次，用那顆自己的深度和安裝位置算座標，之後停車點、導航跟前方一樣。不三顆同時拍：三張 1920x1200 深度圖同時經 WiFi 傳會把 TF 擠住 2 s 以上，拍照檢查過不了，也沒有比較快。安裝位置：`/tf_static` 經 rosbridge 收不到（只轉第一則 latched），用 perceptor.yaml 的 `color_mount`（左右有朝向 ±90°）。只用 VLM 的備用模式、預設相機是 Orbbec 時仍只看一顆。正後方看不到、不會自己轉頭。測試：`robot.test.test_object_cameras`；真車唯讀實測：左相機找到牆上插座（左邊 0.78 m），前／左重疊的椅子位置差約 0.2 m。
 
 ### 停車點要放得下、開得到（2026-11-27）
 
@@ -189,7 +190,7 @@ uv run python -m robot.test.live_detectors "cardboard box" person   # 只看 YOL
 
 ## 6f. 看畫面（look，2026-11-29）
 
-- `robot/skills/vision.py` 的 `look()`（不動）：拍前鏡頭，照片**只附在下一步**給規劃模型自己看
+- `robot/skills/vision.py` 的 `look()`（不動）：拍前鏡頭，照片**只附在下一步**給規劃模型自己看（2026-12-08 起預設三顆一起拍，拼成「左｜前｜右」一張；`camera=front/left/right` 只拍一顆）
   （不另外問一個 VLM：規劃模型看得懂圖、也知道整段對話在做什麼）。「前面有什麼」「紙箱開著嗎」→ look → finish。
 - 要知道物體**在哪裡**或要走過去，還是用 `look_for` / `go_to_object`（有深度、算座標）；look 不給位置。
 - **坑**：NOOA Predict 只把「單一 `Image` 參數」或 `*images` 附成圖片，**放在 list 裡的不會附**（模型看不到也不會報錯）。

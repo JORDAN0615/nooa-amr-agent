@@ -408,6 +408,8 @@ class Ros2Backend:
         self.ros.on_message(self.tf_cfg["topic"], self._on_tf)
         await self.ros.subscribe(self.tf_cfg["topic"], "tf2_msgs/msg/TFMessage")
         self.ros.on_message("/tf_static", self._on_tf_static)
+        # 注意：車上 /tf_static 有 7 個發布者，但 rosbridge 對新連上的客戶端只轉第一則 latched 訊息（2026-12-08 實測），
+        # 所以相機安裝位置通常收不到，靠 perceptor.yaml 的 color_mount／depth_mount（object_nav._mount）
         await self.ros.subscribe("/tf_static", "tf2_msgs/msg/TFMessage")
         await self.ros.subscribe(self.t["nav_status"], "action_msgs/msg/GoalStatusArray")
         if self.health_cfg.get("enabled", True):
@@ -1169,6 +1171,8 @@ class Ros2Backend:
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+        if camera:
+            stamp += f"_{camera}"                       # 左右相機的照片看檔名就知道是哪顆
         data = color["data"]
         color_path = out / f"{stamp}_color.jpg"
         color_path.write_bytes(base64.b64decode(data) if isinstance(data, str) else bytes(data))

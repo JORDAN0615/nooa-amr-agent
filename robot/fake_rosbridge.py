@@ -33,7 +33,7 @@ from robot.follow_core import FollowController, Person, people_report
 
 
 ZED = "zed_48131268"          # 前方 ZED X 的 namespace（假車也發它的 topic）
-ZED_LEFT, ZED_RIGHT = "zed_46097869", "zed_46029629"   # 左右 ZED X：假車只發彩色畫面（look 用）
+ZED_LEFT, ZED_RIGHT = "zed_46097869", "zed_46029629"   # 左右 ZED X：彩色、深度（跟前方同一張）、CameraInfo、安裝位置
 
 class FakePerceptor:
     def __init__(self, drive_speed: float = 5.0, tracking: bool = True, nodes=None):
@@ -91,6 +91,8 @@ class FakePerceptor:
         self._cancelled_ids: set[str] = set()
         self.image_jpeg = b"\xff\xd8\xff\xe0fakejpeg\xff\xd9"
         self.side_jpeg: dict[str, bytes | None] = {"left": None, "right": None}   # None = 跟前方同一張
+        self.max_depth_subs = 0                     # 同時訂閱幾張深度圖（最多）：object_nav 要一顆一顆拍
+        self.side_static_tf = True                  # False = 左右相機不發 /tf_static（真車經 rosbridge 收不到）
         # 深度相機（Orbbec 的縮小版，640x360）：彩色和深度內參不同、左右差 2.4 cm，跟真車一樣沒對齊
         self.cam_w, self.cam_h = 640, 360
         self.color_k = (306.0, 306.0, 318.5, 181.8)      # fx, fy, cx, cy
@@ -327,14 +329,21 @@ class FakePerceptor:
             if "/global_costmap/costmap" in subs and self.costmap_alive and self._tick % 5 == 1:
                 await self.broadcast("/global_costmap/costmap", self.costmap_msg())
             if "/tf_static" in subs:
+                from robot.geometry import _quat_mul
                 q = (-0.5, 0.5, -0.5, 0.5)                # base_link → optical：標準旋轉、水平朝前
+                s45 = math.sqrt(0.5)
+                q_left, q_right = _quat_mul((0, 0, s45, s45), q), _quat_mul((0, 0, -s45, s45), q)   # 朝左、朝右
                 await self.broadcast("/tf_static", {"transforms": [
                     {"header": {"frame_id": "base_link", "stamp": {"sec": 0, "nanosec": 0}}, "child_frame_id": f,
-                     "transform": {"translation": dict(zip("xyz", m)), "rotation": dict(zip("xyzw", q))}}
-                    for f, m in (("front_upper_window_color_optical_frame", self.color_mount),
-                                 ("front_upper_window_depth_optical_frame", self.depth_mount),
-                                 # ZED：彩色和深度同一個 frame（registered），放在 Orbbec 深度相機的位置
-                                 (f"{ZED}_left_camera_frame_optical", self.depth_mount))]})
+                     "transform": {"translation": dict(zip("xyz", m)), "rotation": dict(zip("xyzw", r))}}
+                    for f, m, r in (("front_upper_window_color_optical_frame", self.color_mount, q),
+                                    ("front_upper_window_depth_optical_frame", self.depth_mount, q),
+                                    # ZED：彩色和深度同一個 frame（registered），放在 Orbbec 深度相機的位置
+                                    (f"{ZED}_left_camera_frame_optical", self.depth_mount, q),
+                                    # 左右 ZED：車身側面、朝外（左眼位置，跟 perceptor.yaml 的備用值一樣）
+                                    (f"{ZED_LEFT}_left_camera_frame_optical", (-0.06, 0.199, 0.0457), q_left),
+                                    (f"{ZED_RIGHT}_left_camera_frame_optical", (0.06, -0.199, 0.0457), q_right))
+                    if self.side_static_tf or not f.startswith((ZED_LEFT, ZED_RIGHT))]})
             for t in (f"/{ZED}/zed_node/rgb/color/rect/camera_info",
                       f"/{ZED}/zed_node/depth/depth_registered/camera_info"):
                 if t in subs:
@@ -350,6 +359,13 @@ class FakePerceptor:
                     "header": {"stamp": _now_stamp()}, "format": "jpeg",
                     "data": base64.b64encode(self.image_jpeg).decode()})
             for side, ns in (("left", ZED_LEFT), ("right", ZED_RIGHT)):
+                for t in (f"/{ns}/zed_node/rgb/color/rect/camera_info",
+                          f"/{ns}/zed_node/depth/depth_registered/camera_info"):
+                    if t in subs:
+                        await self.broadcast(t, self._camera_info(self.depth_k))
+                t = f"/{ns}/zed_node/depth/depth_registered/compressedDepth"
+                if t in subs:                                               # 深度跟前方同一張
+                    await self.broadcast(t, {"header": {"stamp": _now_stamp()}, **self.zed_depth_msg})
                 t = f"/{ns}/zed_node/rgb/color/rect/image/compressed"
                 if t in subs and self.side_jpeg.get(side, b"") != b"":       # b"" = 這顆沒畫面（壞了、沒接）
                     import base64
@@ -476,6 +492,8 @@ class FakePerceptor:
                 op = m["op"]
                 if op == "subscribe":
                     self.clients[ws].add(m["topic"])
+                    self.max_depth_subs = max(self.max_depth_subs, sum(
+                        "depth_registered" in t and not t.endswith("camera_info") for t in self.clients[ws]))
                 elif op == "publish":
                     self.received.append((m["topic"], m["msg"]))
                     if m["topic"] == "/goal_pose":

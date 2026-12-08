@@ -277,8 +277,10 @@ camera_profiles:
     # 左眼光學中心再往左約 6 cm（ZED X 基線 12 cm）
     color_mount: [0.249, 0.060, 0.046]
     depth_mount: [0.249, 0.060, 0.046]
-  # 左右兩顆裝在車身側面、朝外（base_link 的 ±y，yaw ±90°）；安裝位置照 URDF（zedx_mount_tf.launch.py 發 /tf_static）。
-  # 不給 color_mount／depth_mount：那是「水平朝前」的備用值，用在側面相機會錯；沒有 TF 就直接報錯。
+  # 左右兩顆裝在車身側面、朝外。/tf_static 經 rosbridge 收不到（車上 7 個發布者，rosbridge 對新連上的客戶端只轉第一則
+  # latched 訊息，2026-12-08 實測只收到前 ZED 自己那則；前相機一直都是用上面的 color_mount），所以一樣給備用值：
+  # [x, y, z, 往下傾(度), 朝向(度，90 = 車子左邊)]。照 zedx_mount_tf.launch.py：base_link → zed_<序號>_camera_link 是
+  # (0, ±0.2088, 0.0457)、yaw ±90°；左眼在相機自己的 (-0.01, +0.06)，轉到車身就是下面的 x、y。URDF 改了這裡要跟著改。
   zed_left:                  # 左側 ZED X（序號 46097869，left_lower_window）
     color_image: /zed_46097869/zed_node/rgb/color/rect/image/compressed
     color_info: /zed_46097869/zed_node/rgb/color/rect/camera_info
@@ -287,6 +289,8 @@ camera_profiles:
     depth_info: /zed_46097869/zed_node/depth/depth_registered/camera_info
     depth_frame: zed_46097869_left_camera_frame_optical
     base_frame: base_link
+    color_mount: [-0.060, 0.199, 0.046, 0, 90]
+    depth_mount: [-0.060, 0.199, 0.046, 0, 90]
   zed_right:                 # 右側 ZED X（序號 46029629，right_lower_window；Jordan 2026-12-07：29 是右）
     color_image: /zed_46029629/zed_node/rgb/color/rect/image/compressed
     color_info: /zed_46029629/zed_node/rgb/color/rect/camera_info
@@ -295,6 +299,8 @@ camera_profiles:
     depth_info: /zed_46029629/zed_node/depth/depth_registered/camera_info
     depth_frame: zed_46029629_left_camera_frame_optical
     base_frame: base_link
+    color_mount: [0.060, -0.199, 0.046, 0, -90]
+    depth_mount: [0.060, -0.199, 0.046, 0, -90]
   orbbec_front:              # Orbbec G335Lg（前上方窗）
     color_image: /front_upper_window/color/image_raw/compressed   # 用 compressed，WiFi 上比較輕
     color_info: /front_upper_window/color/camera_info

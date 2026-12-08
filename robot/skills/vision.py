@@ -38,7 +38,7 @@ class Vision(RobotSkill):
     - Say only what is visible, and say which side it is on. If the photo is unclear or the thing is not
       in view, say so; do not guess.
     - To know WHERE an object is or to drive to it, use `look_for` / `go_to_object` (they measure its
-      position with depth, front camera only for now); `look` gives no positions.
+      position with depth, using all three cameras); `look` gives no positions.
     """
 
     name = "vision"

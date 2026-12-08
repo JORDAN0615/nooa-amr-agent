@@ -1,4 +1,10 @@
-"""看到東西就走過去：前鏡頭彩色 + 深度 → 物體在 map 的座標 → 停在物體前面、面向它。
+"""看到東西就走過去：相機彩色 + 深度 → 物體在 map 的座標 → 停在物體前面、面向它。
+
+三顆相機（2026-12-08）：前、左、右三顆都拍（彩色＋深度）、都給偵測模型看。拍照一顆一顆來，拍下一顆時同時偵測上一顆。
+前方有候選就用前方，沒有才用左右裡分數最高的；剩好幾個候選時只在選定那顆請 VLM 挑。每顆相機各用自己的深度和
+安裝位置算，所以左右相機看到的東西，座標、停車點、導航都跟前方一樣。不三顆同時拍：深度圖很大，同時傳會擠住車子的
+TF（見 _find_with_cameras）。只有偵測模型（DetectorLocator）會找左右；只用 VLM 的備用模式、預設相機不是三顆之一
+（例如 Orbbec）時只看那一顆。
 
     uv run python -m robot.object_nav "紙箱"            # 只算座標、存圖，車子不動
     uv run python -m robot.object_nav --go "紙箱"       # 算完直接送 Nav2 走過去
@@ -127,9 +133,10 @@ class CandidatePicker(Agent):
 
     @strategy(PredictStrategy())
     async def pick(self, image: Image, request: str, candidates: list[dict]) -> Pick:
-        """`image` is the robot's front camera with numbered boxes drawn on it. `candidates` lists each box's
-        number, detector label and score, distance from the robot and height above the floor (meters), and
-        `position_in_photo` (where the box's center is, left to right; the photo's left is the robot's left).
+        """`image` is a photo from one of the robot's cameras (front, left or right) with numbered boxes drawn
+        on it. `candidates` lists each box's number, detector label and score, distance from the robot and
+        height above the floor (meters), and `position_in_photo` (where the box's center is, left to right in
+        the photo; for the front camera the photo's left is the robot's left).
         Use `position_in_photo` for left / right / middle in `request`.
         Return the number of the box that best matches `request`, or null if none of them is it."""
         ...
@@ -141,6 +148,24 @@ def _side(box, width: int) -> str:
     name = ("left edge" if f < 0.15 else "left" if f < 0.4 else "middle" if f <= 0.6 else
             "right" if f <= 0.85 else "right edge")
     return f"{name} (x = {f:.0%} of width)"
+
+
+class NotFound(RobotError):
+    """這顆相機裡找不到（沒框到、框到的都不合理、VLM 說都不是）；可以換別顆相機再找。"""
+
+
+def camera_label(backend, profile: str | None = None) -> str:
+    """camera_profiles 的名字（zed_left）→ 給人和模型看的名字（left）；不在 cameras 裡的（Orbbec）叫 front。"""
+    cams = backend.cfg.get("cameras") or {}
+    profile = profile or (backend.cfg.get("camera") or {}).get("profile")
+    return next((n for n, p in cams.items() if p == profile), "front")
+
+
+def side_cameras(backend) -> list[str]:
+    """預設相機以外、還可以找的相機（left、right）。預設相機不是 cameras 之一時沒有。"""
+    cams = backend.cfg.get("cameras") or {}
+    default = (backend.cfg.get("camera") or {}).get("profile")
+    return [n for n, p in cams.items() if p != default] if default in cams.values() else []
 
 
 def _post_json(url: str, obj: dict, timeout: float) -> dict:
@@ -203,11 +228,15 @@ class DetectorLocator:
             return 0
         return p.index - 1
 
-    async def find(self, cap: dict, target: str, backend, cfg: dict, log=print) -> "ObjectFix":
+    async def candidates(self, cap: dict, target: str, backend, cfg: dict, log=print, q=None) -> dict:
+        """偵測 + 規則/深度篩選，不問 VLM、不碰 self.last（三顆相機同時跑）。
+        回傳 {"query", "kept", "rejected"}；kept 每個帶 fix（存檔前用 _public 拿掉）。q：parse_query 的結果，None 就在這裡解析。"""
         dc = {**DEFAULTS["detector"], **cfg.get("detector", {})}
-        q = await parse_query(target, self.llm)
+        q = q or await parse_query(target, self.llm)
+        cam = cap.get("camera_name", "front")
         resp = await self.detect(cap["color_path"], q.noun, dc["threshold"], dc["timeout_s"])
-        log(f"[object] 偵測「{q.noun}」{'（地上）' if q.on_floor else ''}：{len(resp['boxes'])} 個框（{resp.get('ms')} ms）")
+        log(f"[object] {cam} 相機偵測「{q.noun}」{'（地上）' if q.on_floor else ''}：{len(resp['boxes'])} 個框"
+            f"（{resp.get('ms')} ms）")
         words = set(q.noun.lower().split())
         area = resp["width"] * resp["height"]
         kept, rejected = [], []
@@ -234,21 +263,42 @@ class DetectorLocator:
                              "height_m": round(fix.object_base[2], 2)})
         for r in rejected:
             log(f"[object]   ✗ {r['label']} {[round(v) for v in r['box']]} {r['score']}: {r['why']}")
-        self.last = {"query": q.model_dump(), "kept": [{k: v for k, v in c.items() if k != "fix"} for c in kept],
-                     "rejected": rejected}
+        return {"query": q.model_dump(), "kept": kept, "rejected": rejected}
+
+    async def choose(self, cap: dict, target: str, rec: dict, cfg: dict, log=print) -> "ObjectFix":
+        """candidates() 的結果 → 選一個（剩好幾個才問 VLM）。沒有就丟 NotFound。rec 會變成 self.last（存檔用）。"""
+        dc = {**DEFAULTS["detector"], **cfg.get("detector", {})}
+        cam = cap.get("camera_name", "front")
+        kept, rejected, q = rec["kept"], rec["rejected"], ParsedQuery(**rec["query"])
+        self.last = _public(rec)
         if not kept:
-            raise RobotError(f"Cannot find '{target}' ({q.noun}) in the front camera: "
-                             + ("; ".join(f"{r['label']}: {r['why']}" for r in rejected) or "nothing detected"))
+            raise NotFound(_nothing_kept(target, q.noun, cam, rejected))
         i = 0 if len(kept) == 1 else await self.pick(cap["color_path"], target, kept, dc["pick_timeout_s"])
         if i is None:
-            raise RobotError(f"None of the {len(kept)} detected candidates is '{target}': "
-                             f"{self.last['pick'].get('reason')}")
+            raise NotFound(f"None of the {len(kept)} candidates the {cam} camera saw is '{target}': "
+                           f"{self.last['pick'].get('reason')}")
         c = kept[i]
         log(f"[object]   ✓ 選 {c['label']} {[round(v) for v in c['box']]} {c['score']}，"
             f"{c['distance_m']} m、離地 {c['height_m']} m" + (f"（{len(kept)} 個候選，VLM 挑）" if len(kept) > 1 else ""))
         fix = c["fix"]
+        fix.score = c["score"]
         fix.reason = f"detector {c['label']} {c['score']}" + (f"; picked: {self.last['pick']}" if len(kept) > 1 else "")
         return fix
+
+    async def find(self, cap: dict, target: str, backend, cfg: dict, log=print, q=None) -> "ObjectFix":
+        """一顆相機：candidates + choose。"""
+        rec = await self.candidates(cap, target, backend, cfg, log, q)
+        return await self.choose(cap, target, rec, cfg, log)
+
+
+def _nothing_kept(target: str, noun: str, cam: str, rejected: list) -> str:
+    return (f"Cannot find '{target}' ({noun}) in the {cam} camera: "
+            + ("; ".join(f"{r['label']}: {r['why']}" for r in rejected) or "nothing detected"))
+
+
+def _public(rec: dict) -> dict:
+    """candidates() 的結果去掉 ObjectFix，才能存 JSON、送網頁。"""
+    return {**rec, "kept": [{k: v for k, v in c.items() if k != "fix"} for c in rec["kept"]]}
 
 
 def load_capture(meta_path: str | Path) -> dict:
@@ -309,6 +359,8 @@ class ObjectFix:
     robot: Pose2D                                # 拍照當下車子的位置
     image: Path
     reason: str
+    camera: str = "front"                        # 哪一顆相機看到的（front / left / right）
+    score: float | None = None                   # 偵測模型的分數（兩顆都找到時比這個）
 
     def summary(self) -> dict:
         return {"target": self.target, "bbox": [round(v) for v in self.bbox], "depth_m": round(self.depth_m, 2),
@@ -317,11 +369,17 @@ class ObjectFix:
                 "goal": {"x": round(self.goal.x, 2), "y": round(self.goal.y, 2), "yaw_deg": round(self.goal.yaw_deg, 1)},
                 "robot": {"x": round(self.robot.x, 2), "y": round(self.robot.y, 2),
                           "yaw_deg": round(self.robot.yaw_deg, 1)},
-                "image": str(self.image), "reason": self.reason}
+                "image": str(self.image), "reason": self.reason, "camera": self.camera}
 
 
-def _mount(backend, frame_key: str, fallback_key: str) -> CameraMount:
-    cam = backend.cfg["camera"]
+def _camera_cfg(backend, cap: dict) -> dict:
+    """拍這組照片的那顆相機的設定；舊的 cap（load_capture、沒有 camera）用預設那顆。"""
+    if cap.get("camera") and hasattr(backend, "camera_profile"):
+        return backend.camera_profile(cap["camera"])
+    return backend.cfg["camera"]
+
+
+def _mount(backend, cam: dict, frame_key: str, fallback_key: str) -> CameraMount:
     tf = backend.static_transform(cam["base_frame"], cam[frame_key])
     if tf is not None:
         return CameraMount.from_transform(tf)
@@ -333,8 +391,9 @@ def _mount(backend, frame_key: str, fallback_key: str) -> CameraMount:
 
 def locate_in_map(cap: dict, target: str, t: Target, backend, cfg: dict) -> ObjectFix:
     """模型的框 + 這組照片 → 物體位置與停車點。任何一項不合理就丟 RobotError（原因會給人看）。"""
+    name = cap.get("camera_name") or camera_label(backend, cap.get("camera"))
     if not t.found or not t.bbox:
-        raise RobotError(f"Cannot see '{target}' in the front camera: {t.reason}")
+        raise RobotError(f"Cannot see '{target}' in the {name} camera: {t.reason}")
     Kc = CameraIntrinsics.from_camera_info(cap["color_info"])
     Kd = CameraIntrinsics.from_camera_info(cap["depth_info"])
     if len(t.bbox) != 4:
@@ -346,7 +405,8 @@ def locate_in_map(cap: dict, target: str, t: Target, backend, cfg: dict) -> Obje
         raise RobotError(f"The box for '{target}' is too small or outside the image ({t.bbox}).")
     box = (x1, y1, x2, y2)
 
-    cm, dm = _mount(backend, "color_frame", "color_mount"), _mount(backend, "depth_frame", "depth_mount")
+    cam = _camera_cfg(backend, cap)
+    cm, dm = _mount(backend, cam, "color_frame", "color_mount"), _mount(backend, cam, "depth_frame", "depth_mount")
     d_left, d_up = dm.y - cm.y, dm.z - cm.z
     d = cap["depth"]
     rows = _Rows(d["data"], d["width"], d["height"])
@@ -377,7 +437,7 @@ def locate_in_map(cap: dict, target: str, t: Target, backend, cfg: dict) -> Obje
         raise RobotError(f"The stop point in front of '{target}' ({goal.x:.2f}, {goal.y:.2f}) is outside "
                          f"the allowed area {b}.")
     return ObjectFix(target, box, z, (fwd, left, up), base_to_map(fwd, left, robot), goal, robot,
-                     cap["color_path"], t.reason)
+                     cap["color_path"], t.reason, camera=name)
 
 
 # 網頁 UI（frontend/）訂閱：每次找物體（成功或失敗）都呼叫 fn(dict)：照片、所有候選框、選中的框
@@ -386,7 +446,8 @@ OBSERVERS: list = []
 
 def _notify(rec: dict, cap: dict) -> None:
     c = cap.get("color_info") or {}
-    ev = {"source": "dino", "image": rec.get("image"), "width": c.get("width"), "height": c.get("height"),
+    ev = {"source": "dino", "camera": cap.get("camera_name", "front"), "image": rec.get("image"),
+          "width": c.get("width"), "height": c.get("height"),
           "target": rec.get("target"), "chosen": rec.get("bbox"), "error": rec.get("error"),
           "depth_m": rec.get("depth_m"),
           "candidates": [{"box": k.get("box"), "score": k.get("score"), "label": k.get("label"),
@@ -400,15 +461,16 @@ def _notify(rec: dict, cap: dict) -> None:
 
 
 def _save(fix: ObjectFix | None, cap: dict, target: str, t: Target | None, error: str | None,
-          detector: dict | None = None) -> None:
+          detector: dict | None = None, notify: bool = True) -> None:
     """每次都留下照片旁邊的 JSON（和畫好框的圖，有 Pillow 時），事後查為什麼走錯／沒走。"""
     p = Path(cap["color_path"])
-    rec = fix.summary() if fix else {"target": target, "image": str(p),
+    rec = fix.summary() if fix else {"target": target, "image": str(p), "camera": cap.get("camera_name", "front"),
                                      "model": t.model_dump() if t else None}
     rec["error"] = error
     if detector:
         rec["detector"] = detector
-    _notify(rec, cap)
+    if notify:
+        _notify(rec, cap)
     p.with_suffix(".json").write_text(json.dumps(rec, ensure_ascii=False, indent=1))
     if not (t and t.bbox):
         return
@@ -421,14 +483,19 @@ def _save(fix: ObjectFix | None, cap: dict, target: str, t: Target | None, error
         pass                                     # 假相機的 JPEG 打不開，或沒裝 Pillow：只是少一張圖
 
 
-async def go_to_object(backend, locator, target: str, go: bool = True, log=print) -> ObjectFix:
-    """在目前畫面裡找 target，算出停車點；go=True 就送 Nav2 走過去。找不到或不合理就丟 RobotError，車子不動。"""
-    cfg = {**DEFAULTS, **backend.cfg.get("object_nav", {})}
-    await backend.wait_localization_settled()   # 物體座標是用現在的定位算的
-    cap = await backend.capture_rgbd(project_path(cfg["image_dir"]), timeout=cfg["capture_timeout_s"])
-    c = cap["color_info"]
-    log(f"[object] 拍照：{cap['color_path']}，車子在 ({cap['robot']['x']:.2f}, {cap['robot']['y']:.2f}, "
-        f"{cap['robot']['yaw']:.0f}°)")
+async def _capture(backend, cfg: dict, log, camera: str | None = None) -> dict:
+    """一顆相機（None = 預設那顆）拍一組彩色＋深度；cap["camera_name"] 是 front / left / right。"""
+    kw = {"camera": camera} if camera else {}
+    cap = await backend.capture_rgbd(project_path(cfg["image_dir"]), timeout=cfg["capture_timeout_s"], **kw)
+    cap["camera_name"] = camera or camera_label(backend, cap.get("camera"))
+    log(f"[object] 拍照（{cap['camera_name']} 相機）：{cap['color_path']}，車子在 ({cap['robot']['x']:.2f}, "
+        f"{cap['robot']['y']:.2f}, {cap['robot']['yaw']:.0f}°)")
+    return cap
+
+
+async def _capture_and_find(backend, locator, target: str, cfg: dict, log):
+    """只有一顆相機（只用 VLM、預設相機不是三顆之一）：拍一組、找 target。回傳 (cap, Target, ObjectFix)。"""
+    cap = await _capture(backend, cfg, log)
     t = fix = None
     extra = lambda: getattr(locator, "last", None)
     try:
@@ -436,6 +503,7 @@ async def go_to_object(backend, locator, target: str, go: bool = True, log=print
             fix = await locator.find(cap, target, backend, cfg, log)
             t = Target(found=True, bbox=list(fix.bbox), reason=fix.reason)
         else:                                             # 只用 VLM 框
+            c = cap["color_info"]
             try:
                 t = await model_call(locator.locate(cap["color_path"], target, c["width"], c["height"]),
                                      cfg["locate_timeout_s"])
@@ -446,6 +514,92 @@ async def go_to_object(backend, locator, target: str, go: bool = True, log=print
     except RobotError as e:
         _save(None, cap, target, t, str(e), extra())
         raise
+    cap["detector"] = extra()
+    return cap, t, fix
+
+
+async def _find_with_cameras(backend, locator, target: str, cfg: dict, log, sides: list[str]):
+    """三顆都拍（彩色＋深度）、都偵測和篩選：一顆一顆拍，拍下一顆時同時偵測上一顆。
+    前方有候選就用前方，沒有才用左右裡分數最高的；剩好幾個候選時只在選定那顆請 VLM 挑，VLM 說都不是就換下一顆。
+    都沒有就丟 NotFound，說每一顆為什麼沒有。
+    不三顆同時拍：三張 1920x1200 深度圖同時經 WiFi 傳，車子位置（TF）會被擠住 2 s 以上，拍照前後的位置檢查就過不了；
+    同時拍也沒有比較快，三張在 2.8–3.9 s 才到齊，一顆一顆約 1.0–1.5 s 一張（2026-12-08 真車實測）。"""
+    q = await parse_query(target, locator.llm)            # 三顆共用，只解析一次
+    front = camera_label(backend)
+    why, caps = {}, []
+
+    async def detect(cap):
+        name = cap["camera_name"]
+        try:
+            cap["detector"] = await locator.candidates(cap, target, backend, cfg, log, q)
+        except RobotError as e:                           # 偵測服務沒回應之類的
+            why[name] = str(e)
+            return
+        if not cap["detector"]["kept"]:
+            why[name] = _nothing_kept(target, q.noun, name, cap["detector"]["rejected"])
+
+    async def look(cams):
+        """一顆一顆拍，拍下一顆時偵測上一顆。回傳有候選的，分數高的在前。"""
+        mine, tasks = [], []
+        try:
+            for cam in cams:
+                try:
+                    cap = await _capture(backend, cfg, log, None if cam == front else cam)
+                except RobotError as e:
+                    why[cam] = f"no photo ({e})"
+                    continue
+                mine.append(cap)
+                tasks.append(asyncio.create_task(detect(cap)))
+            await asyncio.gather(*tasks)
+        finally:
+            for t in tasks:
+                t.cancel()
+        caps.extend(mine)
+        return sorted((c for c in mine if c["camera_name"] not in why),
+                      key=lambda c: -max(k["score"] for k in c["detector"]["kept"]))
+
+    async def choose(usable):
+        for cap in usable:
+            try:
+                fix = await locator.choose(cap, target, cap["detector"], cfg, log)
+            except NotFound as e:
+                why[cap["camera_name"]], fix = str(e), None
+            cap["detector"] = locator.last                # 去掉 ObjectFix、加上 VLM 挑選的結果
+            if fix:
+                return cap, Target(found=True, bbox=list(fix.bbox), reason=fix.reason), fix
+        return None
+
+    usable = await look([front] + sides)
+    usable.sort(key=lambda c: c["camera_name"] != front)  # 前方優先；左右照分數（look 已排好）
+    log(f"[object] 有候選的相機：{[c['camera_name'] for c in usable] or '沒有'}")
+    winner = await choose(usable)
+    for cap in caps:                                      # 沒選上的每一顆也留 JSON，事後查；不通知網頁
+        if winner and cap is winner[0] or not winner and cap is caps[0]:
+            continue
+        name = cap["camera_name"]
+        why.setdefault(name, f"not used: the {winner[2].camera} camera found it" if winner else "?")
+        det = _public(cap["detector"]) if cap.get("detector") else None
+        _save(None, cap, target, None, why[name], det, notify=False)
+    if winner:
+        return winner
+    msg = (f"Cannot find '{target}' ({q.noun}) with the {', '.join([front] + sides[:-1])} or {sides[-1]} cameras: "
+           + "; ".join(f"{k}: {why[k]}" for k in [front] + sides if k in why))
+    if caps:                                              # 網頁顯示第一張（通常是前方）和整段原因
+        det = _public(caps[0]["detector"]) if caps[0].get("detector") else None
+        _save(None, caps[0], target, None, msg, det)
+    raise NotFound(msg)
+
+
+async def go_to_object(backend, locator, target: str, go: bool = True, log=print) -> ObjectFix:
+    """三顆相機一起找 target（前方優先），算出停車點；go=True 就送 Nav2 走過去。找不到或不合理就丟 RobotError，車子不動。"""
+    cfg = {**DEFAULTS, **backend.cfg.get("object_nav", {})}
+    await backend.wait_localization_settled()   # 物體座標是用現在的定位算的
+    sides = side_cameras(backend) if hasattr(locator, "candidates") else []
+    if sides:
+        cap, t, fix = await _find_with_cameras(backend, locator, target, cfg, log, sides)
+    else:
+        cap, t, fix = await _capture_and_find(backend, locator, target, cfg, log)
+    extra = lambda: cap.get("detector")
     s = fix.summary()
     log(f"[object] {target}：深度 {s['depth_m']} m，車子座標 {s['object_base']}，map {s['object_map']}；"
         f"正前方停車點 {s['goal']}")

@@ -45,13 +45,15 @@ class CameraMount:
     qw: float
 
     @classmethod
-    def level(cls, x: float, y: float, z: float, pitch_down_deg: float = 0.0) -> "CameraMount":
-        """水平朝前（可往下傾 pitch_down_deg 度）的相機。
-        optical 軸 → base 軸的標準旋轉是 (-0.5, 0.5, -0.5, 0.5)，再加上往下傾的角度。"""
+    def level(cls, x: float, y: float, z: float, pitch_down_deg: float = 0.0, yaw_deg: float = 0.0) -> "CameraMount":
+        """水平（可往下傾 pitch_down_deg 度）、朝 yaw_deg 方向（0 = 車頭，90 = 車子左邊）的相機。
+        optical 軸 → base 軸的標準旋轉是 (-0.5, 0.5, -0.5, 0.5)，再加上往下傾的角度，最後整個轉到 yaw。"""
         optical = (-0.5, 0.5, -0.5, 0.5)
         h = math.radians(pitch_down_deg) / 2
         pitch = (0.0, math.sin(h), 0.0, math.cos(h))      # 繞 base 的 y 軸往下轉
-        qx, qy, qz, qw = _quat_mul(pitch, optical)
+        w = math.radians(yaw_deg) / 2
+        yaw = (0.0, 0.0, math.sin(w), math.cos(w))         # 繞 base 的 z 軸轉向
+        qx, qy, qz, qw = _quat_mul(yaw, _quat_mul(pitch, optical))
         return cls(x, y, z, qx, qy, qz, qw)
 
     @classmethod

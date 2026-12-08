@@ -59,7 +59,7 @@ function onHello(m) {
   const row = $("#side-row"); row.innerHTML = "";
   for (const c of cams.slice(1)) {
     const box = el("article", "cam");
-    box.innerHTML = `<div class="video"><img class="live" alt=""><canvas class="overlay"></canvas>
+    box.innerHTML = `<div class="video"><img class="live" alt=""><img class="frozen hidden" alt="DINO 分析的照片"><canvas class="overlay"></canvas>
       <div class="hud top"><span class="cam-name"></span><span class="badges"></span></div><div class="nosignal"><span></span></div></div>`;
     $(".cam-name", box).textContent = c.name;
     $("img.live", box).alt = c.name + " 即時影像";
@@ -277,13 +277,14 @@ function frame() {
   const yoloOn = $("#yolo-always").checked || [...S.active.values()].some(t => S.cfg && S.cfg.yolo_tools.includes(t)) || now < S.yoloHoldUntil;
   const dinoOn = S.dino && now < S.dinoHoldUntil;
   const first = Object.values(S.cams)[0];
+  const dinoCam = (S.dino && S.cams[S.dino.camera]) || first;   // DINO 在哪一顆找的，就畫在那一格（2026-12-08 三顆相機）
   for (const id in S.cams) {
     const c = S.cams[id], cv = c.canvas; if (!cv) continue;
     const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
     if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
     const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
     const want = []; let frozen = false, pip = false;
-    if (c === first && dinoOn) { const longRun = S.dino.tool === "go_to_object" && now - S.dino.shownAt > 5; frozen = !longRun; pip = longRun; }
+    if (c === dinoCam && dinoOn) { const longRun = S.dino.tool === "go_to_object" && now - S.dino.shownAt > 5; frozen = !longRun; pip = longRun && !!c.pip; }
     if (c.frozen) {
       c.frozen.classList.toggle("hidden", !frozen); c.live.classList.toggle("hidden", frozen);
       if (frozen && c.frozen.getAttribute("src") !== S.dino.image) c.frozen.setAttribute("src", S.dino.image);

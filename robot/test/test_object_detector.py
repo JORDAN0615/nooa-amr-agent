@@ -94,7 +94,7 @@ async def main():
             loc = ScriptedPicker(DURL, answer=1)
             fix = await go_to_object(be, loc, "water bottle on the floor", go=False, log=log)
             assert fix.bbox == tuple(BOTTLE["box"]), fix.bbox
-            assert Detector.queries == ["water bottle"], Detector.queries
+            assert set(Detector.queries) == {"water bottle"}, Detector.queries      # 三顆相機各問一次，都只給名詞
             assert loc.seen is None, "only one candidate left: the VLM must not be asked"
             why = {r["label"] + str(r["score"]): r["why"] for r in loc.last["rejected"]}
             assert "not the object" in why["floor0.56"] and "above the floor" in why["water bottle0.44"], why

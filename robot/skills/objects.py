@@ -1,4 +1,4 @@
-"""找東西 skill：前鏡頭找物體、走到物體前。真正做事的是 robot/object_nav.py（偵測、深度、停車點）。"""
+"""找東西 skill：三顆相機一起找物體（前方優先）、走到物體前。真正做事的是 robot/object_nav.py（偵測、深度、停車點）。"""
 from __future__ import annotations
 
 import math
@@ -13,7 +13,7 @@ OBJECT = Field(description="short ENGLISH description of a thing, e.g. 'water bo
 
 
 class Objects(RobotSkill):
-    """Find things (box, bottle, chair...) with the front camera, and drive to them. Things are not named
+    """Find things (box, bottle, chair...) with the robot's cameras, and drive to them. Things are not named
     places.
 
     - `object` must be a short English noun phrase with visual attributes: "blue water bottle",
@@ -21,8 +21,10 @@ class Objects(RobotSkill):
     - Add where it is only if the operator said so: "water bottle on the floor", "cup on the table".
     - A person counts as a thing for walking over once: 走到人旁邊 / 過來我這邊 → `go_to_object` with
       "person" (it stops in front of them and does not keep following; following is `follow_person`).
-    - The camera only sees what is in front of the robot now. If the thing is not found, report that;
-      do not search by driving around unless asked.
+    - The robot searches its FRONT camera first; if the thing is not there, its LEFT and RIGHT cameras.
+      Together they see about 290° around the robot, but not straight behind it. The result says which
+      camera saw it. You do not need to turn the robot before `look_for` / `go_to_object`.
+    - If the thing is not found, report that; do not search by driving around unless asked.
     """
 
     name = "objects"
@@ -30,25 +32,26 @@ class Objects(RobotSkill):
 
     @tool(moving=False)
     async def look_for(self, object: Annotated[str, OBJECT]) -> str:
-        """Look with the front camera for a thing and report where it is, without moving. Use when the
-        operator only asks whether/where something is."""
+        """Look for a thing with all three cameras (front preferred) and report where it is,
+        without moving. Use when the operator only asks whether/where something is."""
         fix = await go_to_object(self.be, self.ctx.locator, object, go=False, log=self.ctx.log)
         s = fix.summary()
-        return (f"found '{object}' {math.hypot(*fix.object_base[:2]):.2f} m away ({fix.object_base[0]:.2f} m "
+        return (f"found '{object}' with the {fix.camera} camera, {math.hypot(*fix.object_base[:2]):.2f} m away ({fix.object_base[0]:.2f} m "
                 f"ahead, {fix.object_base[1]:+.2f} m left), {fix.object_base[2]:.2f} m above the floor, at map "
                 f"{tuple(s['object_map'])}; image {fix.image}")
 
     @tool(moving=True)
     async def go_to_object(self, object: Annotated[str, OBJECT]) -> str:
-        """Find a thing in the front camera and drive to stop in front of it, facing it."""
+        """Find a thing with all three cameras (front preferred) and drive to stop in front of
+        it, facing it."""
         if self.ctx.dry_run:
             fix = await go_to_object(self.be, self.ctx.locator, object, go=False, log=self.ctx.log)
             g = fix.goal
-            return f"[dry-run] found '{object}'; would stop at ({g.x:.2f}, {g.y:.2f}, {g.yaw_deg:.0f}°) facing it"
+            return f"[dry-run] found '{object}' with the {fix.camera} camera; would stop at ({g.x:.2f}, {g.y:.2f}, {g.yaw_deg:.0f}°) facing it"
         holder = {}
 
         async def once():
             holder["fix"] = await go_to_object(self.be, self.ctx.locator, object, go=True, log=self.ctx.log)
         r = await self.ctx.drive(once, f"'{object}'")
         g = holder["fix"].goal
-        return f"{r}: stopped at ({g.x:.2f}, {g.y:.2f}, {g.yaw_deg:.0f}°) facing it"
+        return f"{r}: stopped at ({g.x:.2f}, {g.y:.2f}, {g.yaw_deg:.0f}°) facing it (seen by the {holder['fix'].camera} camera)"
