@@ -151,6 +151,12 @@ class RosbridgeClient:
     def on_message(self, topic: str, fn) -> None:
         self._callbacks.setdefault(topic, []).append(fn)
 
+    def off_message(self, topic: str, fn) -> None:
+        """取消 on_message；這個 topic 沒有其他 callback 了，unsubscribe 才會真的取消訂閱。"""
+        fns = self._callbacks.get(topic, [])
+        if fn in fns:
+            fns.remove(fn)
+
     def latest(self, topic: str, max_age_s: float) -> dict | None:
         item = self._latest.get(topic)
         if item and time.monotonic() - item[0] <= max_age_s:

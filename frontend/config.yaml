@@ -2,28 +2,31 @@
 #
 # cameras：畫面上的相機格，照順序排（第一個是大畫面）。
 #   topic：sensor_msgs/CompressedImage（JPEG）。經 rosbridge 收，Mac 縮圖後送到瀏覽器。
-#   enabled: false 的相機只顯示空格，不訂閱。ZED 驅動只在有人訂閱時才壓縮影像，
-#   側邊兩顆目前沒人用；打開會多吃車上 CPU 和 WiFi 頻寬（每張約 0.7 MB），要用再開。
+#   enabled: false 的相機只顯示空格，不訂閱。
+#   三顆都用車上 ui_video_node 縮好的小圖（960 寬、品質 70、約 50 KB）；原圖 .../rgb/color/rect/image/compressed
+#   每張 0.7 MB，經 rosbridge 會塞爆它（car/nooa_follow/ui_video_node.py）。
+#   沒有瀏覽器開著網頁超過 camera_idle_s 秒，server 就取消訂閱；車上 ui_video_node 跟著取消 ZED 的壓縮影像，
+#   ZED 驅動只在有人訂閱時才壓 JPEG，所以沒人看時三顆都不花車上 CPU。
 #   yolo: true 的相機才畫 YOLO 框（車上 YOLO 只跑前方 ZED）。
 cameras:
   - id: front
     name: 前方 ZED X（48131268）
-    # 車上 ui_video_node 縮好的小圖（960 寬、約 50 KB）；原圖 /zed_48131268/zed_node/rgb/color/rect/image/compressed
-    # 每張 0.7 MB，經 rosbridge 會塞爆它（car/nooa_follow/ui_video_node.py）
     topic: /nooa_ui/front/compressed
     enabled: true
     yolo: true
-  - id: side_a
-    name: 側邊 ZED X（46029629）
-    topic: /zed_46029629/zed_node/rgb/color/rect/image/compressed
-    enabled: false
-  - id: side_b
-    name: 側邊 ZED X（46097869）
-    topic: /zed_46097869/zed_node/rgb/color/rect/image/compressed
-    enabled: false
+  # 左右兩顆（2026-12-08 接上；Jordan：「先跟前相機一樣」）
+  - id: left
+    name: 左側 ZED X（46097869）
+    topic: /nooa_ui/left/compressed
+    enabled: true
+  - id: right
+    name: 右側 ZED X（46029629）
+    topic: /nooa_ui/right/compressed
+    enabled: true
 
-camera_fps: 10           # 每顆相機送到瀏覽器的最高張數／秒（rosbridge 也照這個節流）。前方相機用車上縮好的小圖，
-                         # 可以到 10；側邊相機若直接用原圖（0.7 MB／張），要調低
+camera_fps: 10           # 每顆相機送到瀏覽器的最高張數／秒（rosbridge 也照這個節流）。三顆都用車上縮好的小圖，
+                         # 三顆加起來約 30 張、1.6 MB／秒；車上或 WiFi 吃不消就先調這個
+camera_idle_s: 30        # 沒有瀏覽器開著網頁超過幾秒就不收相機畫面（重新打開網頁 1～2 秒內恢復）
 camera_max_width: 960    # 送到瀏覽器前縮到這個寬度（原圖 1920x1200）
 camera_jpeg_quality: 70
 

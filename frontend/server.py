@@ -5,7 +5,8 @@
     uv run python -m frontend.server --url ws://127.0.0.1:9090 --port 8080
 
 架構：瀏覽器 ⇄ WebSocket /ws ⇄ 這個程式（同一個 process 裡跑 RobotAgent）⇄ rosbridge ⇄ 車子
-  - 相機：訂閱 frontend/config.yaml 的 CompressedImage，縮圖後轉給瀏覽器（每顆最多 camera_fps 張／秒）
+  - 相機：訂閱 frontend/config.yaml 的 CompressedImage（前、左、右），縮圖後轉給瀏覽器（每顆最多 camera_fps 張／秒）；
+    沒有瀏覽器開著網頁超過 camera_idle_s 秒就取消訂閱
   - YOLO 框：車上 person_follower 發的 /follow_person/boxes（JSON）
   - DINO 框：robot.object_nav.OBSERVERS（look_for / go_to_object 每次偵測都通知：照片、候選框、選中的框）
   - agent 過程：RobotAgent.on_event（每一步選的 tool、參數、理由、結果）＋ log 文字
@@ -77,6 +78,7 @@ class App:
         self.turn_label = ""                         # 正在跑的是誰的指令（操作員／排程「巡檢」）
         self.frames: dict[str, dict] = {}            # 相機 id → 最新一張（JPEG bytes、時間）
         self.sent_at: dict[str, float] = {}
+        self.cam_watched_at = float("-inf")          # 最後一次有瀏覽器開著網頁（monotonic）；沒人看就不收相機
         self.history: list[dict] = []                # 新開的瀏覽器補看最近的事件
         self.yolo_last: dict | None = None
 
@@ -337,18 +339,31 @@ class App:
         from robot.ros2_backend import RosbridgeClient
         url = self.args.url or yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text())["rosbridge_url"]
         thr = int(1000 / max(1, self.cfg.get("camera_fps", 4)))
+        idle_s = float(self.cfg.get("camera_idle_s", 30))
+        cams = [c for c in self.cfg["cameras"] if c.get("enabled")]
         while True:
             ros = RosbridgeClient(url)
             try:
                 await ros.connect()
-                for cam in self.cfg["cameras"]:
-                    if cam.get("enabled"):
-                        ros.on_message(cam["topic"], lambda m, c=cam["id"]: self.on_camera(c, m))
-                        await ros.subscribe(cam["topic"], "sensor_msgs/msg/CompressedImage", throttle_ms=thr)
                 ros.on_message(self.cfg["yolo_topic"], self.on_yolo)
                 await ros.subscribe(self.cfg["yolo_topic"], "std_msgs/msg/String", throttle_ms=150)
                 self.on_log("[ui] 相機連線就緒")
+                cbs = {}                                       # 相機 id → 收畫面的 callback；空的 = 沒在收
                 while ros.alive:
+                    # 沒有瀏覽器開著網頁超過 idle_s 秒就不收相機：車上 ui_video_node 跟著取消 ZED 的壓縮影像（2026-12-08）
+                    if self.hub.clients:
+                        self.cam_watched_at = time.monotonic()
+                    want = time.monotonic() - self.cam_watched_at < idle_s
+                    if want and not cbs:
+                        for cam in cams:
+                            cbs[cam["id"]] = lambda m, c=cam["id"]: self.on_camera(c, m)
+                            ros.on_message(cam["topic"], cbs[cam["id"]])
+                            await ros.subscribe(cam["topic"], "sensor_msgs/msg/CompressedImage", throttle_ms=thr)
+                    elif not want and cbs:
+                        for cam in cams:
+                            ros.off_message(cam["topic"], cbs.pop(cam["id"]))
+                            await ros.unsubscribe(cam["topic"])
+                        self.on_log(f"[ui] 網頁關掉 {idle_s:.0f} 秒了，先不收相機畫面（車上不用壓縮影像）")
                     await asyncio.sleep(1.0)
                 self.on_log("[ui] 相機連線斷了，重新連線…")
             except Exception as e:
