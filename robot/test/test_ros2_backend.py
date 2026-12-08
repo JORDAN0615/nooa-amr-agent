@@ -172,10 +172,10 @@ async def main():
                 await asyncio.sleep(0.3)
 
             async def health_jump():
-                fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+                fake.health = {"reason": "unlocalized", "tilt": 0.4, "localized": "True"}   # jump 現在先只靠輪子（test_wheel_only）
                 await asyncio.sleep(0.3)
                 n = len(fake.received)
-                await expect_error(be.navigate("dock"), "reason=jump")
+                await expect_error(be.navigate("dock"), "reason=unlocalized")
                 assert len(fake.received) == n, "定位不健康時不應該送出任何目標"
                 fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
                 await asyncio.sleep(0.3)
@@ -265,7 +265,7 @@ async def main():
                 fake.speed = 0.5
                 nav = asyncio.create_task(be.navigate("shelf_a"))
                 await asyncio.sleep(1.0)
-                fake.health = {"reason": "tilt", "tilt": 23.0, "localized": "True"}
+                fake.health = {"reason": "unlocalized", "tilt": 23.0, "localized": "True"}   # tilt/jump 先只靠輪子（test_wheel_only）
                 await expect_error(nav, "localization became unhealthy")
                 assert "cancel all nav goals" in be.log, be.log
                 fake.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}
@@ -289,7 +289,7 @@ async def main():
                              ("TF 組出的 map 位置 = 真實位置（不是 odom）", tf_pose),
                              ("TF 斷掉時拒絕導航", tf_lost),
                              ("純 cuVSLAM：TF 短暫晚到有寬限，太久才算（而且說是資料延遲）", tf_grace),
-                             ("定位 reason=jump 時不出發、不送目標", health_jump),
+                             ("定位 reason=unlocalized 時不出發、不送目標", health_jump),
                              ("定位傾斜 23° 時不出發", health_tilt),
                              ("定位狀態訊息斷掉時不出發", health_stale),
                              ("行進中定位變壞：取消目標停車", health_mid_drive),

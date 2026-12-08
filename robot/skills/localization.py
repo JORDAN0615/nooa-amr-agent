@@ -33,7 +33,8 @@ class Localization(RobotSkill):
         if self.ctx.dry_run:
             return (f"[dry-run] would re-localize (localization now: {h.get('why')}); "
                     "the robot may turn in place or move up to 0.5 m")
-        problem = h.get("why", "") if not h.get("ok") else "the operator says the position is wrong"
+        problem = (h.get("why", "") if not h.get("ok") or h.get("wheel_only")
+                   else "the operator says the position is wrong")
         r = await self.ctx.recover(problem)
         tried = "; ".join(f"{st['skill']} {st.get('args') or ''} → {st['outcome']}" for st in r.scan)
         if not r.accepted:
@@ -48,7 +49,8 @@ class Localization(RobotSkill):
         h = turn.history
         if any(s.skill == "relocalize" and not s.ok and not s.result.startswith("REJECTED") for s in h):
             return "relocalize already failed for this request; a person must help (use ask_operator)"
-        if any(s.skill == "relocalize" and s.ok for s in h) and self.be.localization_health().get("ok"):
+        lh = self.be.localization_health()
+        if any(s.skill == "relocalize" and s.ok for s in h) and lh.get("ok") and not lh.get("wheel_only"):
             return "localization was already fixed and is healthy now"
         if self.ctx.recoveries >= self.ctx.max_recoveries:
             return (f"re-localization was already tried {self.ctx.recoveries} times for this request; "

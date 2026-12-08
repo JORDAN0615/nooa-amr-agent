@@ -101,6 +101,12 @@ localization_health:
           spin_rate_rad_s: 0.25, settle_s: 1.0}   # 輪子轉得比這快時（和之後 settle_s 秒）map->odom 不算：
                                                    # guard 沒對齊時間，快轉時 map->odom 會假轉十幾度（2026-12-02 實車）
   max_age_s: 3.0
+  # guard 不收 SLAM（jump／tilt）時，地圖位置只靠輪子。短距離輪子夠準，就繼續開，超過預算才停車要人重新定位
+  # （2026-12-08 Jordan：jump 不要馬上停）。今天三段實車紀錄（輪子 vs cuVSLAM，SLAM 正常的路段）：
+  #   走 1 m：位置誤差中位數 0.02 m／九成 0.10 m，方向 1.5°／3.0°
+  #   走 3 m：0.14／0.16 m，3.7°／4.1°；走 5 m：0.30／0.55 m，6.5°／6.5°（樣本少，之後再累積）
+  # max_dr_diff：guard 留著的位置跟「出事前錨點＋輪子」差太多，代表 SLAM 被拒之前就已經把位置帶歪了，不能信
+  wheel_only: {reasons: [jump, tilt], max_m: 3.0, max_s: 600.0, max_dr_diff_m: 0.5, max_dr_diff_deg: 10.0}
   # 沒開 guard 時（不加 --wheel-odom，map→odom→base_link 全由 cuVSLAM 發；2026-12-02 二樓測純 VO 定位）：
   #   vslam = 改看 cuVSLAM 在追蹤（vo_state=1）＋ TF 夠新＋ cuVGL 沒亂動；沒有 guard 的跳動／傾斜／漂移檢查
   #   拿掉這行 = 沒有 guard 就算不健康（不出發）

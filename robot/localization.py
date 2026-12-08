@@ -216,7 +216,7 @@ class LocalizationService:
         end = time.monotonic() + watch_s
         while time.monotonic() < end:
             h = self.be.localization_health()
-            if not h["ok"]:
+            if not h["ok"] or h.get("wheel_only"):        # 只靠輪子不算：套用後 guard 要真的收 SLAM
                 return False, f"localization unhealthy after apply: {h['why']}"
             p = self.current_pose()
             if p:

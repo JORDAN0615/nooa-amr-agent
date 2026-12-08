@@ -251,7 +251,7 @@ async def main():
             print("  ✅ turn：原地轉 120° → Nav2 spin 分兩次 60°，不送導航目標；dry-run 不轉")
 
             # 8. 定位壞掉時：技能直接回報錯誤（這個測試沒接修復 agent），agent 收到「要人重新定位」
-            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            fake.health = {"reason": "unlocalized", "tilt": 0.4, "localized": "True"}   # jump 現在先只靠輪子（test_wheel_only）
             await asyncio.sleep(1.2)
             n = len(goals(fake))
             p = Script(A("go_to_place", place="home"), A("ask_operator", message="定位壞了，請幫忙重新定位"))
@@ -283,7 +283,7 @@ async def main():
             rskills = RobotSkills(be, llm=None, svc=svc, policy=policy, log=log, recovery_decider=Rec(),
                                   locator=DetectorLocator(f"http://127.0.0.1:{DPORT}"))
             fake.vgl_match_if = lambda f: True
-            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            fake.health = {"reason": "unlocalized", "tilt": 0.4, "localized": "True"}   # jump 現在先只靠輪子（test_wheel_only）
             await asyncio.sleep(1.2)
             assert not be.localization_health()["ok"]
             p = Script(A("relocalize"), A("finish", message="已重新定位"))
@@ -295,12 +295,12 @@ async def main():
                   "（每小時額度設成 0 也照修：agent 不用每小時額度）")
 
             # 10b. 每句話的上限：同一句話修過就不能再修；下一句話再要求就可以
-            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            fake.health = {"reason": "unlocalized", "tilt": 0.4, "localized": "True"}   # jump 現在先只靠輪子（test_wheel_only）
             await asyncio.sleep(1.2)
             class BreakAgain(Script):                    # 第一次修好後定位又壞掉，再要求修一次
                 async def next_action(self, obs, rules=""):
                     if len(self.seen) == 1:
-                        fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+                        fake.health = {"reason": "unlocalized", "tilt": 0.4, "localized": "True"}   # jump 現在先只靠輪子（test_wheel_only）
                         while be.localization_health()["ok"]:
                             await asyncio.sleep(0.1)
                     return await super().next_action(obs, rules)
@@ -315,7 +315,7 @@ async def main():
 
             # 11. 修不好 → 錯誤附試過什麼和候選位置；同一句話不准再試，agent 改成問人
             fake.vgl_match_if = lambda f: False
-            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            fake.health = {"reason": "unlocalized", "tilt": 0.4, "localized": "True"}   # jump 現在先只靠輪子（test_wheel_only）
             await asyncio.sleep(1.2)
             p = Script(A("relocalize"), A("relocalize"), A("ask_operator", message="修不好，請幫忙"))
             r = await RobotAgent(rskills, p, cfg, log).handle("你迷路了，修一下")

@@ -312,7 +312,8 @@ class FakePerceptor:
                 await self.broadcast("/planar_map_odom/status", {"data": (
                     f"source=wheel localized={h['localized']} publish_tf=True enforce=True "
                     f"counts={{'published': 1, 'tilt': 7, 'jump': 3}} map_odom=(1.0, 0.5, 0.52) "
-                    f"tilt={h['tilt']} reason={h['reason']}")})
+                    f"tilt={h['tilt']} reason={h['reason']}"
+                    + "".join(f" {k}={v}" for k, v in h.items() if k not in ("reason", "tilt", "localized")))})
             if self.tf_alive:
                 ob = self.odom_to_base()
                 await self.broadcast("/tf", {"transforms": [

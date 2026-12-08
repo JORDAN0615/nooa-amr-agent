@@ -143,7 +143,7 @@ async def main():
             print("  ✅ 拍照時車子在動 → 不用這組照片、不送目標")
 
             # 7. 定位不健康 → 不拍、不算、不走
-            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True"}
+            fake.health = {"reason": "unlocalized", "tilt": 0.4, "localized": "True"}   # jump 現在先只靠輪子（test_wheel_only）
             await asyncio.sleep(1.2)
             s = Say(Target(found=True, bbox=[300, 160, 340, 200], reason="x"))
             await expect_error(go_to_object(be, s, "red box", log=log), "not healthy")

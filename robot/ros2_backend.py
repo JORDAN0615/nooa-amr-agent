@@ -398,7 +398,8 @@ class Ros2Backend:
         self._vgl_diag_at: float | None = None
         self._vgl_expected = False                  # LocalizationService 觸發時設成 True
         self._vgl_unexpected: tuple[float, dict] | None = None   # 不是我們要求的 cuVGL 結果
-        self._vgl_unexpected_startup = False        # 那時 guard 還沒定位（Perceptor 剛啟動的開機定位）
+        self._vgl_unexpected_startup = False
+        self._wheel_only_logged = False        # 那時 guard 還沒定位（Perceptor 剛啟動的開機定位）
         self._loc_events: list[dict] = []           # cuVSLAM 定位事件：start / hint / end / ok / xy
         self._vgl_pose_times: deque = deque(maxlen=50)
         self._static3d: dict[str, tuple[str, dict]] = {}   # child -> (parent, geometry_msgs/Transform)；相機安裝位置用
@@ -700,9 +701,11 @@ class Ros2Backend:
         self._last_wheel_yaw = (now, wyaw)
         self._anchors.append((now, ax, ay, ayaw, now >= self._spin_until))
         self._wheel.append((now, wx, wy))
-        if self.localization_health().get("ok") and not self.freeze_anchors:
+        h = self.localization_health()
+        if h.get("ok") and not h.get("wheel_only") and not self.freeze_anchors:   # 只靠輪子時不算可信錨點
             self._good.append((now, ax, ay, ayaw))
             self._first_bad = None
+            self._wheel_only_logged = False
         elif self._first_bad is None:
             self._first_bad = now
 
@@ -794,20 +797,27 @@ class Ros2Backend:
             problems.append(f"localized={f.get('localized')}")
         reason = f.get("reason")
         grace = hc.get("transient_reasons", {}).get(reason)
+        slam = []                                     # 只跟 SLAM 有關的問題：guard 已經不收 SLAM，位置靠輪子
         if reason in hc["ok_reasons"]:
             pass
         elif grace is not None:
             since = self._reason_since[1] if self._reason_since and self._reason_since[0] == reason else time.monotonic()
             f["transient_s"] = round(time.monotonic() - since, 1)
             if f["transient_s"] > grace:
-                problems.append(f"reason={reason} for {f['transient_s']} s (> {grace} s)")
+                slam.append(f"reason={reason} for {f['transient_s']} s (> {grace} s)")
         else:
-            problems.append(f"reason={reason}")
+            slam.append(f"reason={reason}")
         try:
             if abs(float(f.get("tilt", "nan"))) > hc["max_tilt_deg"]:
-                problems.append(f"tilt={f.get('tilt')}°")
+                slam.append(f"tilt={f.get('tilt')}°")
         except ValueError:
-            problems.append(f"tilt={f.get('tilt')}")
+            slam.append(f"tilt={f.get('tilt')}")
+        if slam:
+            wheel = self._wheel_only(hc, f, reason) if not problems else None
+            if wheel is None or isinstance(wheel, str):
+                problems += slam + ([wheel] if wheel else [])
+            else:
+                f["wheel_only"] = wheel
         dcfg = hc.get("drift")
         if dcfg:
             dm, dy = self.drift()
@@ -818,9 +828,55 @@ class Ros2Backend:
         self._clear_startup_vgl(f)
         problems += self._vgl_problems()
         f["ok"] = not problems
-        f["why"] = (", ".join(problems) if problems
-                    else f"{reason} ({f['transient_s']} s, waiting)" if "transient_s" in f else "ok")
+        if problems:
+            f["why"] = ", ".join(problems)
+        elif "wheel_only" in f:
+            w = f["wheel_only"]
+            f["why"] = (f"SLAM rejected (reason={reason}); driving on wheel odometry only: {w['m']:.1f} of "
+                        f"{w['max_m']:.1f} m used. Re-localize when convenient")
+        else:
+            f["why"] = f"{reason} ({f['transient_s']} s, waiting)" if "transient_s" in f else "ok"
         return f
+
+    def _wheel_only(self, hc: dict, f: dict, reason: str) -> dict | str | None:
+        """guard 不收 SLAM（jump／tilt）時，地圖位置 = guard 留著的 map->odom ∘ 輪子。輪子短距離夠準
+        （2026-12-08 今天三段實車紀錄：走 3 m 後位置誤差中位數 0.14 m、九成 < 0.16 m，方向 < 4°；5 m 九成 0.55 m），
+        所以在預算內照樣算健康、可以繼續開，超過才停車要人重新定位。
+        回傳 dict（可以只靠輪子）、str（不行的原因）、None（沒開這個功能或這個 reason 不適用）。"""
+        w = hc.get("wheel_only")
+        if not w or reason not in w.get("reasons", []):
+            return None
+        now = time.monotonic()
+        t0 = self._first_bad if self._first_bad is not None else now
+        path = [p for p in self._wheel if p[0] >= t0]
+        dist = sum(math.hypot(b[1] - a[1], b[2] - a[2]) for a, b in zip(path, path[1:]))
+        try:   # guard（2026-12-08 amr_perceptor_bringup 634bbf3 起）自己算的：從最後一次接受 SLAM 起輪子走了多遠
+            dist = max(dist, float(f.get("wheel_only_m", 0.0)))
+        except ValueError:
+            pass
+        age = now - t0
+        if dist > w["max_m"]:
+            return f"wheel-odometry-only budget used up ({dist:.1f} m > {w['max_m']:.1f} m since SLAM was rejected)"
+        if age > w["max_s"]:
+            return f"wheel-odometry-only for {age:.0f} s (> {w['max_s']:.0f} s since SLAM was rejected)"
+        # guard 在判 jump 之前可能已經一點一點接受了歪掉的 SLAM：留著的 map->odom 跟「出事前的錨點＋輪子」要一致
+        dr = self.dead_reckoned_pose()
+        try:
+            mx, my, myaw = self.tf.lookup(self.tf_cfg["map_frame"], self.tf_cfg["base_frame"], self.tf_cfg["max_age_s"])
+        except LookupError:
+            return "no map->base_link TF"
+        if dr is not None:
+            dp = dr["pose"]
+            dm = math.dist((mx, my), (dp["x"], dp["y"]))
+            dy = abs((math.degrees(myaw) - dp["yaw_deg"] + 180) % 360 - 180)
+            if dm > w["max_dr_diff_m"] or dy > w["max_dr_diff_deg"]:
+                return (f"the map pose the guard kept is {dm:.2f} m / {dy:.0f}° from the last trusted pose + wheels "
+                        "(SLAM was already drifting before it was rejected)")
+        if not self._wheel_only_logged:               # 每次 SLAM 被拒只記一次（恢復時在 _sample 清掉）
+            self._wheel_only_logged = True
+            self.log.append(f"localization: SLAM rejected (reason={reason}); continuing on wheel odometry only "
+                            f"for up to {w['max_m']:.1f} m / {w['max_s']:.0f} s")
+        return {"m": round(dist, 2), "s": round(age, 1), "max_m": w["max_m"], "reason": reason}
 
     def _vgl_problems(self) -> list[str]:
         problems = []
