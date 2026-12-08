@@ -45,3 +45,37 @@ def tolerate_truncated():
         yield
     finally:
         ImageFile.LOAD_TRUNCATED_IMAGES = before
+
+
+def camera_strip(panels: list[tuple[str, Path | None, str]], out: str | Path, height: int = 600) -> Path:
+    """幾顆相機的照片由左到右並排成一張（look 拍三顆用，2026-12-08）。
+    panels = [(標籤, 照片或 None, 沒照片時寫在格子裡的原因)]。每張縮成同樣高度，上面一條寫標籤，中間留白線分開。"""
+    from PIL import Image, ImageDraw, ImageFont
+    band, gap = 44, 6
+    try:
+        font = ImageFont.load_default(size=26)
+    except TypeError:
+        font = ImageFont.load_default()
+    tiles = []
+    for label, path, why in panels:
+        if path is not None:
+            with Image.open(path) as im:
+                im = im.convert("RGB")
+                tile = im.resize((round(im.width * height / im.height), height))
+        else:
+            tile = Image.new("RGB", (round(height * 1.6), height), (90, 90, 90))
+            ImageDraw.Draw(tile).text((20, height // 2 - 14), f"no image: {why}"[:70], fill=(255, 255, 255), font=font)
+        tiles.append((label, tile))
+    W = sum(t.width for _, t in tiles) + gap * (len(tiles) - 1)
+    canvas = Image.new("RGB", (W, height + band), (255, 255, 255))
+    d = ImageDraw.Draw(canvas)
+    x = 0
+    for label, tile in tiles:
+        d.rectangle([x, 0, x + tile.width - 1, band - 1], fill=(20, 20, 20))
+        d.text((x + 12, 8), label, fill=(255, 255, 255), font=font)
+        canvas.paste(tile, (x, band))
+        x += tile.width + gap
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out, "JPEG", quality=85)
+    return out

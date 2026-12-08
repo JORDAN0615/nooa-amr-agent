@@ -131,20 +131,49 @@ async def main():
             assert all(s.decide_s is not None for s in r.steps), r.steps
             print("  ✅「去 A 貨架再走回來」→ agent 拿到這句話開始的位置 → 回到原處；AGENT.md 有交給模型；每步記決策時間")
 
-            # 2c. look：拍前鏡頭 → 照片只附在下一步給規劃模型自己看；不會動
+            # 2c. look：左、前、右三顆一起拍，拼成一張 → 只附在下一步給規劃模型自己看；不會動
+            from PIL import Image as PImage
+            import io
             class Seeing(Script):
                 async def next_action(self, obs, rules="", images=None):
                     self.images = getattr(self, "images", []) + [list(images or [])]
                     return await super().next_action(obs, rules)
             n_goals = len(goals(fake))
             bad_jpeg, fake.image_jpeg = fake.image_jpeg, (Path(__file__).parent / "data" / "front_view.jpg").read_bytes()
+            def solid(rgb):
+                b = io.BytesIO()
+                PImage.new("RGB", (640, 400), rgb).save(b, "JPEG")
+                return b.getvalue()
+            fake.side_jpeg = {"left": solid((255, 0, 0)), "right": solid((0, 0, 255))}
             p = Seeing(A("look"), A("where_am_i"), A("finish", message="前面有一個水壺"))
             r = await RobotAgent(skills, p, cfg, log).handle("前面有什麼？不要動")
             assert [s.skill for s in r.steps] == ["look", "where_am_i", "finish"] and r.status == "done", r.steps
             assert [len(i) for i in p.images] == [0, 1, 0], p.images        # 只有 look 之後那一步有照片
-            assert p.images[1][0].read_bytes() == fake.image_jpeg and len(goals(fake)) == n_goals
-            assert "attached to your next step" in r.steps[0].result
-            print("  ✅ look → 照片只附在下一步給規劃模型（之後不再附）；車子沒動")
+            assert "attached to your next step" in r.steps[0].result and "LEFT | FRONT | RIGHT" in r.steps[0].result
+            with PImage.open(p.images[1][0]) as im:
+                im = im.convert("RGB")
+                assert im.width > 4 * im.height, im.size                     # 三格並排
+                lx, rx, y = im.width // 8, im.width * 7 // 8, im.height * 2 // 3
+                assert im.getpixel((lx, y))[0] > 200 and im.getpixel((rx, y))[2] > 200, \
+                    (im.getpixel((lx, y)), im.getpixel((rx, y)))             # 左格是左相機、右格是右相機
+            assert len(goals(fake)) == n_goals
+            print("  ✅ look → 左、前、右三顆拼成一張（左格＝左相機、右格＝右相機），只附在下一步；車子沒動")
+
+            p = Seeing(A("look", camera="left"), A("finish", message="左邊是紅色的牆"))
+            r = await RobotAgent(skills, p, cfg, log).handle("左邊有什麼？")
+            assert p.images[1][0].read_bytes() == fake.side_jpeg["left"] and "the left camera" in r.steps[0].result
+            p = Seeing(A("look", camera="back"), A("finish", message="x"))
+            r = await RobotAgent(skills, p, cfg, log).handle("後面有什麼？")
+            assert not r.steps[0].ok and "camera must be one of" in r.steps[0].result, r.steps[0]
+            print("  ✅ look camera=left 只拍左相機（原圖附給模型）；不存在的相機（back）先擋下")
+
+            fake.side_jpeg["right"] = b""                # 右相機沒畫面：照樣看得到其他兩顆，並說明右邊沒有
+            p = Seeing(A("look"), A("finish", message="x"))
+            r = await RobotAgent(skills, p, cfg, log, ).handle("周圍有什麼？")
+            assert r.steps[0].ok and "no photo from right" in r.steps[0].result and len(p.images[1]) == 1, r.steps[0]
+            print("  ✅ 有一顆沒畫面 → 照樣附另外兩顆，結果裡說哪一顆沒有")
+            fake.side_jpeg = {"left": None, "right": None}
+
             fake.image_jpeg = bad_jpeg                   # 壞掉的照片：look 回報錯誤給 agent，不附給模型
             p = Seeing(A("look"), A("finish", message="相機照片壞了"))
             r = await RobotAgent(skills, p, cfg, log).handle("前面有什麼？")

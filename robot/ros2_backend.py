@@ -1056,9 +1056,23 @@ class Ros2Backend:
         await self.ros.call_service(f"{action}/_action/cancel_goal", "action_msgs/srv/CancelGoal",
                                     {"goal_info": {"goal_id": {"uuid": [0] * 16}, "stamp": {"sec": 0, "nanosec": 0}}})
 
-    async def snapshot(self, path: str | Path, timeout: float = 5.0) -> Path:
-        """存一張前鏡頭彩色畫面（compressed，WiFi 上比較輕），給 VLM 看。"""
-        cam = self.cfg["camera"]
+    def camera_names(self) -> list[str]:
+        """車上的相機（perceptor.yaml cameras，由左到右：left、front、right）；舊設定檔沒有就只有 front。"""
+        return list(self.cfg.get("cameras") or {"front": None})
+
+    def camera_profile(self, which: str | None = None) -> dict:
+        """which：None = 預設那顆（camera_profile）；front / left / right（cameras）或 camera_profiles 的名字。"""
+        if which is None:
+            return self.cfg["camera"]
+        profiles = self.cfg.get("camera_profiles") or {}
+        name = (self.cfg.get("cameras") or {}).get(which, which)
+        if name not in profiles:
+            raise RobotError(f"Unknown camera {which!r}; cameras: {self.camera_names()}.")
+        return {**profiles[name], "profile": name}
+
+    async def snapshot(self, path: str | Path, timeout: float = 5.0, camera: str | None = None) -> Path:
+        """存一張彩色畫面（compressed，WiFi 上比較輕），給 VLM 看。camera：None = 預設那顆，或 front / left / right。"""
+        cam = self.camera_profile(camera)
         topic = cam["color_image"]
         await self.ros.subscribe(topic, "sensor_msgs/msg/CompressedImage", throttle_ms=500)
         try:
@@ -1107,7 +1121,7 @@ class Ros2Backend:
             frame = parent
         return None
 
-    async def capture_rgbd(self, out_dir: str | Path, timeout: float = 8.0) -> dict:
+    async def capture_rgbd(self, out_dir: str | Path, timeout: float = 8.0, camera: str | None = None) -> dict:
         """車子停著時拍一組：彩色 JPEG、深度圖、兩者的 CameraInfo，以及拍照當下車子在 map 的位置。
 
         深度圖沒壓縮（1280x720 16-bit 約 1.8 MB），只在這裡訂閱一下，拿到一張就取消。
@@ -1115,7 +1129,7 @@ class Ros2Backend:
         回傳 {"color_path", "depth": {"data", "width", "height", "scale"}, "color_info", "depth_info",
               "robot": {x, y, yaw(度)}}；depth["data"] 是 array（每列 width 個值，乘 scale = 公尺）。"""
         import array
-        cam = self.cfg["camera"]
+        cam = self.camera_profile(camera)               # None = 預設那顆；front / left / right
         p0 = self._pose() if await self.wait_pose() else None
         if p0 is None:
             raise RobotError(f"Robot position in the map is unknown ({self.pose_error()}).")
@@ -1181,9 +1195,10 @@ class Ros2Backend:
         (out / f"{stamp}_depth.bin").write_bytes(arr.tobytes())
         (out / f"{stamp}_rgbd.json").write_text(json.dumps({
             "color": color_path.name, "depth": f"{stamp}_depth.bin", "typecode": arr.typecode, "width": w,
-            "height": h, "scale": scale, "color_info": cinfo, "depth_info": dinfo, "robot": p1}))
+            "height": h, "scale": scale, "color_info": cinfo, "depth_info": dinfo, "robot": p1,
+            "camera": cam.get("profile")}))
         return {"color_path": color_path, "depth": {"data": arr, "width": w, "height": h, "scale": scale},
-                "color_info": cinfo, "depth_info": dinfo, "robot": p1}
+                "color_info": cinfo, "depth_info": dinfo, "robot": p1, "camera": cam.get("profile")}
 
     # ── 停車點檢查（object_nav 用；只讀，不開車）────────────────────
     async def costmap(self, timeout: float = 5.0) -> dict:

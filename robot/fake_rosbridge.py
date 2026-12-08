@@ -33,6 +33,7 @@ from robot.follow_core import FollowController, Person, people_report
 
 
 ZED = "zed_48131268"          # 前方 ZED X 的 namespace（假車也發它的 topic）
+ZED_LEFT, ZED_RIGHT = "zed_46097869", "zed_46029629"   # 左右 ZED X：假車只發彩色畫面（look 用）
 
 class FakePerceptor:
     def __init__(self, drive_speed: float = 5.0, tracking: bool = True, nodes=None):
@@ -89,6 +90,7 @@ class FakePerceptor:
         self._running_actions: dict[str, str] = {}       # 還在跑的 spin／直走／後退：goal id -> action
         self._cancelled_ids: set[str] = set()
         self.image_jpeg = b"\xff\xd8\xff\xe0fakejpeg\xff\xd9"
+        self.side_jpeg: dict[str, bytes | None] = {"left": None, "right": None}   # None = 跟前方同一張
         # 深度相機（Orbbec 的縮小版，640x360）：彩色和深度內參不同、左右差 2.4 cm，跟真車一樣沒對齊
         self.cam_w, self.cam_h = 640, 360
         self.color_k = (306.0, 306.0, 318.5, 181.8)      # fx, fy, cx, cy
@@ -347,6 +349,12 @@ class FakePerceptor:
                 await self.broadcast(f"/{ZED}/zed_node/rgb/color/rect/image/compressed", {
                     "header": {"stamp": _now_stamp()}, "format": "jpeg",
                     "data": base64.b64encode(self.image_jpeg).decode()})
+            for side, ns in (("left", ZED_LEFT), ("right", ZED_RIGHT)):
+                t = f"/{ns}/zed_node/rgb/color/rect/image/compressed"
+                if t in subs and self.side_jpeg.get(side, b"") != b"":       # b"" = 這顆沒畫面（壞了、沒接）
+                    import base64
+                    await self.broadcast(t, {"header": {"stamp": _now_stamp()}, "format": "jpeg",
+                                             "data": base64.b64encode(self.side_jpeg[side] or self.image_jpeg).decode()})
             if "/front_upper_window/color/camera_info" in subs:
                 await self.broadcast("/front_upper_window/color/camera_info", self._camera_info(self.color_k))
             if "/front_upper_window/depth/camera_info" in subs:

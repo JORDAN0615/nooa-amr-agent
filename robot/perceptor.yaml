@@ -254,11 +254,17 @@ follow:
 #   2 m 距離時像素偏差約 7 px，用框中央取中位數可以接受。
 #   base_link → color_optical：(0.249, -0.024, 0.101)，水平朝前（標準 optical 旋轉）
 #   base_link → depth_optical：(0.249,  0.000, 0.101)，水平朝前
-# 相機：look / look_for / go_to_object 用哪一顆。換相機只要改 camera_profile（或環境變數 NOOA_CAMERA）。
+# 相機：只用一顆的功能（look_for / go_to_object / 巡檢拍照…）用 camera_profile 這顆（或環境變數 NOOA_CAMERA）。
 # 深度 topic 可以是 sensor_msgs/Image（16UC1 公釐 / 32FC1 公尺），或結尾是 /compressedDepth 的壓縮深度。
+# 三顆 ZED X 都開深度（NEURAL_LIGHT；左右 2026-12-04 起，~/zedx/zedx3_override.yaml）。
 camera_profile: zed_front
+# 車上三顆相機（2026-12-08）：名字 → camera_profiles。look 一次拍三顆，照這個順序由左到右拼成一張。
+cameras:
+  left: zed_left
+  front: zed_front
+  right: zed_right
 camera_profiles:
-  zed_front:                 # 前方 ZED X（序號 48131268，2026-11-30）；只有這顆開深度
+  zed_front:                 # 前方 ZED X（序號 48131268，2026-11-30）
     color_image: /zed_48131268/zed_node/rgb/color/rect/image/compressed
     color_info: /zed_48131268/zed_node/rgb/color/rect/camera_info
     color_frame: zed_48131268_left_camera_frame_optical
@@ -271,6 +277,24 @@ camera_profiles:
     # 左眼光學中心再往左約 6 cm（ZED X 基線 12 cm）
     color_mount: [0.249, 0.060, 0.046]
     depth_mount: [0.249, 0.060, 0.046]
+  # 左右兩顆裝在車身側面、朝外（base_link 的 ±y，yaw ±90°）；安裝位置照 URDF（zedx_mount_tf.launch.py 發 /tf_static）。
+  # 不給 color_mount／depth_mount：那是「水平朝前」的備用值，用在側面相機會錯；沒有 TF 就直接報錯。
+  zed_left:                  # 左側 ZED X（序號 46097869，left_lower_window）
+    color_image: /zed_46097869/zed_node/rgb/color/rect/image/compressed
+    color_info: /zed_46097869/zed_node/rgb/color/rect/camera_info
+    color_frame: zed_46097869_left_camera_frame_optical
+    depth_image: /zed_46097869/zed_node/depth/depth_registered/compressedDepth
+    depth_info: /zed_46097869/zed_node/depth/depth_registered/camera_info
+    depth_frame: zed_46097869_left_camera_frame_optical
+    base_frame: base_link
+  zed_right:                 # 右側 ZED X（序號 46029629，right_lower_window；Jordan 2026-12-07：29 是右）
+    color_image: /zed_46029629/zed_node/rgb/color/rect/image/compressed
+    color_info: /zed_46029629/zed_node/rgb/color/rect/camera_info
+    color_frame: zed_46029629_left_camera_frame_optical
+    depth_image: /zed_46029629/zed_node/depth/depth_registered/compressedDepth
+    depth_info: /zed_46029629/zed_node/depth/depth_registered/camera_info
+    depth_frame: zed_46029629_left_camera_frame_optical
+    base_frame: base_link
   orbbec_front:              # Orbbec G335Lg（前上方窗）
     color_image: /front_upper_window/color/image_raw/compressed   # 用 compressed，WiFi 上比較輕
     color_info: /front_upper_window/color/camera_info

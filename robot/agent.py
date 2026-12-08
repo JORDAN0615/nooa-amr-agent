@@ -144,8 +144,9 @@ class OperatorPlanner(Agent):
         than once. Never drive to places or poses the operator did not ask for, and never use a tool that
         MOVES the robot when the operator said not to move. If relocalize (or a driving tool's automatic
         re-localization) failed, stop with ask_operator or finish; a person must help.
-        Attached images: the photo(s) the last step's `look` took with the front camera (none otherwise). Look at
-        them yourself and use what you see; they are attached only this once."""
+        Attached images: the photo the last step's `look` took (none otherwise): one picture with LEFT | FRONT |
+        RIGHT camera panels, or one camera if `look` named it. Look at it yourself and use what you see; it is
+        attached only this once."""
         ...
 
 

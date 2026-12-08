@@ -25,7 +25,7 @@
 set -Eeuo pipefail
 
 CONTAINER=nooa-follow
-ZED_NS=/zed_48131268/zed_node          # 前方 ZED X（只有這顆開深度）
+ZED_NS=/zed_48131268/zed_node          # 前方 ZED X（三顆都開深度，YOLO 只跑這顆）
 MODE="${1:-}"
 DEBUG=False
 [[ "${2:-}" == "--debug" ]] && DEBUG=True
