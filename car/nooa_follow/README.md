@@ -117,3 +117,10 @@ ZED 原圖每張 0.7 MB 經 rosbridge 轉會塞爆它（跑了 22 小時漲到 2
 這個節點在車上把 `/zed_48131268/zed_node/rgb/color/rect/image/compressed` 縮成 960 寬 JPEG，發 `/nooa_ui/front/compressed`
 （約 50～80 KB、最多 10 fps、沒人看就不做事），網頁改讀它：0.1 → 約 6 fps（ZED 本身約 8 fps，車上負載高）。
 約 22% CPU。啟動指令在檔案開頭；deploy.sh 會一起更新、重開。車子重開後要手動啟動（跟 yolo_ros、person_follower 一樣）。
+
+2026-12-08 加左右相機（Jordan：「先跟前相機一樣」）：同一個程式處理三顆，設定都一樣（960 寬、品質 70、最多 10 fps）。
+`/nooa_ui/{front,left,right}/compressed`，左 = 46097869、右 = 46029629。某顆的輸出沒人訂閱超過 10 s，就連 ZED 的
+壓縮影像也取消訂閱（ZED 只在有人訂閱時才壓 JPEG）；網頁 server 也是瀏覽器都關掉 30 s 後就取消訂閱。
+實測三顆同時看（01:05Z，負載本來就高）：每顆約 6.5～7.5 fps、47～70 KB；縮圖程式約 34 ms/張、70% CPU，
+左右 ZED 驅動各多約 20%（壓 JPEG），rosbridge 多約 18%；1 分鐘 load average 23 → 28（12 核）。吃不消時先調
+frontend/config.yaml 的 camera_fps。
