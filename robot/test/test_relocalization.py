@@ -14,6 +14,13 @@ PORT = 9192
 URL = f"ws://127.0.0.1:{PORT}"
 
 
+def _far_place(be) -> str:
+    """離原點最遠的地點（地圖換了也能跑）。假 Perceptor 把 x > 15 的目標當成路被擋、馬上 ABORTED，那些不挑
+    （2026-12-08 咖啡廳圖的 high_stools 在 x 20）。"""
+    ok = [k for k, p in be.places.items() if p["x"] <= 15]
+    return max(ok, key=lambda k: math.hypot(be.places[k]["x"], be.places[k]["y"]))
+
+
 def near_true(fake, be, tol_m=0.05, tol_deg=2.0):
     p = be._pose()
     tx, ty, th = fake.x, fake.y, fake.yaw
@@ -178,7 +185,7 @@ async def background_search(fake):
             assert "still searching" in str(e), e
         n_goals = sum(1 for t, _ in fake.received if t == "/goal_pose")
         try:
-            await be.navigate(max(be.places, key=lambda k: math.hypot(be.places[k]["x"], be.places[k]["y"])))   # 最遠的地點（地圖換了也能跑）
+            await be.navigate(_far_place(be))
             raise AssertionError("cuVGL 在背景找時 navigate 應該拒絕")
         except RobotError as e:
             assert "still searching" in str(e), e
@@ -197,7 +204,7 @@ async def background_search(fake):
             fake.trigger_vgl()
         asyncio.create_task(trigger_midway())
         try:
-            await be.navigate(max(be.places, key=lambda k: math.hypot(be.places[k]["x"], be.places[k]["y"])))   # 最遠的地點（地圖換了也能跑）
+            await be.navigate(_far_place(be))
             raise AssertionError("行進中 cuVGL 開始找，應該停車")
         except RobotError as e:
             assert "still searching" in str(e), e

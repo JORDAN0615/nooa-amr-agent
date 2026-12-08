@@ -13,15 +13,22 @@ frame_id: map
 # 有名字的地點。座標是 map frame（公尺），yaw 是朝向（度，0 = +x，逆時針為正）。
 # 填法：在 Foxglove 上用 Publish pose 點出位置，或讀 /goal_pose 的數值，抄到這裡。
 # desc 會給 LLM 看，用來對應口語說法（「充電站」→ dock）。寫清楚一點，避免它亂配。
-# 2026-12-02 換成 2F 小圖（20261202_ZED_2F_local_01_first132s_map_C_sdkplanar_nvfusion，MIC 導航腳本 commit 78a85eb），
-# 地點由 Jordan 命名。座標取自建圖時車子實際走過的位置（離障礙 ≥1.1 m），車頭 = 當時的行駛方向。
-# 對照圖：Mac ~/Desktop/zed_maps/small_map_place_candidates.png（P1=home、P2=meeting_204、P3=room_205、P4=seating）。
-# 還沒在車上實際開過去確認。
+# 2026-12-08 換成 2F 咖啡廳新圖（20261207_ZED3_2F_cafe_01_map_C_occ3m_nav：三顆 ZED 建的 map_C 定位 + nvblox 佔據機率 3 m），
+# 地點由 Jordan 從候選圖命名（2026-12-08）：Mac ~/Desktop/zed_maps/zed3_cafe_20261207/new_map_place_candidates.png
+# （座標取自建圖時走過的位置，車頭 = 當時方向；S = 建圖出發點）。home = 當天車子停的位置（定位健康時讀的 map 位置）。
+# 車身外框放在佔據地圖上都沒碰到障礙；括號是候選圖編號、離最近障礙幾公尺。還沒實際開過去確認。
+# 名字跟舊圖的不重複（room_204 不叫 meeting_204）：記憶裡舊圖拍的照片不會被拿來跟新圖比。
 places:
-  home:        {x: -0.50, y: 2.00, yaw: -90,  desc: "家 / 回家 / 起點 / home"}
-  meeting_204: {x: 6.15, y: 0.29,  yaw: 0,    desc: "204會議室 / meeting room 204"}
-  room_205:    {x: 8.07, y: -3.03, yaw: -90,  desc: "205 / room 205"}
-  seating:     {x: 0.10, y: -2.67, yaw: -130, desc: "座位區 / seating area"}
+  home:        {x: 7.49,  y: -7.65, yaw: 79,   desc: "家 / 回家 / 起點 / 停車的地方 / home"}          # 車子停的位置，0.70 m
+  room_202:    {x: 0.00,  y: 0.00,  yaw: 0,    desc: "202 / 202室 / room 202"}                       # S，0.89 m
+  room_204:    {x: 1.09,  y: -6.18, yaw: 2,    desc: "204 / 204室 / 204會議室 / room 204"}           # 8，1.30 m
+  bar:         {x: 5.72,  y: -2.04, yaw: 14,   desc: "吧台 / 吧台區 / bar counter"}                   # 5，1.16 m
+  tables:      {x: 10.52, y: -1.55, yaw: -77,  desc: "桌椅區 / 座位區 / 用餐區 / tables / seating area"}  # 6，1.10 m
+  high_stools: {x: 20.23, y: -7.37, yaw: -2,   desc: "高腳椅區 / 高腳椅 / high chairs"}               # 10，1.65 m
+  back_area:   {x: 19.84, y: -3.33, yaw: -101, desc: "咖啡廳後面 / 後面區域 / back of the cafe"}      # 7，1.15 m
+  back_corner: {x: 21.43, y: 0.42,  yaw: -73,  desc: "咖啡廳後面的角落（靠牆那頭）/ back corner of the cafe"}  # 4，1.15 m
+# 2F 小圖（20261202_ZED_2F_local_01_first132s_map_C_sdkplanar_nvfusion）的地點，2026-12-02 Jordan 命名：
+#   home (-0.50, 2.00, -90)、meeting_204 (6.15, 0.29, 0)、room_205 (8.07, -3.03, -90)、seating (0.10, -2.67, -130)
 # ZED_02b 地圖（20261130_ZED_02b_map_C_sdkplanar_nvfusion）的地點，2026-12-01 從 5F 換算、沒實車確認過：
 #   home (0.48, 0.18, -18)、office (10.62, -9.98, -176)、front_aisle (9.68, 0.13, -175)、
 #   rear_aisle (-2.79, -0.61, 90)、manager (-1.15, -7.88, -85)
@@ -30,8 +37,9 @@ places:
 #   rear_aisle (0.48, 3.02, 90)、manager (-7.0, 2.0, 180)
 
 # 任意座標目標（navigate_pose）只接受這個範圍內的點，相當於 geofence。
-# 2F 小圖範圍：origin (-8.4, -16.8)、472x513 @ 0.05 m（ZED_02b：x -10.4～22.8、y -18.4～8.4；舊 5F：x -19.2～8.8、y -17.6～12.4）。
-bounds: {x_min: -8.4, x_max: 15.2, y_min: -16.8, y_max: 8.85}
+# 2F 咖啡廳新圖範圍：origin (-6, -12.8)、657x449 @ 0.05 m
+# （2F 小圖：x -8.4～15.2、y -16.8～8.85；ZED_02b：x -10.4～22.8、y -18.4～8.4；舊 5F：x -19.2～8.8、y -17.6～12.4）。
+bounds: {x_min: -6.0, x_max: 26.85, y_min: -12.8, y_max: 9.65}
 
 # 判定「現在在哪個地點」的距離容許值（公尺）。
 place_tolerance_m: 0.6
@@ -213,6 +221,7 @@ memory:
 #   settle_s：轉完等多久再拍（避免糊掉）。某站到不了就跳過；E-STOP 或定位壞掉就整趟中止、停在原地。
 patrols:
   inspection:
+    # 2026-12-08：站點還是 2F 小圖的名字，新咖啡廳圖上沒有這些地點，巡檢會被拒絕；等 Jordan 定新路線。
     stops: [meeting_204, room_205, seating]
     views: 4
     return: home
