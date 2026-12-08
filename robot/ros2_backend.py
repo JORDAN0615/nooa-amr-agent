@@ -157,6 +157,11 @@ class RosbridgeClient:
         if fn in fns:
             fns.remove(fn)
 
+    def latest_time(self, topic: str) -> float | None:
+        """這個 topic 最新一則的收到時間（time.monotonic）；沒收過回傳 None。"""
+        item = self._latest.get(topic)
+        return item[0] if item else None
+
     def latest(self, topic: str, max_age_s: float) -> dict | None:
         item = self._latest.get(topic)
         if item and time.monotonic() - item[0] <= max_age_s:
@@ -393,6 +398,7 @@ class Ros2Backend:
         self._vgl_diag_at: float | None = None
         self._vgl_expected = False                  # LocalizationService 觸發時設成 True
         self._vgl_unexpected: tuple[float, dict] | None = None   # 不是我們要求的 cuVGL 結果
+        self._vgl_unexpected_startup = False        # 那時 guard 還沒定位（Perceptor 剛啟動的開機定位）
         self._loc_events: list[dict] = []           # cuVSLAM 定位事件：start / hint / end / ok / xy
         self._vgl_pose_times: deque = deque(maxlen=50)
         self._static3d: dict[str, tuple[str, dict]] = {}   # child -> (parent, geometry_msgs/Transform)；相機安裝位置用
@@ -514,7 +520,13 @@ class Ros2Backend:
         self._vgl_pose_times.append(time.monotonic())
         if not self._vgl_expected:
             self._vgl_unexpected = (time.monotonic(), msg)
-            self.log.append("cuVGL published a pose nobody here asked for")
+            # guard 還沒定位（剛重啟 Perceptor、沒有狀態或 localized≠True）＝開機定位，不是把定位好的車子拉走
+            hc = self.health_cfg
+            st = self.ros.latest(hc.get("topic", ""), max_age_s=hc.get("max_age_s", 3.0)) if hc.get("topic") else None
+            g = parse_status(st.get("data", "")) if st else {}
+            self._vgl_unexpected_startup = g.get("localized") != "True" or g.get("reason") == "unlocalized"
+            self.log.append("cuVGL published a pose nobody here asked for"
+                            + (" (guard not localized yet: startup localization)" if self._vgl_unexpected_startup else ""))
 
     def vgl_searching(self) -> bool:
         """cuVGL 還在找嗎？（任何人觸發的都算，包括 cuVSLAM 定位失敗後自己要的提示）"""
@@ -525,6 +537,22 @@ class Ros2Backend:
 
     def clear_unexpected_vgl(self) -> None:
         self._vgl_unexpected = None
+
+    def _clear_startup_vgl(self, guard: dict) -> None:
+        """guard 模式：Perceptor 每次啟動，cuVGL 都會自己發一次位置給 cuVSLAM（開機定位）。那時 guard 還沒定位，
+        planar_map_odom 會等 cuVSLAM 定位完、拿它的結果重新對齊才接受。所以 cuVSLAM 說對上了、而且之後 guard 也回報
+        localized=True＋reason 正常，就不是「沒人檢查就移動 SLAM」，不用一直擋著（2026-12-08 AMR開發：10:36 重啟後
+        這個警告一直不消失）。車子定位好之後 cuVGL 在背景自己配對到的不清：guard 不會拿輪子推算的位置比對，
+        配錯地方車子會被「瞬移」，要走一次重新定位（有合理性檢查）。"""
+        u = self._vgl_unexpected
+        if u is None or not self._vgl_unexpected_startup:
+            return
+        last = next((e for e in reversed(self._loc_events) if e["end"] is not None), None)
+        seen = self.ros.latest_time(self.health_cfg["topic"])
+        if (last is not None and last["ok"] and last["end"] >= u[0] and seen is not None and seen > last["end"]
+                and guard.get("localized") == "True" and guard.get("reason") in self.health_cfg["ok_reasons"]):
+            self._vgl_unexpected = None
+            self.log.append("startup cuVGL pose: cuVSLAM localized and the guard accepted it; no longer flagged")
 
     async def close(self) -> None:
         await self.ros.close()
@@ -787,6 +815,7 @@ class Ros2Backend:
             if dm > dcfg["max_m"] or dy > dcfg["max_deg"]:
                 problems.append(f"map->odom moved {dm:.2f} m / {dy:.0f}° in {dcfg['window_s']:.0f} s "
                                 "(SLAM and wheels disagree)")
+        self._clear_startup_vgl(f)
         problems += self._vgl_problems()
         f["ok"] = not problems
         f["why"] = (", ".join(problems) if problems
