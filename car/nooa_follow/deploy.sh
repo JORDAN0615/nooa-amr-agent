@@ -44,8 +44,8 @@ scp -q "$TMP"/{follow_core.py,person_follower_node.py,"$BTN",start_yolo.sh,patch
 [[ -f "$TMP/patch_yolo_rate.py" ]] && scp -q "$TMP/patch_yolo_rate.py" "$HOST:nooa_follow/"
 if [[ -f "$TMP/ui_video_node.py" ]]; then                   # 網頁 UI 的縮圖節點：一起更新、重開
   scp -q "$TMP/ui_video_node.py" "$HOST:nooa_follow/"
-  ssh "$HOST" 'docker exec nooa-follow pkill -INT -f ui_video_node.py || true; sleep 1
-    docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c "source /opt/ros/humble/setup.bash && cd /work && python3 ui_video_node.py > /tmp/ui_video.log 2>&1"'
+  # 2026-12-08 起 ui_video_node 跑在自己的容器 nooa-ui-video（不用開 nooa-follow／YOLO；開機自動起來），重開容器就換新版
+  ssh "$HOST" 'docker restart -t 5 nooa-ui-video >/dev/null'
 fi
 scp -q "$TMP/$BTN" "$HOST:workspaces/isaac_ros-dev/nooa_follow_bt/$BTN"
 ssh "$HOST" 'docker exec nooa-follow pkill -INT -f person_follower_node.py || true; sleep 2
