@@ -4,6 +4,7 @@
 #   car/start_all.sh            # 啟動全部 + 檢查（車子不會動）
 #   car/start_all.sh --check    # 只檢查（唯讀，不啟動也不重開任何東西）
 #   car/start_all.sh --ui       # 啟動全部 + 檢查 + 在 Mac 開網頁 UI（會動車模式，http://127.0.0.1:8765）
+#   car/start_all.sh --follow   # 另外開 YOLO＋跟隨節點（nooa-follow）；預設不開（2026-12-08 Jordan：省車上 CPU）
 #
 # 啟動順序（每一步已經在跑就跳過）：
 #   1. 等 SSH 連得上
@@ -12,8 +13,10 @@
 #      腳本不會開 Nav2：這裡再多等 5 分鐘，定位成功就用同一條指令把 Nav2 開起來（2026-12-02 早上就是這樣）
 #   3. rosbridge（9090）
 #   4. DINO 偵測服務（nooa-detector container，離線）
-#   5. YOLO（只做 2D＋編號）、person_follower（跟隨、YOLO 框 topic）、ui_video_node（網頁縮圖）
-#   6. 檢查：ZED、cuVSLAM 定位、守門程式、Nav2、rosbridge、DINO、YOLO、跟隨、縮圖、底盤 /odom
+#   5. ui_video_node（網頁縮圖）：自己的 container nooa-ui-video（--restart unless-stopped，開機會自己起來）
+#   6. 只有 --follow：YOLO（只做 2D＋編號）、person_follower（跟隨、YOLO 框 topic），在 nooa-follow
+#   7. 檢查：ZED、cuVSLAM 定位、守門程式、Nav2、rosbridge、DINO、縮圖、底盤 /odom（--follow 才查 YOLO、跟隨）
+# rosbridge 用 docker exec 開時一定要帶 -e ROS_DOMAIN_ID=99：docker exec 不會繼承，少了會看不到任何 topic（2026-12-08）
 # pgrep 用 '[p]attern'：不然會比對到 ssh 送過去的這行指令本身，全部誤判成「已經在跑」（2026-12-02）。
 # 不會碰：movensys / Nucleus container、hf-dl-superv、相機和 Perceptor 的設定檔。不用 sudo。
 set -uo pipefail
@@ -23,11 +26,13 @@ ISAAC=isaac_ros_dev-aarch64-saetest3-container
 WS=/workspaces/isaac_ros-dev
 MODE="start"
 UI=0
+FOLLOW=0
 for a in "$@"; do
   case "$a" in
     --check) MODE="check" ;;
     --ui) UI=1 ;;
-    *) echo "usage: $0 [--check] [--ui]" >&2; exit 2 ;;
+    --follow) FOLLOW=1 ;;
+    *) echo "usage: $0 [--check] [--ui] [--follow]" >&2; exit 2 ;;
   esac
 done
 
@@ -36,8 +41,8 @@ ok() { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; FAILED=$((FAILED + 1)); }
 FAILED=0
 r() { ssh -o ConnectTimeout=6 -o ServerAliveInterval=10 "$HOST" "$@"; }
-# 在 nooa-follow container 裡跑 ros2（uid 1000：FastDDS 共享記憶體才收得到資料）
-ros() { r "docker exec -u 1000:1001 -e HOME=/tmp nooa-follow bash -c 'source /opt/ros/humble/setup.bash; source /work/ws/install/setup.bash; $1' 2>&1 | grep -v RTPS"; }
+# 在 nooa-ui-video container 裡跑 ros2（uid 1000：FastDDS 共享記憶體才收得到資料；nooa-follow 預設不開了）
+ros() { r "docker exec -u 1000:1001 -e HOME=/tmp -e ROS_DOMAIN_ID=99 nooa-ui-video bash -c 'source /opt/ros/humble/setup.bash; source /work/ws/install/setup.bash 2>/dev/null; $1' 2>&1 | grep -v RTPS"; }
 
 say "1. 等車子連得上"
 for i in $(seq 1 60); do
@@ -95,19 +100,37 @@ if [[ $MODE == start ]]; then
     ok "已啟動（載入模型約 30 秒）"
   fi
 
-  say "5. YOLO、跟隨節點、網頁縮圖（nooa-follow）"
-  r "docker start nooa-follow >/dev/null"
-  if r "docker exec nooa-follow pgrep -f '[i]nstall/yolo_ros/lib' >/dev/null"; then ok "YOLO 已經在跑"
-  else r "~/nooa_follow/start_yolo.sh zed" | sed 's/^/    /'; fi
-  F='source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /work'
-  if r "docker exec nooa-follow pgrep -f '[p]erson_follower_node.py' >/dev/null"; then ok "person_follower 已經在跑"
-  else r "docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c '$F && python3 person_follower_node.py > /tmp/follower.log 2>&1'"; ok "person_follower 已啟動"; fi
-  if r "docker exec nooa-follow pgrep -f '[u]i_video_node.py' >/dev/null"; then ok "ui_video_node 已經在跑"
-  else r "docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c '$F && python3 ui_video_node.py > /tmp/ui_video.log 2>&1'"; ok "ui_video_node 已啟動"; fi
-  echo "    等 30 秒讓 YOLO、DINO 載入模型…"; sleep 30
-fi
+  say "5. 網頁縮圖（nooa-ui-video）"
+  if r "docker inspect nooa-ui-video >/dev/null 2>&1"; then
+    r "docker start nooa-ui-video >/dev/null" && ok "nooa-ui-video 在跑" || bad "nooa-ui-video 起不來（docker logs nooa-ui-video）"
+  else  # 第一次（或被刪掉）：建 container。只跑 ui_video_node，~/nooa_follow 唯讀掛進來
+    r "docker run -d --name nooa-ui-video --restart unless-stopped --runtime nvidia --network host --ipc host -u 1000:1001 \
+       -e HOME=/tmp -e ROS_DOMAIN_ID=99 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp -v /home/mic-732/nooa_follow:/work:ro -w /work \
+       isaac_ros_dev-aarch64-saetest3:latest bash -c 'source /opt/ros/humble/setup.bash && exec python3 ui_video_node.py' >/dev/null" \
+      && ok "nooa-ui-video 已建立並啟動" || bad "nooa-ui-video 建立失敗"
+  fi
+  if r "docker exec nooa-follow pgrep -f '[u]i_video_node.py' >/dev/null 2>&1"; then
+    bad "nooa-follow 裡還有一個舊的 ui_video_node（會跟 nooa-ui-video 重複發）：docker exec nooa-follow pkill -INT -f ui_video_node.py"
+  fi
 
-say "6. 檢查"
+  if [[ $FOLLOW == 1 ]]; then
+    say "6. YOLO、跟隨節點（nooa-follow，--follow）"
+    r "docker start nooa-follow >/dev/null"
+    if r "docker exec nooa-follow pgrep -f '[i]nstall/yolo_ros/lib' >/dev/null"; then ok "YOLO 已經在跑"
+    else r "~/nooa_follow/start_yolo.sh zed" | sed 's/^/    /'; fi
+    F='source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /work'
+    if r "docker exec nooa-follow pgrep -f '[p]erson_follower_node.py' >/dev/null"; then ok "person_follower 已經在跑"
+    else r "docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c '$F && python3 person_follower_node.py > /tmp/follower.log 2>&1'"; ok "person_follower 已啟動"; fi
+    echo "    等 30 秒讓 YOLO、DINO 載入模型…"; sleep 30
+  else
+    say "6. YOLO、跟隨節點：不開（要的話加 --follow）"
+    echo "    等 20 秒讓 DINO 載入模型…"; sleep 20
+  fi
+fi
+# --check：nooa-follow 有在跑就一起查 YOLO、跟隨
+[[ $MODE == check ]] && r "docker exec nooa-follow true >/dev/null 2>&1" && FOLLOW=1
+
+say "7. 檢查"
 hz() { ros "timeout 6 ros2 topic hz $1 2>/dev/null | grep average | tail -1" | awk '{print $3}'; }
 check_hz() {  # topic 名稱 最低 Hz
   local v; v=$(hz "$2")
@@ -141,9 +164,13 @@ n=$(grep '^RES nav' <<<"$probe"); [[ "$n" == "RES nav ok"* ]] && ok "Nav2：算�
 check_hz "底盤里程 /odom（下位機）" /odom 10
 nc -z -w3 "${HOST#*@}" 9090 && ok "rosbridge：9090 連得上" || bad "rosbridge：9090 連不上"
 h=$(r "curl -s -m4 http://127.0.0.1:8095/health"); echo "$h" | grep -q '"ok": true' && ok "DINO 偵測服務：$h" || bad "DINO 偵測服務沒回應（剛啟動要等約 30 秒）"
-check_hz "YOLO 追蹤" /yolo/tracking 5
-check_hz "YOLO 框 topic（網頁用）" /follow_person/boxes 5
-check_hz "跟隨節點 /follow_person/people" /follow_person/people 1
+if [[ $FOLLOW == 1 ]]; then
+  check_hz "YOLO 追蹤" /yolo/tracking 5
+  check_hz "YOLO 框 topic（網頁用）" /follow_person/boxes 5
+  check_hz "跟隨節點 /follow_person/people" /follow_person/people 1
+else
+  echo "    YOLO、跟隨節點沒開（--follow 才開），不檢查"
+fi
 check_hz "網頁縮圖 /nooa_ui/front/compressed（有人訂閱才會發）" /nooa_ui/front/compressed 1
 load=$(r "uptime | sed 's/.*load average: //'"); echo "    車上 load average：$load"
 echo "    ⚠ 底盤能不能真的動，這裡驗不出來（要送速度指令）：急停、馬達電源、手動／自動模式請在現場確認"
