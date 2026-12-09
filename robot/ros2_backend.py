@@ -406,6 +406,7 @@ class Ros2Backend:
         self._vgl_pose_times: deque = deque(maxlen=50)
         self._static3d: dict[str, tuple[str, dict]] = {}   # child -> (parent, geometry_msgs/Transform)；相機安裝位置用
         self._plan_fails: deque = deque(maxlen=50)  # (monotonic, 原因)：planner_server 說找不到路
+        self._wall_matcher = None                   # 延遲載入 robot.wall_match.WallMatcher（參考地圖距離場）
 
     # ── 連線 ────────────────────────────────────────────────────
     async def connect(self) -> None:
@@ -670,6 +671,68 @@ class Ros2Backend:
             return {"tracking": False, "x": None, "y": None, "yaw_deg": None, "place": None}
         return {"tracking": self.cuvslam, "x": round(pose["x"], 2), "y": round(pose["y"], 2),
                 "yaw_deg": round(pose["yaw"], 1), "place": self._nearest_place(pose)}
+
+    async def check_wall_alignment(self, timeout_s: float = 5.0):
+        """唯讀定位幾何檢查：單次抓取 1 幀 nvblox 靜態佔據網格，與靜態參考地圖牆面比對。
+        不移動車子、不觸發 cuVGL、不發送 /initialpose。回傳 robot.wall_match.AlignmentCheck。"""
+        from robot.paths import project_path
+        from robot.wall_match import WallMatcher, append_check_log, extract_local_points
+
+        wcfg = (self.cfg.get("relocalization") or {}).get("wall_match") or {}
+        if not wcfg.get("enabled", True):
+            raise RobotError("wall_match is disabled in perceptor.yaml.")
+        map_yaml = wcfg.get("map_yaml")
+        if not map_yaml:
+            raise RobotError("wall_match.map_yaml is not configured in perceptor.yaml.")
+
+        pose = self._pose()
+        if pose is None:
+            raise RobotError(f"Cannot check wall alignment: no current map->base_link pose ({self.pose_error()}).")
+
+        topic = wcfg.get("grid_topic", "/nvblox_node/static_occupancy_grid")
+        await self.ros.subscribe(topic, "nav_msgs/msg/OccupancyGrid", throttle_ms=500, queue_length=1)
+        try:
+            try:
+                grid_msg = await self.ros.wait_message(topic, timeout=timeout_s)
+            except asyncio.TimeoutError:
+                raise RobotError(f"No message on {topic} within {timeout_s:.1f} s (is nvblox running?).") from None
+        finally:
+            await self.ros.unsubscribe(topic)
+
+        # 依 OccupancyGrid 的 frame_id（實車為 odom）取當下 frame->base_link TF
+        grid_frame = (grid_msg.get("header") or {}).get("frame_id") or self.tf_cfg["odom_frame"]
+        try:
+            frame_to_base = self.tf.lookup(grid_frame, self.tf_cfg["base_frame"], self.tf_cfg["max_age_s"])
+        except LookupError as e:
+            raise RobotError(f"Cannot transform {grid_frame} -> {self.tf_cfg['base_frame']}: {e}") from None
+
+        out_dir = project_path(wcfg.get("output_dir", "runs/wall_checks"))
+        overlay_path = out_dir / f"{time.strftime('%Y%m%d_%H%M%S')}.png"
+        health = self.localization_health()
+        place = self._nearest_place(pose)
+
+        def _compute():
+            if self._wall_matcher is None:
+                self._wall_matcher = WallMatcher(
+                    map_yaml,
+                    trunc_dist_m=float(wcfg.get("trunc_dist_m", 0.60)),
+                )
+            pts_base = extract_local_points(
+                grid_msg,
+                frame_to_base,
+                occ_threshold=int(wcfg.get("occ_threshold", 50)),
+                min_range_m=float(wcfg.get("min_range_m", 0.4)),
+                max_range_m=float(wcfg.get("max_range_m", 7.0)),
+            )
+            chk = self._wall_matcher.check_alignment(
+                pose["x"], pose["y"], pose["yaw"], pts_base, cfg=wcfg, overlay_path=overlay_path
+            )
+            append_check_log(out_dir, chk, place=place, guard=health.get("why"))
+            return chk
+
+        chk = await asyncio.to_thread(_compute)
+        self.log.append(f"wall_alignment: {chk.verdict} (hit20={chk.reported.hit_20cm*100:.0f}%, drift={chk.drift_m:.2f}m/{chk.drift_deg:.1f}°)")
+        return chk
 
     def detect(self) -> list[str]:
         # TODO: 接上偵測 node（例如 isaac_ros_rtdetr 的 /detections_output）

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from robot.backend import RobotError
 from robot.skills.base import RobotSkill, Turn, tool
@@ -21,6 +22,27 @@ class Localization(RobotSkill):
     async def where_am_i(self) -> str:
         """Current position and localization health."""
         return json.dumps(self.ctx.state(), ensure_ascii=False)
+
+    @tool(moving=False)
+    async def check_localization_alignment(self) -> str:
+        """Read-only geometric check of whether the robot's current map pose matches the static map walls,
+        using one live nvblox occupancy snapshot. Does NOT move the robot, trigger cuVGL, or modify the pose.
+        Use when the operator asks to verify/check if localization has drifted or is aligned with the map;
+        attaches a side-by-side wall overlay image for visual inspection."""
+        chk = await self.be.check_wall_alignment()
+        if chk.overlay_path:
+            self.ctx.pending_images.append(Path(chk.overlay_path))
+        payload = {
+            "verdict": chk.verdict,
+            "summary": chk.summary,
+            "reported": chk.reported.model_dump(),
+            "best_local": chk.best_local.model_dump(),
+            "drift_m": chk.drift_m,
+            "drift_deg": chk.drift_deg,
+            "overlay_path": chk.overlay_path,
+            "pose_modified": False,
+        }
+        return json.dumps(payload, ensure_ascii=False)
 
     @tool(moving=True)
     async def relocalize(self) -> str:
