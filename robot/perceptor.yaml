@@ -223,13 +223,16 @@ memory:
   describe_concurrency: 2      # 巡檢時同時最多幾張在描述（車子先開往下一站）
   model: deepseek
 
-# 巡檢路線（robot/skills/patrol.py）：依序開到 stops，每站原地轉 views 個方向各拍一張（描述存進記憶），最後回 return。
+# 巡檢路線（robot/skills/patrol.py）：依序開到 stops，每站用 cameras 各拍一張、views > 1 時再原地轉向拍（描述存進記憶），最後回 return。
 #   settle_s：轉完等多久再拍（避免糊掉）。某站到不了就跳過；E-STOP 或定位壞掉就整趟中止、停在原地。
 patrols:
   inspection:
-    # 2026-12-08：站點還是 2F 小圖的名字，新咖啡廳圖上沒有這些地點，巡檢會被拒絕；等 Jordan 定新路線。
-    stops: [meeting_204, room_205, seating]
-    views: 4
+    # 2026-12-09 Jordan 定：咖啡廳新圖全部 7 站，不轉向，每站三顆 ZED 各拍一張（直線距離合計約 56 m）。
+    #   cameras：每站用哪幾顆相機拍（cameras 段的名字）；views：每站轉幾個方向（1 = 不轉）。
+    #   舊 2F 小圖路線：[meeting_204, room_205, seating]，views 4，只用前相機。
+    stops: [room_204, room_202, bar, tables, back_corner, back_area, high_stools]
+    cameras: [front, left, right]
+    views: 1
     return: home
     settle_s: 1.0
 

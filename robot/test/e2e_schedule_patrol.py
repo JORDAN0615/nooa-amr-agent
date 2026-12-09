@@ -2,11 +2,11 @@
 
 像操作員在網頁上打字一樣跑完整流程：
   1. 「每天 HH:MM 執行巡檢 inspection」（HH:MM = 兩三分鐘後）→ agent 用 schedule_task 存排程
-  2. 不做任何事，等排程到點 → server 自己觸發「執行巡檢」→ patrol：204、205、座位區各轉四面拍照、
+  2. 不做任何事，等排程到點 → server 自己觸發「執行巡檢」→ patrol：照 perceptor.yaml 的路線每站拍照（現在是三顆相機、不轉向）、
      DeepSeek 描述、存進記憶 → 回家
   3. 「執行巡檢」再跑一趟 → 每張都跟上一趟同地點同方向那張比（假車每次拍同一張照片：應該說沒變化）
   4. 「給我今天的巡檢紀錄，整理一下」→ recall
-檢查：排程那次 done、兩趟巡檢 done、24 張都有描述、方向對、第二趟都有比較、車子真的到過每一站並回家。
+檢查：排程那次 done、兩趟巡檢 done、每張都有描述、方向對（張數和方向照 perceptor.yaml 的路線算）、第二趟都有比較、車子真的到過每一站並回家。
 server 會把記憶、排程、agent 紀錄寫在「它自己那份專案」的 runs/ 底下（robot/paths.py，沒有參數可以改），所以這裡把
 robot/、frontend/、.nooa/ 複製到暫存目錄，從那份啟動 server：測試的資料全在那份的 runs/，不碰真的 runs/
 （2026-12-03 第一次跑時，測試的排程寫進了真的 runs/schedules.db，已刪）。跑完那份留著（路徑最後會印），下次跑前清掉。
@@ -39,6 +39,20 @@ FAKE_PORT, UI_PORT = 9230, 8799
 CFG = yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text())
 ROUTE = CFG["patrols"]["inspection"]
 PLACES = CFG["places"]
+CAMS = ROUTE.get("cameras") or [None]          # 2026-12-09：咖啡廳路線三顆相機、不轉向
+VIEWS = int(ROUTE.get("views", 4))
+
+
+def _cam_yaw(cam) -> float:
+    if cam is None:
+        return 0.0
+    m = CFG["camera_profiles"][CFG["cameras"][cam]].get("color_mount") or []
+    return float(m[4]) if len(m) >= 5 else 0.0
+
+
+# 每站應該拍到的朝向（相對該站的車頭朝向）：每個方向 × 每顆相機
+EXPECT = sorted(round(((k * 360 / VIEWS + _cam_yaw(c) + 180) % 360) - 180) for k in range(VIEWS) for c in CAMS)
+PER_RUN = len(ROUTE["stops"]) * len(EXPECT)
 
 failures: list[str] = []
 
@@ -197,7 +211,7 @@ async def main():
         pr = [dict(x) for x in mem.execute("SELECT * FROM patrol_runs ORDER BY id")]
         check(len(pr) == 2 and all(x["status"] == "done" for x in pr), f"兩趟巡檢都 done：{[(x['status'], x['note']) for x in pr]}")
         obs = [dict(x) for x in mem.execute("SELECT * FROM observations ORDER BY id")]
-        check(len(obs) == 24, f"24 張照片（實際 {len(obs)}）")
+        check(len(obs) == 2 * PER_RUN, f"{2 * PER_RUN} 張照片（實際 {len(obs)}）")
         check(all(o["ok"] for o in obs), f"全部有描述（失敗：{[o['error'] for o in obs if not o['ok']]}）")
         check(all((STATE / "memory" / o["photo"]).exists() for o in obs if o["photo"]), "照片檔都在")
         for run in pr:
@@ -205,9 +219,9 @@ async def main():
             for stop in ROUTE["stops"]:
                 hs = sorted(round(((o["heading_deg"] - PLACES[stop]["yaw"] + 180) % 360) - 180) for o in mine
                             if o["place"] == stop)
-                check(len(hs) == 4 and all(min(abs(h - e), 360 - abs(h - e)) <= 5 for h, e in
-                                            zip(hs, sorted([-180, -90, 0, 90]))),
-                      f"第 {run['id']} 趟 {stop}：四個方向 {hs}")
+                check(len(hs) == len(EXPECT) and all(min(abs(h - e), 360 - abs(h - e)) <= 5 for h, e in
+                                                      zip(hs, EXPECT)),
+                      f"第 {run['id']} 趟 {stop}：方向 {hs}（應該 {EXPECT}）")
         second = [o for o in obs if o["run_id"] == pr[-1]["id"]]
         check(all(o["prev_id"] for o in second), "第二趟每張都跟上一趟同方向那張比較")
         prev_ok = all(o["prev_id"] and next((p for p in obs if p["id"] == o["prev_id"]), {}).get("place") == o["place"]

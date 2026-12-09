@@ -1,7 +1,9 @@
-"""巡檢 skill：照 perceptor.yaml 的 patrols 固定路線，每站原地轉幾個方向各拍一張、請 VLM 描述存進記憶，最後回家。
+"""巡檢 skill：照 perceptor.yaml 的 patrols 固定路線，每站用路線設定的相機各拍一張（views > 1 時再原地轉幾個方向）、
+請 VLM 描述存進記憶，最後回家。
 
 路線由程式依序跑，不讓規劃模型每一步自己決定（固定流程比較可靠、比較快、不花 token）。
-  - 開到一站 → 等 settle_s → 拍第 1 張 → 左轉 360/views 度 → 拍第 2 張 …（描述在背景做，車子先開往下一站）
+  - 開到一站 → 等 settle_s → cameras 每顆各拍一張（例如 front / left / right，一顆一顆拍）→ views > 1 才左轉
+    360/views 度再拍一輪 …（描述在背景做，車子先開往下一站）。沒寫 cameras = 只用預設那顆。
   - 某一站到不了（規劃不出路、被擋住、逾時）：記下原因，跳過，繼續下一站
   - E-STOP、定位壞掉：整趟中止，停在原地，不硬開回家
   - 操作員說「停」：中止（Nav2 目標取消），已拍的照片照樣描述存起來
@@ -23,11 +25,11 @@ BACKGROUND: set[asyncio.Future] = set()       # 巡檢被停掉後還在描述�
 
 
 class Patrol(RobotSkill):
-    """Inspection patrols: drive a fixed route, photograph every stop in several directions, return home.
+    """Inspection patrols: drive a fixed route, photograph every stop with the route's cameras, return home.
 
     - 巡檢 / 執行巡檢 <route> / 去巡一圈 / patrol → `patrol` with the route name (default inspection). It drives
-      to every stop, turns in place to photograph each direction, has the photos described and stored in
-      memory, and drives back. It handles failures itself (a stop it cannot reach is recorded and skipped), so
+      to every stop, photographs it with each of the route's cameras (and turns in place when the route asks
+      for several directions), has the photos described and stored in memory, and drives back. It handles failures itself (a stop it cannot reach is recorded and skipped), so
       do not drive, turn, look or remember before or after it.
     - When it returns, `finish` with its summary in the operator's language: stops done and missed (and why),
       people seen, anomalies, changes since last time.
@@ -40,13 +42,14 @@ class Patrol(RobotSkill):
     @tool(moving=True)
     async def patrol(self, route: Annotated[str, Field(description=(
             "patrol: the route name from the robot's patrol list, e.g. inspection."))] = "inspection") -> str:
-        """Run the inspection patrol `route`: every stop, photos in every direction (described and stored),
+        """Run the inspection patrol `route`: every stop, photos from the route's cameras (described and stored),
         then back home. Takes several minutes."""
         pc = self.be.cfg["patrols"][route]
         stops, views, home = pc["stops"], int(pc.get("views", 4)), pc.get("return", "home")
         settle = float(pc.get("settle_s", 1.0))
+        cams = list(pc.get("cameras") or [None])          # None = 預設那顆（舊路線設定）
         if self.ctx.dry_run:
-            return await self._dry_run(route, stops, views, home)
+            return await self._dry_run(route, stops, views, home, cams)
         mem = self.ctx.skills["memory"]
         store = mem.store
         run_id = store.start_run(route)
@@ -75,9 +78,10 @@ class Patrol(RobotSkill):
                         except RobotError as e:
                             notes.append(f"{stop}: only {k} of {views} directions (turn failed: {e})")
                             break
-                    await asyncio.sleep(settle)                      # 轉完停穩再拍
-                    cap = await mem.capture("patrol", run_id=run_id, place=stop)
-                    pending.append(asyncio.ensure_future(mem.describe_and_store(cap, sem)))
+                    await asyncio.sleep(settle)                      # 到站／轉完停穩再拍
+                    for cam in cams:                                 # 一顆一顆拍（同時拍會卡住 rosbridge）
+                        cap = await mem.capture("patrol", run_id=run_id, place=stop, camera=cam)
+                        pending.append(asyncio.ensure_future(mem.describe_and_store(cap, sem)))
                 done.append(stop)
                 abort = self._abort_reason()
                 if abort:
@@ -119,15 +123,17 @@ class Patrol(RobotSkill):
             return f"localization is not healthy ({st.get('localization') or 'unknown'})"
         return None
 
-    async def _dry_run(self, route, stops, views, home) -> str:
+    async def _dry_run(self, route, stops, views, home, cams) -> str:
         out = []
         for stop in stops + ([home] if home else []):
             try:
                 out.append(await self.ctx.tool("go_to_place")(place=stop))
             except RobotError as e:
                 out.append(f"{stop}: {e}")
-        return (f"[dry-run] patrol {route}: would visit {', '.join(stops)} ({views} photos each, turning "
-                f"{360 / views:.0f}° between them) and return to {home}. Checks: " + " | ".join(out))
+        cam_txt = "the default camera" if cams == [None] else "cameras " + ", ".join(cams)
+        turn_txt = f", {views} directions turning {360 / views:.0f}° between them" if views > 1 else ", no turning"
+        return (f"[dry-run] patrol {route}: would visit {', '.join(stops)} ({len(cams) * views} photos each: "
+                f"{cam_txt}{turn_txt}) and return to {home}. Checks: " + " | ".join(out))
 
     @staticmethod
     def _summary(route, run_id, status, stops, done, failed, notes, obs, secs) -> str:
@@ -164,4 +170,10 @@ class Patrol(RobotSkill):
         bad = [p for p in routes[r]["stops"] + [routes[r].get("return", "home")] if p and p not in self.be.places]
         if bad:
             return f"patrol {r} has stops that are not places: {bad}"
+        cams = routes[r].get("cameras") or []
+        names = getattr(self.be, "camera_names", None)
+        if cams and names is not None:
+            unknown = [c for c in cams if c not in names()]
+            if unknown:
+                return f"patrol {r} has cameras the robot does not have: {unknown} (cameras: {names()})"
         return None

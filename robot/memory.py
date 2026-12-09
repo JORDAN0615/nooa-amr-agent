@@ -153,11 +153,14 @@ class MemoryStore:
         self.db.close()
 
     # ── 照片位置 ─────────────────────────────────────────────────
-    def photo_path(self, t: float, place: str, heading_deg: float | None) -> Path:
-        """新照片要存的位置（runs/memory/2026-12-03/20261203_140501_meeting_204_h-90.jpg）。"""
+    def photo_path(self, t: float, place: str, heading_deg: float | None, camera: str = "") -> Path:
+        """新照片要存的位置（runs/memory/2026-12-03/20261203_140501_meeting_204_h-90.jpg；指定相機時
+        …_h0_left.jpg，三顆同一秒拍、定位壞掉沒有朝向時才不會蓋掉彼此）。"""
         lt = time.localtime(t)
         h = "" if heading_deg is None else f"_h{round(heading_deg):d}"
-        p = self.root / time.strftime("%Y-%m-%d", lt) / f"{time.strftime('%Y%m%d_%H%M%S', lt)}_{place or 'spot'}{h}.jpg"
+        c = f"_{camera}" if camera else ""
+        p = (self.root / time.strftime("%Y-%m-%d", lt)
+             / f"{time.strftime('%Y%m%d_%H%M%S', lt)}_{place or 'spot'}{h}{c}.jpg")
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
 

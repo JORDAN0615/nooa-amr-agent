@@ -38,10 +38,21 @@ class FakeBe:
     def new_mission(self):
         self.missions += 1
 
-    async def snapshot(self, path):
+    shots: list = []
+    MOUNTS = {"front": [0.249, 0.06, 0.046], "left": [-0.06, 0.199, 0.046, 0, 90],
+              "right": [0.06, -0.199, 0.046, 0, -90]}
+
+    async def snapshot(self, path, camera=None):
+        self.shots.append(camera)
         path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
         PImage.new("RGB", (640, 400), (100, 100, 100)).save(path)
         return path
+
+    def camera_names(self):
+        return list(self.MOUNTS)
+
+    def camera_profile(self, which=None):
+        return {"color_mount": self.MOUNTS[which or "front"]}
 
     def localization(self):
         near = next((n for n, p in PLACES.items() if abs(p["x"] - self.pose["x"]) + abs(p["y"] - self.pose["y"]) < 0.1),
@@ -52,8 +63,11 @@ class FakeBe:
         return {"ok": self.loc_ok, "why": "" if self.loc_ok else "cuVSLAM lost tracking"}
 
 
-def setup(fail=None, on_arrive=None, dry_run=False):
+def setup(fail=None, on_arrive=None, dry_run=False, route=None):
     be = FakeBe()
+    be.shots = []
+    if route:
+        be.cfg["patrols"]["inspection"].update(route)
     sk = RobotSkills(be, llm=None, locator=object(), log=lambda *a: None, dry_run=dry_run)
     visits, conc = [], {"now": 0, "max": 0}
 
@@ -75,6 +89,7 @@ def setup(fail=None, on_arrive=None, dry_run=False):
         return "turned"
 
     async def describer(image, place, heading, before):
+        conc.setdefault("headings", []).append(heading)
         conc["now"] += 1
         conc["max"] = max(conc["max"], conc["now"])
         await asyncio.sleep(0.03)
@@ -204,6 +219,35 @@ async def main():
     run = sk.skills["memory"].store.runs(0)[0]
     assert run["status"] == "aborted" and run["note"].startswith("failed: ValueError"), run
     print("  ✅ 程式出錯：這一趟記成 aborted、寫下原因（不會一直是 running）")
+
+    # 6d. 三顆相機、不轉向（2026-12-09 咖啡廳路線）：每站 front / left / right 各一張，不呼叫 turn
+    tri = {"cameras": ["front", "left", "right"], "views": 1}
+    be, sk, visits, conc = setup(route=tri)
+
+    async def no_turn(angle_deg):
+        raise AssertionError("views 1 should not turn")
+    sk.skills["navigation"].turn = no_turn
+    out = await sk.patrol()
+    st = sk.skills["memory"].store
+    obs = st.query(0)
+    assert visits == ["meeting_204", "room_205", "seating", "home"], visits
+    assert be.shots == ["front", "left", "right"] * 3, be.shots
+    assert len(obs) == 9 and all(o.ok for o in obs), len(obs)
+    m = {o.note: round(o.heading_deg) for o in obs if o.place == "meeting_204"}
+    assert m == {"front camera": 0, "left camera": 90, "right camera": -90}, m
+    assert len({o.photo for o in obs}) == 9, "三顆的照片檔名不能重複"
+    assert any("left camera" in h for h in conc["headings"]) and any("right camera" in h for h in conc["headings"])
+    assert "3/3 stops, 9/9 photos" in out, out
+    out = await sk.patrol()
+    for o in (o for o in st.query(0) if o.run_id == 2):
+        prev = st.get(o.prev_id)
+        assert prev and prev.run_id == 1 and prev.note == o.note and prev.place == o.place, (o.note, prev)
+    print("  ✅ 三顆相機不轉向：每站 front/left/right 各拍一張、各自描述，下一趟跟同一顆相機的上一張比")
+
+    # 6e. 路線寫了車上沒有的相機：擋下
+    be, sk, _, _ = setup(route={"cameras": ["front", "back"], "views": 1})
+    assert "cameras the robot does not have: ['back']" in sk.check("patrol", {}, Turn())
+    print("  ✅ 路線寫了不存在的相機會擋")
 
     # 7. dry-run：只檢查，不拍、不存；8. 路線名稱檢查
     be, sk, visits, _ = setup(dry_run=True)

@@ -84,20 +84,38 @@ class Memory(RobotSkill):
         """拍一張 → 跟同地點同朝向的上一筆並排 → VLM 描述 → 存。拍照或描述失敗也存一筆（ok=False）。"""
         return await self.describe_and_store(await self.capture(source, note, run_id, place))
 
+    def _camera_yaw(self, camera: str) -> float:
+        """相機相對車頭的朝向（度，90 = 車子左邊）：perceptor.yaml camera_profiles 的 color_mount 第 5 個值；
+        前相機只寫了 3 個值 = 0。"""
+        try:
+            m = self.be.camera_profile(camera).get("color_mount") or []
+        except Exception:
+            return 0.0
+        return float(m[4]) if len(m) >= 5 else 0.0
+
     async def capture(self, source: str, note: str = "", run_id: int | None = None,
-                      place: str | None = None) -> dict:
-        """只拍照（車子要停在那個方向的時候）；描述可以之後再做（巡檢時邊開往下一站邊描述）。"""
+                      place: str | None = None, camera: str | None = None) -> dict:
+        """只拍照（車子要停在那個方向的時候）；描述可以之後再做（巡檢時邊開往下一站邊描述）。
+        camera：None = 預設那顆；front / left / right = 那顆相機，朝向記成那顆相機在地圖上看的方向
+        （車頭朝向 + 安裝角度），所以「跟上一次比」會找同一顆相機、同方向的那張。"""
         st = self.ctx.state()
         t = time.time()
         place = st.get("place") or "" if place is None else place
         x, y, yaw = st.get("x"), st.get("y"), st.get("yaw_deg")
+        if camera is not None:
+            if yaw is not None:
+                yaw = (yaw + self._camera_yaw(camera) + 180.0) % 360.0 - 180.0
+            note = "; ".join(n for n in (f"{camera} camera", note) if n)
         common = dict(t=t, source=source, place=place, x=x, y=y, heading_deg=yaw, run_id=run_id, note=note)
         s = self.store
-        photo = s.photo_path(t, place, yaw)
+        photo = s.photo_path(t, place, yaw, camera or "")
         err = None
         for _ in range(2):                                           # 傳輸中斷的壞照片：重拍一次
             try:
-                await self.be.snapshot(photo)
+                if camera is None:
+                    await self.be.snapshot(photo)
+                else:
+                    await self.be.snapshot(photo, camera=camera)
                 why = photo_problem(photo)                       # 不靠 PIL 的全域設定（robot/photo.py）
                 if why:
                     raise RobotError(why)
@@ -105,7 +123,8 @@ class Memory(RobotSkill):
                 break
             except Exception as e:
                 err = e
-        return {"common": common, "photo": photo, "error": None if err is None else f"photo failed: {err}"}
+        return {"common": common, "photo": photo, "camera": camera,
+                "error": None if err is None else f"photo failed: {err}"}
 
     async def describe_and_store(self, cap: dict, sem: asyncio.Semaphore | None = None) -> Obs:
         """capture() 拍的那張：找上一筆、並排、VLM 描述、存。sem：同時最多幾個描述在跑（巡檢用）。"""
@@ -123,6 +142,9 @@ class Memory(RobotSkill):
                       + (f" Notable: {'; '.join(prev.notable)}." if prev.notable else "")
                       + f" People: {prev.people}.")
         heading = "unknown" if yaw is None else f"{yaw:.0f}° on the map"
+        cam = cap.get("camera")
+        if cam and cam != "front":
+            heading += f" (the robot's {cam} camera, looking to the robot's {cam} side)"
         try:
             if sem is None:
                 rep = await self._describe(image, place or "an unnamed spot", heading, before)
