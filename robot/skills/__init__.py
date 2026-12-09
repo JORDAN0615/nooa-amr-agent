@@ -160,6 +160,9 @@ class RobotSkills:
         self.log(f"[agent] 交給修復 agent（第 {self.recoveries} 次，{problem}）")
         r = await agentic_recover(self.be, self.svc, self.policy, self.decider, log=self.log, problem=problem,
                                   use_hourly_budget=False)
+        for p in getattr(r, "overlay_paths", []) or []:
+            if p and p not in self.pending_images:
+                self.pending_images.append(p)
         self.log(("[agent] ✅ 已重新定位：" if r.accepted else "[agent] ❌ 重新定位失敗：") + r.reason)
         return r
 

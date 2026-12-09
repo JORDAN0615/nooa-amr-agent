@@ -74,7 +74,9 @@ class RelocResult(BaseModel):
     candidates: dict[str, Pose]   # 推算位置、每次 VGL 的結果
     gates: list[Gate]
     reason: str
-    scan: list[dict] = []         # 擺頭每一步的紀錄（策略、角度、模型建議、cuVGL 結果）
+    scan: list[dict] = []         # 每一步狀態機的紀錄
+    outcome: str = ""             # resolved_no_op | recovered_verified | needs_human_confirm | blocked_slam_down
+    overlay_paths: list[str] = [] # wall_match 對照疊圖 PNG（可自動掛進 UI pending_images）
 
 
 # ── 感測與動作 ──────────────────────────────────────────────────

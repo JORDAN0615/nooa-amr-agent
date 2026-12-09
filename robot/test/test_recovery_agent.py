@@ -1,278 +1,255 @@
-"""Agent 接手重新定位的測試（假 Perceptor；模型換成照劇本回答的假決策者，不用真的 LLM、不用真車）。
+"""確定性重定位狀態機（Phase 2：RecoveryFSM + wall_match 幾何裁判）完整測試。
+
+涵蓋所有核心路徑（零 LLM、零盲轉／盲移、實地圖幾何驗證）：
+  1. cuVSLAM 停擺 → Fail-Fast（blocked_slam_down），不觸發 cuVGL、直接上鎖
+  2. PRE_CHECK 假警報（guard 正常且牆面已貼合）→ resolved_no_op，零 cuVGL、零 /initialpose
+  3. cuVGL 確認現有位姿（操作員回報偏了但 cuVGL 吻合原位）→ resolved_no_op，零 /initialpose
+  4. 真飄移 1.7 m（超過 plausible_base_m=1.0m，模擬 12/09 #17）→ 同幀 wall_match PK 勝出 →
+     自動套用 + guard verify + post-apply wall_match 驗收通過 → recovered_verified（零盲轉）
+  5. cuVGL 一致但跳幅 5 m（超過 conflict_m=3.0m 上限）→ 拒絕自動套用、還原、鎖定導航防洗白、
+     附雙欄對照疊圖，直到外部人工重設才解鎖
+  6. cuVGL 誤配對（1.8 m 處但牆面貼合極差）→ wall_judge 拒收、還原、上鎖、附疊圖
+  7. cuVGL 配對不到 → 零轉彎、零移動、不寫 /initialpose
+  8. post-apply wall_match 驗收失敗 → 立刻鎖車並附 post-apply 疊圖（不洗白綠燈）
+  9. 修復紀錄 runs/recovery/<日期>.jsonl 完整落盤
 
 執行：uv run python -m robot.test.test_recovery_agent
 """
+from __future__ import annotations
+
 import asyncio
+import json
 import math
+from pathlib import Path
 
 from robot.fake_rosbridge import serve
 from robot.localization import LocalizationService, RelocalizationPolicy
-from robot.recovery_agent import RecoveryAction, agentic_recover, validate, RecoverySession
+from robot.recovery_agent import agentic_recover
 from robot.ros2_backend import Ros2Backend
+from robot.test.test_wall_match import _make_grid_from_base_pts, _sample_map_walls_in_base
+from robot.wall_match import WallMatcher
 
 PORT = 9194
 URL = f"ws://127.0.0.1:{PORT}"
-X0, Y0_, H0 = 1.02, -0.31, -113.0
+MAP_YAML = Path("maps/2F_cafe/occupancy_map.yaml")
+OUT_DIR = Path("runs/test_recovery_overlays")
+TRUE_X, TRUE_Y, TRUE_YAW = 0.05, -0.05, 2.0  # room_202 附近（牆面特徵明確）
 
 
-def rel(fake) -> float:
-    return (fake.yaw - H0 + 180) % 360 - 180
+class GridBroadcaster:
+    """在背景持續推送指定車體局部點雲對應的 /nvblox_node/static_occupancy_grid（odom frame）。"""
+
+    def __init__(self, fake, pts_base):
+        self.fake = fake
+        self.pts_base = pts_base
+        self._task: asyncio.Task | None = None
+
+    async def start(self):
+        async def _loop():
+            while True:
+                ob = self.fake.odom_to_base()
+                msg = _make_grid_from_base_pts(self.pts_base, ob[0], ob[1], ob[2])
+                await self.fake.broadcast("/nvblox_node/static_occupancy_grid", msg)
+                await asyncio.sleep(0.12)
+
+        self._task = asyncio.create_task(_loop())
+        await asyncio.sleep(0.2)
+
+    async def stop(self):
+        if self._task:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
 
 
-def heading_is(deg, tol=10.0):
-    return lambda f: abs((f.yaw - H0 - deg + 180) % 360 - 180) <= tol
-
-
-class Script:
-    """照劇本回答；記下每一輪看到的狀況，讓測試檢查 agent 有沒有拿到正確的資訊。"""
-
-    def __init__(self, *actions, fail=False):
-        self.actions = list(actions)
-        self.seen = []
-        self.fail = fail
-
-    async def decide(self, obs, image_path):
-        self.seen.append(obs)
-        assert image_path.exists()
-        if self.fail:
-            raise RuntimeError("model endpoint down")
-        return self.actions.pop(0) if self.actions else RecoveryAction(skill="ask_human", reason="script done")
-
-
-def A(skill, **kw):
-    return RecoveryAction(skill=skill, reason=kw.pop("reason", "test"), **kw)
-
-
-async def reset(fake, be):
-    fake.x, fake.y, fake.yaw = X0, Y0_, H0
+async def reset(fake, be, *, x=TRUE_X, y=TRUE_Y, yaw=TRUE_YAW):
+    fake.x, fake.y, fake.yaw = x, y, yaw
     fake.vgl_match_if = lambda f: True
     fake.vgl_offsets, fake.vgl_count = [(0.0, 0.0, 0.0)], 0
-    fake.spin_blocked_if = lambda t: False
-    fake.shift_blocked_if = lambda d: False
+    fake.vgl_slam_log = True
     await asyncio.sleep(0.8)
-    fake.set_reported(*fake.true_pose())
+    fake.set_reported(x, y, math.radians(yaw))
     fake.spins.clear()
     fake.shifts.clear()
     be.reset_drift_history()
     be.clear_unexpected_vgl()
     be.clear_human_relocalize_lock()
-    await asyncio.sleep(1.5)
+    await asyncio.sleep(1.3)
     assert be.localization_health()["ok"], be.localization_health()
 
 
 async def main():
+    matcher = WallMatcher(MAP_YAML)
+    true_pts = _sample_map_walls_in_base(matcher, TRUE_X, TRUE_Y, TRUE_YAW)
+    wrong_pts = _sample_map_walls_in_base(matcher, TRUE_X + 2.2, TRUE_Y - 1.4, TRUE_YAW + 25.0)
+
     fake, server, task = await serve(PORT)
-    fake.x, fake.y, fake.yaw = X0, Y0_, H0
-    fake.vgl_delay_s = 0.3
+    fake.x, fake.y, fake.yaw = TRUE_X, TRUE_Y, TRUE_YAW
+    fake.vgl_delay_s = 0.25
     try:
         async with Ros2Backend(url=URL) as be:
             cfg = be.cfg["relocalization"]
-            cfg.update(verify_watch_s=1, vgl_timeout_s=1.5, max_auto_per_window=99)
-            cfg["scan"].update(settle_s=0.3, vgl_timeout_s=1.5)
-            cfg["agent"].update(image_dir="runs/test_recovery_images", time_budget_s=120, log_dir="runs/test_recovery")
+            cfg.update(verify_watch_s=1, vgl_timeout_s=1.2, max_auto_per_window=99)
+            cfg["scan"].update(settle_s=0.2, vgl_timeout_s=1.2)
+            cfg["agent"].update(image_dir="runs/test_recovery_images", time_budget_s=60, log_dir="runs/test_recovery")
+            cfg["wall_match"].update(enabled=True, output_dir=str(OUT_DIR), recovery_timeout_s=1.5)
             svc = LocalizationService(be)
             await svc.start()
             policy = RelocalizationPolicy(cfg)
             log = lambda *a: None
-            await asyncio.sleep(2.0)
-
-            async def run(decider):
-                return await agentic_recover(be, svc, policy, decider, log, problem="test")
-
-            # 1. 原地再試一次就好了 → 不用問模型
-            d = Script()
-            r = await run(d)
-            assert r.accepted and d.seen == [] and fake.spins == [], (r, d.seen)
-            print("  ✅ 第 0 步原地再試就成功：不呼叫模型、車子不動")
-            await reset(fake, be)
-
-            # 2. 原地不行 → agent 看畫面決定左轉 45° → 配對到
-            fake.vgl_match_if = heading_is(45)
-            d = Script(A("turn_and_try", direction="left", angle_deg=45, reason="shelves on the left"))
-            r = await run(d)
-            assert r.accepted and fake.spins == [45.0], (r, fake.spins)
-            o = d.seen[0]
-            assert o.history[0].skill == "relocalize_here" and "no cuVGL match" in o.history[0].outcome, o.history
-            print("  ✅ 原地不行 → agent 選左轉 45° → 配對到、套用；agent 看得到第 0 步的失敗原因")
-            await reset(fake, be)
-
-            # 3. 一個方法沒用就換：左轉 45° 沒用 → 再左轉 45°（朝向 +90）→ 配對到
-            fake.vgl_match_if = heading_is(90)
-            d = Script(A("turn_and_try", direction="left", angle_deg=45),
-                       A("turn_and_try", direction="left", angle_deg=45))
-            r = await run(d)
-            assert r.accepted and fake.spins == [45.0, 45.0], (r, fake.spins)
-            o = d.seen[1]
-            assert abs(o.heading_deg - 45) < 2 and any(abs(t - 45) < 2 for t in o.tried_headings_deg), o
-            assert abs(o.turn_budget_left_deg - (360 - 45)) < 2, o.turn_budget_left_deg
-            print("  ✅ 第一個方法沒用 → agent 拿到更新後的狀況（朝向、試過的方向、剩餘預算）→ 換方法 → 成功")
-            await reset(fake, be)
-
-            # 4. 轉了配對到但被檢查擋下（誤配對 2 m）→ agent 改成後退 0.3 m → 成功
-            fake.vgl_offsets = [(2.0, 0.0, 0.0)]
-            fake.vgl_match_if = lambda f: True
-            async def fix_after_shift():
-                while not fake.shifts:
-                    await asyncio.sleep(0.05)
-                fake.vgl_offsets, fake.vgl_count = [(0.0, 0.0, 0.0)], 0
-            fixer = asyncio.create_task(fix_after_shift())
-            d = Script(A("shift_and_try", direction="backward", distance_m=0.3, reason="too close to boxes"))
-            r = await run(d)
-            fixer.cancel()
-            assert r.accepted and fake.shifts == [-0.3], (r, fake.shifts)
-            assert "plausible" in d.seen[0].history[0].outcome, d.seen[0].history[0]
-            p = be._pose()
-            assert math.hypot(p["x"] - fake.x, p["y"] - fake.y) < 0.05, (p, fake.x, fake.y)
-            print("  ✅ 誤配對被檢查擋下 → agent 看到原因、改成後退 0.3 m 換視角 → 成功，位置正確")
-            await reset(fake, be)
-
-            # 5. 不合格的決定會被擋下並告訴 agent 原因，agent 下一輪修正
-            fake.vgl_match_if = heading_is(-30)
-            d = Script(A("turn_and_try", direction="left", angle_deg=60),
-                       A("turn_and_try", direction="right", angle_deg=30))
-            r = await run(d)
-            assert r.accepted and fake.spins == [-30.0], (r, fake.spins)
-            last = d.seen[1].history[-1]
-            assert "REJECTED" in last.outcome and "angle_deg must be one of" in last.outcome, last
-            print("  ✅ agent 給 60°（不在清單）→ 執行前就擋下、把原因告訴 agent → 下一輪改成右 30° → 成功")
-            await reset(fake, be)
-
-            # 6. 轉向被擋（會撞）→ agent 看到 blocked、改別的方法
-            fake.spin_blocked_if = lambda target: (target - H0 + 180) % 360 - 180 > 10
-            fake.vgl_match_if = heading_is(-45)
-            d = Script(A("turn_and_try", direction="left", angle_deg=45),
-                       A("turn_and_try", direction="right", angle_deg=45))
-            r = await run(d)
-            assert r.accepted and fake.spins == [45.0, -45.0], (r, fake.spins)
-            assert d.seen[1].blocked and "blocked" in d.seen[1].history[-1].outcome, d.seen[1]
-            print("  ✅ 左轉會撞（Nav2 中止）→ agent 看到 blocked → 改右轉 → 成功")
-            await reset(fake, be)
-
-            # 7. agent 判斷沒辦法了 → 交給人：還原、停著
-            fake.vgl_match_if = lambda f: False
-            d = Script(A("ask_human", reason="blank walls in every direction"))
-            r = await run(d)
-            assert not r.accepted and "handed over" in r.reason and fake.spins == [], r
-            assert not be.localization_health()["ok"]       # cuVGL 還在找 → 不准開車
-            print("  ✅ agent 判斷沒辦法 → 交給人：還原、停車；cuVGL 還在找，不准開車")
-            await reset(fake, be)
-
-            # 8. 模型掛掉 → 改用固定流程（左 45、右 90）
-            fake.vgl_match_if = heading_is(-45)
-            d = Script(fail=True)
-            r = await run(d)
-            assert r.accepted and fake.spins == [45.0, -90.0], (r, fake.spins)
-            assert "[fallback]" in r.scan[1]["reason"], r.scan[1]
-            print("  ✅ 模型掛掉 → 改用固定流程擺頭 → 成功")
-            await reset(fake, be)
-
-            # 9. 預算用完 → 強制交給人
-            fake.vgl_match_if = lambda f: False
-            cfg["agent"]["max_steps"] = 3
-            d = Script(A("turn_and_try", direction="left", angle_deg=90),
-                       A("turn_and_try", direction="left", angle_deg=90),
-                       A("turn_and_try", direction="left", angle_deg=90),
-                       A("turn_and_try", direction="left", angle_deg=90))
-            r = await run(d)
-            cfg["agent"]["max_steps"] = 6
-            assert not r.accepted and "used all 3 steps" in r.reason and len(fake.spins) == 3, (r, fake.spins)
-            print("  ✅ 用完 3 步還是不行 → 強制交給人，不會無限嘗試")
-            await reset(fake, be)
-
-            # 10b. 模型太慢 → 逾時，改用固定流程
-            class Slow(Script):
-                async def decide(self, obs, image_path):
-                    await asyncio.sleep(5)
-            fake.vgl_match_if = heading_is(45)
-            cfg["agent"]["decide_timeout_s"] = 0.5
-            r = await run(Slow())
-            cfg["agent"]["decide_timeout_s"] = 40
-            assert r.accepted and fake.spins == [45.0] and "[fallback]" in r.scan[1]["reason"], (r, fake.spins)
-            print("  ✅ 模型決策逾時 → 改用固定流程 → 成功")
-            await reset(fake, be)
-
-            # 10. validate 的其他規則
-            s = RecoverySession(be, svc, policy, log)
-            s.tried = [0.0, 0.0]
-            assert "already tried twice" in validate(A("relocalize_here"), s)
-            assert "not searching" in validate(A("wait_for_vgl", wait_s=10), s)
-            s.shifted = 0.4
-            assert "shift budget" in validate(A("shift_and_try", direction="forward", distance_m=0.3), s)
-            s.fixed_used = True
-            assert "already used" in validate(A("scan_fixed"), s)
-            assert "turn_and_try needs" in validate(A("turn_and_try", direction="forward", angle_deg=45), s)
-            print("  ✅ 規則：同一處最多原地試兩次、沒在找不能等、移動有累計上限、固定流程只用一次、參數要對")
-            await reset(fake, be)
+            await asyncio.sleep(1.6)
 
             def initialposes():
                 return sum(1 for t, _ in fake.received if t == "/initialpose")
 
-            # 11. 2026-12-01：cuVGL 很一致、卻離推算位置 5 m → 停下交給人（附兩個候選），不再試、不寫錯的位置
+            # 1. cuVSLAM 停擺 → 立即 Fail-Fast（blocked_slam_down），不觸發 cuVGL、直接上鎖
+            await reset(fake, be)
+            orig_stuck = be.cuvslam_stuck
+            be.cuvslam_stuck = lambda: "cuVSLAM stuck (no frames for 35 s)"
+            n_vgl0 = fake.vgl_count
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="slam stopped")
+            finally:
+                be.cuvslam_stuck = orig_stuck
+            assert not r.accepted and r.outcome == "blocked_slam_down", r
+            assert fake.vgl_count == n_vgl0 and fake.spins == [] and fake.shifts == [], (fake.vgl_count, fake.spins)
+            assert not be.localization_health()["ok"], be.localization_health()
+            print("  ✅ 1. cuVSLAM 停擺 → 立即 Fail-Fast（不觸發 cuVGL、不動車、上鎖）")
+
+            # 2. PRE_CHECK 假警報（guard 正常 + wall_match aligned）→ resolved_no_op（零 cuVGL、零 /initialpose）
+            await reset(fake, be)
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            n0, nv0 = initialposes(), fake.vgl_count
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="brief settling recovered")
+            finally:
+                await gb.stop()
+            assert r.accepted and r.outcome == "resolved_no_op", r
+            assert initialposes() == n0 and fake.vgl_count == nv0, (initialposes() - n0, fake.vgl_count - nv0)
+            assert r.overlay_paths and Path(r.overlay_paths[0]).exists(), r.overlay_paths
+            print("  ✅ 2. PRE_CHECK 假警報 → 直接 resolved_no_op（零 cuVGL、零 /initialpose、附疊圖）")
+
+            # 3. 操作員主動說位置不對 → 不跳過 PRE_CHECK，進 cuVGL 並確認吻合現位（不寫 /initialpose）
+            await reset(fake, be)
+            fake.vgl_offsets, fake.vgl_count = [(0.05, 0.0, 0.0)], 0
+            fake.vgl_slam_log = False
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            n0 = initialposes()
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="the operator says the position is wrong")
+            finally:
+                await gb.stop()
+            fake.vgl_slam_log = True
+            assert r.accepted and r.outcome == "resolved_no_op" and initialposes() == n0, (r, initialposes() - n0)
+            assert "confirms the current pose" in r.reason, r.reason
+            print("  ✅ 3. 操作員回報偏位但 cuVGL 吻合原位 → resolved_no_op（零 /initialpose）")
+
+            # 4. 真飄移 1.7 m（超過 plausible_base_m=1.0m）→ 同幀 wall_match PK 勝出 →
+            #    自動套用 + guard verify + post-apply wall_match 通過 → recovered_verified（零盲轉）
+            await reset(fake, be)
+            # 讓車體實際在 (TRUE_X, TRUE_Y, TRUE_YAW)，但地圖回報偏移了 (+1.5, -0.8, +15°)
+            fake.set_reported(TRUE_X + 1.5, TRUE_Y - 0.8, math.radians(TRUE_YAW + 15.0))
+            await asyncio.sleep(0.5)
+            fake.vgl_offsets, fake.vgl_count = [(0.0, 0.0, 0.0)], 0  # cuVGL 正確找到真實位置 (TRUE_X, TRUE_Y, TRUE_YAW)
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="the operator says the position is wrong")
+            finally:
+                await gb.stop()
+            assert r.accepted and r.outcome == "recovered_verified", r
+            assert fake.spins == [] and fake.shifts == [], (fake.spins, fake.shifts)
+            p = be._pose()
+            assert math.hypot(p["x"] - TRUE_X, p["y"] - TRUE_Y) < 0.15, p
+            assert len(r.overlay_paths) >= 2 and all(Path(op).exists() for op in r.overlay_paths), r.overlay_paths
+            assert be.localization_health()["ok"], be.localization_health()
+            print("  ✅ 4. 真飄移 1.7 m → wall_match PK 勝出 → 自動套用＋post-apply 驗收通過（零盲轉、附對照＋驗收圖）")
+
+            # 5. cuVGL 一致但跳幅 5 m（超過 conflict_m=3.0m）→ 拒絕自動套用、還原、鎖住導航防洗白、外部人工重設才解鎖
+            await reset(fake, be)
             fake.vgl_offsets, fake.vgl_count = [(5.0, 0.0, 0.0)], 0
             before = be._pose()
-            d = Script(A("turn_and_try", direction="left", angle_deg=45))
-            r = await run(d)
-            assert not r.accepted and "consistently says" in r.reason and "A person must" in r.reason, r.reason
-            assert d.seen == [], "conflict must stop before asking the model for more steps"
-            assert any(k.startswith("vgl_t") for k in r.candidates) and "dead_reckoned" in r.candidates, r.candidates
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="the operator says the position is wrong")
+            finally:
+                await gb.stop()
+            assert not r.accepted and r.outcome == "needs_human_confirm", r
+            assert "exceeds auto-apply safety limit" in r.reason, r.reason
+            assert r.overlay_paths and Path(r.overlay_paths[0]).exists(), r.overlay_paths
             p = be._pose()
             assert math.hypot(p["x"] - before["x"], p["y"] - before["y"]) < 0.15, (p, before)
-            # 2026-12-09：衝突拒絕後（即使 undo 寫了 /initialpose 把 guard 洗成 ok），localization_health 仍必須鎖定不健康，
-            # 直到操作員從外部再發一次 /initialpose（pose_estimates 增加）才解鎖！
             h_locked = be.localization_health()
             assert not h_locked["ok"] and "waiting for human relocalization" in h_locked["why"], h_locked
             await svc.apply(svc.current_pose())
             await asyncio.sleep(1.2)
-            h_unlocked = be.localization_health()
-            assert h_unlocked["ok"], h_unlocked
-            print("  ✅ cuVGL 一致但離推算位置 5 m → 停下交給人看圖選、鎖住導航不讓 undo 洗白成綠燈；外部人工重設後自動解鎖")
-            await reset(fake, be)
+            assert be.localization_health()["ok"], be.localization_health()
+            print("  ✅ 5. cuVGL 跳 5 m（超上限）→ 拒收還原、鎖車防洗白、附對照圖；外部人工重設後自動解鎖")
 
-            # 12. 配對不到：沒有改動就不寫 /initialpose（以前每失敗一次都把推算位置寫回去）
+            # 6. cuVGL 誤配對（1.8 m 處但點雲不貼牆）→ wall_judge 拒收、還原、上鎖、附對照圖
+            await reset(fake, be)
+            fake.vgl_offsets, fake.vgl_count = [(1.8, -0.9, 18.0)], 0
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="the operator says the position is wrong")
+            finally:
+                await gb.stop()
+            assert not r.accepted and r.outcome == "needs_human_confirm", r
+            assert "does not fit walls strongly" in r.reason, r.reason
+            assert not be.localization_health()["ok"], be.localization_health()
+            assert r.overlay_paths and Path(r.overlay_paths[0]).exists(), r.overlay_paths
+            print("  ✅ 6. cuVGL 誤配對（1.8 m 牆面不貼）→ wall_judge 拒收、還原、鎖車、附對照圖")
+
+            # 7. cuVGL 配對不到 → 零轉彎、零移動、不寫 /initialpose
+            await reset(fake, be)
             fake.vgl_match_if = lambda f: False
             n0 = initialposes()
-            r = await run(Script(A("ask_human", reason="nothing to see")))
-            assert not r.accepted and initialposes() == n0, (initialposes() - n0)
-            print("  ✅ 配對不到、地圖位置沒變 → 不寫 /initialpose（不再把推算位置一直寫回去）")
+            r = await agentic_recover(be, svc, policy, None, log, problem="the operator says the position is wrong")
+            assert not r.accepted and r.outcome == "needs_human_confirm", r
+            assert fake.spins == [] and fake.shifts == [] and initialposes() == n0, (fake.spins, initialposes() - n0)
+            print("  ✅ 7. cuVGL 配對不到 → 零盲轉、零盲移、不寫 /initialpose")
+
+            # 8. Post-apply wall_match 驗收失敗 → 即使 guard=ok 仍鎖車並附 post-apply 疊圖
             await reset(fake, be)
+            fake.set_reported(TRUE_X + 1.5, TRUE_Y - 0.8, math.radians(TRUE_YAW + 15.0))
+            await asyncio.sleep(0.5)
+            fake.vgl_offsets, fake.vgl_count = [(0.0, 0.0, 0.0)], 0
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            orig_apply = svc.apply
 
-            # 13. 正前方太近（0.6 m，對著紙箱）→ 不觸發 cuVGL，告訴 agent 先轉向；轉了之後才試
-            fake.set_depth(lambda u, v: 600)
-            async def open_after_turn():
-                while not fake.spins:
-                    await asyncio.sleep(0.05)
-                fake.set_depth(lambda u, v: 3000)
-            opener = asyncio.create_task(open_after_turn())
-            n_vgl = fake.vgl_count
-            d = Script(A("turn_and_try", direction="left", angle_deg=90))
-            r = await run(d)
-            opener.cancel()
-            assert "too close" in d.seen[0].history[0].outcome, d.seen[0].history[0]
-            assert r.accepted and fake.spins == [90.0], (r, fake.spins)
-            print("  ✅ 正前方 0.6 m（紙箱）→ 不觸發 cuVGL、agent 看到「太近」→ 轉 90° 再試 → 成功")
-            fake.set_depth(lambda u, v: 2000)
+            async def apply_then_poison(pose):
+                await orig_apply(pose)
+                gb.pts_base = wrong_pts  # 模擬套用後環境幾何嚴重不貼
 
-            # 15. 假警報後：cuVGL 兩次都在目前位置附近，就算 cuVSLAM 沒確認，也直接判定定位正常、不寫位置
-            await reset(fake, be)
-            fake.vgl_offsets, fake.vgl_count = [(0.05, 0.0, 0.0)], 0
-            fake.vgl_slam_log = False
-            n0 = initialposes()
-            r = await run(Script())
-            fake.vgl_slam_log = True
-            assert r.accepted and "confirms the current pose" in r.reason and initialposes() == n0, (r.reason, initialposes() - n0)
-            print("  ✅ cuVGL 確認目前位置（cuVSLAM 沒確認也一樣）→ 判定正常、不寫 /initialpose")
+            svc.apply = apply_then_poison
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="the operator says the position is wrong")
+            finally:
+                svc.apply = orig_apply
+                await gb.stop()
+            assert not r.accepted and r.outcome == "needs_human_confirm", r
+            assert "post-apply wall_match failed" in r.reason, r.reason
+            assert not be.localization_health()["ok"], be.localization_health()
+            assert len(r.overlay_paths) >= 2, r.overlay_paths
+            print("  ✅ 8. post-apply wall_match 失敗 → 絕不洗白綠燈、立即上鎖並附驗收疊圖")
 
-            # 14. 每次修復都寫一行紀錄（每一步、每道檢查、每次寫入位置和原因）
-            import json
-            from pathlib import Path
+            # 9. 修復紀錄 runs/recovery/<日期>.jsonl 完整落盤
             rec = json.loads(sorted(Path("runs/test_recovery").glob("*.jsonl"))[-1].read_text().splitlines()[-1])
             kinds = {e["event"] for e in rec["events"]}
-            assert rec["accepted"] and {"view_check", "try", "confirmed_current"} <= kinds, (rec["accepted"], kinds)
-            print("  ✅ 修復紀錄 runs/recovery/*.jsonl：每一步、每道檢查、每次寫入位置和原因")
+            assert {"pre_wall_match", "vgl_candidate", "wall_judge", "apply", "post_wall_match"} <= kinds, kinds
+            print("  ✅ 9. 修復紀錄 runs/recovery/*.jsonl 完整紀錄每一步狀態與幾何分數")
+
         print("全部通過")
     finally:
         task.cancel()
         server.close()
+        await server.wait_closed()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

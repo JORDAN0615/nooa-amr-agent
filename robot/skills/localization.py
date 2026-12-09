@@ -46,15 +46,15 @@ class Localization(RobotSkill):
 
     @tool(moving=True)
     async def relocalize(self) -> str:
-        """Fix the robot's localization (the robot may turn in place or move up to 0.5 m to get a better
-        camera view; safety checks decide whether a new pose is accepted). Use when the operator asks to
-        re-localize / says the robot is lost or its position is wrong, or when robot.localization_ok is false
-        and the request needs look_for. If it fails, do not call it again for this request; ask the
-        operator."""
+        """Fix the robot's localization while keeping the robot stationary (runs wall_match pre-check,
+        single-shot cuVGL, head-to-head wall-alignment judge, and post-apply wall verification; never turns
+        or shifts blindly). Use when the operator asks to re-localize / says the robot is lost or its
+        position is wrong, or when robot.localization_ok is false and the request needs look_for. If it
+        fails, do not call it again for this request; ask the operator."""
         h = self.be.localization_health()
         if self.ctx.dry_run:
-            return (f"[dry-run] would re-localize (localization now: {h.get('why')}); "
-                    "the robot may turn in place or move up to 0.5 m")
+            return (f"[dry-run] would re-localize stationary via wall_match + cuVGL "
+                    f"(localization now: {h.get('why')})")
         problem = (h.get("why", "") if not h.get("ok") or h.get("wheel_only")
                    else "the operator says the position is wrong")
         r = await self.ctx.recover(problem)
