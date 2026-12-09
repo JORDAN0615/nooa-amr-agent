@@ -309,17 +309,46 @@ class WallMatcher:
             )
             drift_m = round(math.hypot(best.x - rep.x, best.y - rep.y), 2)
             drift_deg = round(abs(_wrap_deg(best.yaw_deg - rep.yaw_deg)), 1)
-            if (
-                rep.hit_20cm >= float(c.get("ok_hit20", 0.55))
-                and rep.mean_dist_m <= float(c.get("ok_mean_dist_m", 0.22))
-                and drift_m <= float(c.get("ok_drift_m", 0.40))
-                and drift_deg <= float(c.get("ok_drift_deg", 8.0))
+            hit20_gain = best.hit_20cm - rep.hit_20cm
+
+            strong_hit20 = float(c.get("strong_hit20", 0.65))
+            strong_mean_dist = float(c.get("strong_mean_dist_m", 0.15))
+            ok_hit20 = float(c.get("ok_hit20", 0.55))
+            ok_mean_dist = float(c.get("ok_mean_dist_m", 0.22))
+            ok_drift_m = float(c.get("ok_drift_m", 0.40))
+            ok_drift_deg = float(c.get("ok_drift_deg", 8.0))
+            movable_min_hit20 = float(c.get("movable_min_hit20", 0.30))
+            movable_max_mean_dist = float(c.get("movable_max_mean_dist_m", 0.38))
+            movable_max_gain = float(c.get("movable_max_gain", 0.10))
+            min_misaligned_gain = float(c.get("min_misaligned_gain", 0.15))
+
+            if rep.hit_20cm >= strong_hit20 and rep.mean_dist_m <= strong_mean_dist:
+                # 已貼牆保底：當下回報位姿本身高度貼合牆面時，不被平行牆面的局部高分誤拉成 misaligned
+                verdict = "aligned"
+            elif (
+                rep.hit_20cm >= ok_hit20
+                and rep.mean_dist_m <= ok_mean_dist
+                and drift_m <= ok_drift_m
+                and drift_deg <= ok_drift_deg
             ):
+                verdict = "aligned"
+            elif (
+                rep.hit_20cm >= movable_min_hit20
+                and rep.mean_dist_m <= movable_max_mean_dist
+                and drift_m <= ok_drift_m
+                and drift_deg <= ok_drift_deg
+                and hit20_gain < movable_max_gain
+            ):
+                # 可移動桌椅區：絕對 hit20 受椅位變動拉低，但偏移極小且局部搜尋無顯著提升
                 verdict = "aligned"
             elif (
                 rep.hit_20cm >= float(c.get("warn_hit20", 0.42))
                 and drift_m <= float(c.get("warn_drift_m", 0.80))
                 and drift_deg <= float(c.get("warn_drift_deg", 15.0))
+            ) or (
+                rep.hit_20cm >= movable_min_hit20
+                and rep.mean_dist_m <= movable_max_mean_dist
+                and hit20_gain < min_misaligned_gain
             ):
                 verdict = "mild_drift"
             else:
@@ -329,7 +358,7 @@ class WallMatcher:
                 f"hit<=20cm={rep.hit_20cm*100:.1f}%, hit<=35cm={rep.hit_35cm*100:.1f}%, "
                 f"mean_dist={rep.mean_dist_m:.2f}m ({rep.n_pts} pts); "
                 f"best local match ({best.x:.2f}, {best.y:.2f}, {best.yaw_deg:.1f}°) "
-                f"hit<=20cm={best.hit_20cm*100:.1f}% (est drift {drift_m:.2f}m / {drift_deg:.1f}°)"
+                f"hit<=20cm={best.hit_20cm*100:.1f}% (gain {hit20_gain*100:+.1f}%, est drift {drift_m:.2f}m / {drift_deg:.1f}°)"
             )
 
         saved = None
@@ -347,6 +376,31 @@ class WallMatcher:
             overlay_path=saved,
         )
 
+    def compare_poses(
+        self,
+        cur: tuple[float, float, float],
+        cand: tuple[float, float, float],
+        pts_base: np.ndarray,
+        *,
+        overlay_path: Path | None = None,
+        cur_label: str = "Current",
+        cand_label: str = "cuVGL",
+    ) -> tuple[WallScore, WallScore, str | None]:
+        """用同一幀局部 nvblox 點雲直接對兩個明確候選位姿評分（不做無約束搜尋），並可輸出並排對照疊圖。"""
+        cur_score = self.score(cur[0], cur[1], cur[2], pts_base, check_distinct=False)
+        cand_score = self.score(cand[0], cand[1], cand[2], pts_base, check_distinct=False)
+        saved = None
+        if overlay_path is not None and pts_base.shape[0] > 0:
+            dist_m = round(math.hypot(cand_score.x - cur_score.x, cand_score.y - cur_score.y), 2)
+            dyaw = round(abs(_wrap_deg(cand_score.yaw_deg - cur_score.yaw_deg)), 1)
+            self.render_overlay(
+                cur_score, cand_score, pts_base, overlay_path,
+                drift_m=dist_m, drift_deg=dyaw,
+                left_label=cur_label, right_label=cand_label,
+            )
+            saved = str(overlay_path)
+        return cur_score, cand_score, saved
+
     def render_overlay(
         self,
         reported: WallScore,
@@ -357,6 +411,8 @@ class WallMatcher:
         drift_m: float = 0.0,
         drift_deg: float = 0.0,
         half_m: float = 7.5,
+        left_label: str = "Reported",
+        right_label: str = "Best local",
     ) -> Path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         cx = (reported.x + best.x) * 0.5
@@ -394,11 +450,11 @@ class WallMatcher:
 
         left = panel(
             reported, (230, 50, 50),
-            f"Reported ({reported.x:.2f},{reported.y:.2f},{reported.yaw_deg:.1f}d) hit20={reported.hit_20cm*100:.0f}%",
+            f"{left_label} ({reported.x:.2f},{reported.y:.2f},{reported.yaw_deg:.1f}d) hit20={reported.hit_20cm*100:.0f}%",
         )
         right = panel(
             best, (0, 200, 80),
-            f"Best local ({best.x:.2f},{best.y:.2f},{best.yaw_deg:.1f}d) hit20={best.hit_20cm*100:.0f}% (err {drift_m:.2f}m/{drift_deg:.1f}d)",
+            f"{right_label} ({best.x:.2f},{best.y:.2f},{best.yaw_deg:.1f}d) hit20={best.hit_20cm*100:.0f}% (diff {drift_m:.2f}m/{drift_deg:.1f}d)",
         )
         canvas = Image.new("RGB", (1050, 520), (40, 40, 40))
         canvas.paste(left, (0, 0))

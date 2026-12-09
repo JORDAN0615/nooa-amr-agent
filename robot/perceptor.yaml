@@ -203,13 +203,20 @@ relocalization:
     max_range_m: 7.0           # 只用車子周圍 7 m 內局部點（減少遠處舊殘影）
     min_points: 150            # 有效點數少於此值判定 inconclusive
     trunc_dist_m: 0.60         # 離牆距離截斷上限（公尺）
+    strong_hit20: 0.65         # 已貼牆保底：同時滿足此 hit20 與 strong_mean_dist_m 直接判 aligned（不被平行牆誤拉）
+    strong_mean_dist_m: 0.15
     ok_hit20: 0.55             # aligned：至少 55% 點落在參考牆 20 cm 內
     ok_mean_dist_m: 0.22
     ok_drift_m: 0.40
     ok_drift_deg: 8.0
+    movable_min_hit20: 0.30    # 可移動桌椅區容忍：偏移極小且局部搜尋 gain < movable_max_gain 不誤判 misaligned
+    movable_max_mean_dist_m: 0.38
+    movable_max_gain: 0.10
+    min_misaligned_gain: 0.15  # 局部搜尋需有此提升量才判定為明顯偏移（避免低差異誤報）
     warn_hit20: 0.42           # mild_drift 容忍門檻；低於則判 misaligned
     warn_drift_m: 0.80
     warn_drift_deg: 15.0
+    judge_min_gain: 0.15       # recovery 雙候選 PK 時，若 plausible 未過需靠牆面分數領先此幅度才勝出
     search_xy_m: 2.5           # 局部搜尋半徑（公尺，±2.5 m）
     search_yaw_deg: 30.0       # 局部搜尋角度（度，±30°）
     output_dir: runs/wall_checks

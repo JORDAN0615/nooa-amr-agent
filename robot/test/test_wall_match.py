@@ -126,6 +126,52 @@ def test_cafe_geometry() -> None:
     assert chk_rt.verdict == "aligned" and chk_rt.reported.hit_20cm >= 0.90, chk_rt
     print(f"  ✅ OccupancyGrid (odom) → base_link 還原與比對一致（{pts2.shape[0]} 點，hit20={chk_rt.reported.hit_20cm*100:.1f}%）")
 
+    # 5. 回歸：home 平行牆高貼合保底（2026-12-09 實車：rep 貼牆 89.4%/0.07m，即使局部搜尋滑去 1.06m 平行牆 97.1% 仍應判 aligned）
+    home_x, home_y, home_yaw = 7.53, -7.65, 81.8
+    home_pts = _sample_map_walls_in_base(matcher, home_x, home_y, home_yaw)
+    orig_search = matcher.local_search
+    try:
+        matcher.local_search = lambda *a, **kw: matcher.score(6.83, -8.45, 58.8, home_pts).model_copy(
+            update={"hit_20cm": 0.971, "mean_dist_m": 0.053}
+        )
+        chk_home = matcher.check_alignment(home_x, home_y, home_yaw, home_pts)
+        assert chk_home.verdict == "aligned" and chk_home.drift_m > 0.9, chk_home
+        print(f"  ✅ 回歸 home 已貼牆保底：rep hit20={chk_home.reported.hit_20cm*100:.1f}%/mean={chk_home.reported.mean_dist_m:.2f}m，即使 best 滑到 {chk_home.drift_m:.2f}m 仍判 aligned")
+    finally:
+        matcher.local_search = orig_search
+
+    # 6. 回歸：tables 可移動桌椅區（2026-12-09 實車：hit20 約 41.5%、偏移 0.11m/1.0°、gain < 10% → 走動椅區分支仍判 aligned）
+    rng = np.random.default_rng(7)
+    base_wall = _sample_map_walls_in_base(matcher, true_x, true_y, true_yaw)
+    keep_n = min(150, base_wall.shape[0])
+    wall_sub = base_wall[rng.choice(base_wall.shape[0], keep_n, replace=False)]
+    # 混入 200 個隨機散落在開闊地帶（離牆 > 0.35m）的動椅雜訊點，讓真實 hit20 落在 ~40–48%
+    cand_noise = rng.uniform(-5.5, 5.5, size=(1200, 2))
+    r_n = np.hypot(cand_noise[:, 0], cand_noise[:, 1])
+    cand_noise = cand_noise[(r_n >= 0.6) & (r_n <= 6.0)]
+    yr_r = math.radians(true_yaw)
+    mx = true_x + math.cos(yr_r) * cand_noise[:, 0] - math.sin(yr_r) * cand_noise[:, 1]
+    my = true_y + math.sin(yr_r) * cand_noise[:, 0] + math.cos(yr_r) * cand_noise[:, 1]
+    ix = np.floor((mx - matcher.ox) / matcher.res).astype(np.int32)
+    iy = (matcher.h - 1) - np.floor((my - matcher.oy) / matcher.res).astype(np.int32)
+    inb = (ix >= 0) & (ix < matcher.w) & (iy >= 0) & (iy < matcher.h)
+    far_pts = cand_noise[inb][matcher.dist_m[iy[inb], ix[inb]] >= 0.35][:210]
+    tables_pts = np.vstack([wall_sub, far_pts])
+    chk_tables = matcher.check_alignment(true_x, true_y, true_yaw, tables_pts)
+    assert 0.35 <= chk_tables.reported.hit_20cm <= 0.50, chk_tables
+    assert chk_tables.verdict == "aligned", chk_tables
+    print(f"  ✅ 回歸 tables 動椅區：hit20={chk_tables.reported.hit_20cm*100:.1f}%, drift={chk_tables.drift_m:.2f}m → 正確判 aligned")
+
+    # 7. compare_poses 雙候選同幀 PK 與對照疊圖
+    cur_s, cand_s, cmp_png = matcher.compare_poses(
+        (true_x + 1.6, true_y - 0.9, true_yaw + 18.0),
+        (true_x, true_y, true_yaw),
+        pts,
+        overlay_path=OUT_DIR / "compare.png",
+    )
+    assert cand_s.hit_20cm > cur_s.hit_20cm + 0.40 and cmp_png and Path(cmp_png).exists(), (cur_s, cand_s, cmp_png)
+    print(f"  ✅ compare_poses 同幀 PK 通過：Current={cur_s.hit_20cm*100:.1f}% vs cuVGL={cand_s.hit_20cm*100:.1f}%，已產出對照圖")
+
 
 async def test_readonly_skill_e2e() -> None:
     matcher = WallMatcher(MAP_YAML)
