@@ -4,6 +4,7 @@
 #   car/start_all.sh            # 啟動全部 + 檢查（車子不會動）
 #   car/start_all.sh --check    # 只檢查（唯讀，不啟動也不重開任何東西）
 #   car/start_all.sh --ui       # 啟動全部 + 檢查 + 在 Mac 開網頁 UI（會動車模式，http://127.0.0.1:8765）
+#   car/start_all.sh --ui-mic   # 啟動全部 + 檢查 + 在 MIC-732 本機開網頁 UI（直連 127.0.0.1:9090，http://<車>:8766）
 #   car/start_all.sh --follow   # 另外開 YOLO＋跟隨節點（nooa-follow）；預設不開（2026-12-08 Jordan：省車上 CPU）
 #
 # 啟動順序（每一步已經在跑就跳過）：
@@ -26,13 +27,15 @@ ISAAC=isaac_ros_dev-aarch64-saetest3-container
 WS=/workspaces/isaac_ros-dev
 MODE="start"
 UI=0
+UI_MIC=0
 FOLLOW=0
 for a in "$@"; do
   case "$a" in
     --check) MODE="check" ;;
     --ui) UI=1 ;;
+    --ui-mic) UI_MIC=1 ;;
     --follow) FOLLOW=1 ;;
-    *) echo "usage: $0 [--check] [--ui] [--follow]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--check] [--ui] [--ui-mic] [--follow]" >&2; exit 2 ;;
   esac
 done
 
@@ -83,9 +86,14 @@ if [[ $MODE == start ]]; then
     fi
   fi
 
-  say "3. rosbridge"
-  if r "pgrep -f '[r]osbridge_server/rosbridge_websocket' >/dev/null"; then
-    ok "已經在跑"
+  say "3. rosbridge（含自動重啟 watchdog）"
+  if r "pgrep -f '[r]un_rosbridge_watchdog.sh' >/dev/null"; then
+    ok "watchdog 已在跑"
+  elif r "test -x ~/nooa_follow/run_rosbridge_watchdog.sh"; then
+    r "nohup bash ~/nooa_follow/run_rosbridge_watchdog.sh </dev/null >> /tmp/rosbridge_watchdog.log 2>&1 &"
+    sleep 6; ok "watchdog 已啟動（/tmp/rosbridge_watchdog.log）"
+  elif r "pgrep -f '[r]osbridge_server/rosbridge_websocket' >/dev/null"; then
+    ok "已經在跑（未裝 watchdog）"
   else
     r "docker exec -d -u admin -e ROS_DOMAIN_ID=99 -e FASTRTPS_DEFAULT_PROFILES_FILE=/usr/local/share/middleware_profiles/rtps_udp_profile.xml $ISAAC bash -c 'source /opt/ros/humble/setup.bash && ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090 > /tmp/rosbridge.log 2>&1'"
     sleep 6; ok "已啟動"
@@ -177,6 +185,12 @@ load=$(r "uptime | sed 's/.*load average: //'"); echo "    車上 load average�
 echo "    ⚠ 底盤能不能真的動，這裡驗不出來（要送速度指令）：急停、馬達電源、手動／自動模式請在現場確認"
 
 if [[ $FAILED == 0 ]]; then printf '\n\033[32m全部正常\033[0m\n'; else printf '\n\033[31m%d 項有問題（看上面 ✗）\033[0m\n' "$FAILED"; fi
+
+if [[ $UI_MIC == 1 ]]; then
+  say "網頁 UI（MIC-732 本機，:8766）"
+  r "pkill -f '[r]un_nooa_agent_mic.sh' 2>/dev/null || true; pkill -f '[f]rontend.server.*8766' 2>/dev/null || true; sleep 2; nohup bash ~/nooa-lab/car/run_nooa_agent_mic.sh </dev/null >> /tmp/nooa_ui_mic.log 2>&1 &"
+  sleep 6; echo "  已啟動：http://${HOST#*@}:8766（車上 log：/tmp/nooa_ui_mic.log）"
+fi
 
 if [[ $UI == 1 ]]; then
   say "網頁 UI"
