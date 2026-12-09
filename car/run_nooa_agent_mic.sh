@@ -9,6 +9,7 @@
 set -uo pipefail
 
 export PATH="$HOME/.local/bin:$PATH"
+export NOOA_DETECTOR_URL="${NOOA_DETECTOR_URL:-http://127.0.0.1:8095}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST="${NOOA_UI_HOST:-0.0.0.0}"
 PORT="${NOOA_UI_PORT:-8766}"

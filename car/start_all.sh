@@ -128,7 +128,7 @@ if [[ $MODE == start ]]; then
     else r "~/nooa_follow/start_yolo.sh zed" | sed 's/^/    /'; fi
     F='source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /work'
     if r "docker exec nooa-follow pgrep -f '[p]erson_follower_node.py' >/dev/null"; then ok "person_follower 已經在跑"
-    else r "docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c '$F && python3 person_follower_node.py > /tmp/follower.log 2>&1'"; ok "person_follower 已啟動"; fi
+    else r "docker exec -d -u 1000:1001 -e HOME=/tmp nooa-follow bash -c '$F && nice -n 10 python3 person_follower_node.py > /tmp/follower.log 2>&1'"; ok "person_follower 已啟動（按需休眠、nice 10）"; fi
     echo "    等 30 秒讓 YOLO、DINO 載入模型…"; sleep 30
   else
     say "6. YOLO、跟隨節點：不開（要的話加 --follow）"

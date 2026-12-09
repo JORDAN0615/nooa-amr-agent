@@ -314,9 +314,10 @@ def load_capture(meta_path: str | Path) -> dict:
 
 
 def make_locator(cfg: dict, llm):
-    """設定檔有開偵測服務就用它，否則只用 VLM。"""
+    """設定檔有開偵測服務就用它，否則只用 VLM（NOOA_DETECTOR_URL 環境變數可覆寫，例如 MIC 本機用 127.0.0.1:8095）。"""
     dc = {**DEFAULTS["detector"], **cfg.get("object_nav", {}).get("detector", {})}
-    return DetectorLocator(dc["url"], llm) if dc["enabled"] and dc["url"] else LlmLocator(llm)
+    url = os.environ.get("NOOA_DETECTOR_URL") or dc["url"]
+    return DetectorLocator(url, llm) if dc["enabled"] and url else LlmLocator(llm)
 
 
 # ── System 1：幾何 ──────────────────────────────────────────────

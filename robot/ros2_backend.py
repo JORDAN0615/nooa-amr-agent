@@ -1421,31 +1421,74 @@ class Ros2Backend:
         await self.ros.subscribe(f["people_topic"], "std_msgs/msg/String")
         return f
 
-    async def people(self, timeout: float = 2.0) -> dict:
+    async def _wake_follower(self, ttl_s: float = 25.0) -> None:
+        """喚醒車上 lazy_sensing 模式的 person_follower + yolo_ros（舊版／假車收到 wake 會直接忽略）。"""
+        f = self.cfg["follow"]
+        try:
+            await self.ros.publish(f["cmd_topic"], "std_msgs/msg/String",
+                                   {"data": json.dumps({"cmd": "wake", "ttl_s": ttl_s})})
+        except Exception:
+            pass
+
+    async def people(self, timeout: float = 3.5) -> dict:
         """車上看到的人：{"robot": {...}, "people": [{"id", "x", "y", "dist_m", "bearing_deg", "seen_s_ago"}]}。"""
         f = await self._follow_topics()
+        await self._wake_follower()
+        deadline = time.monotonic() + timeout
         msg = self.ros.latest(f["people_topic"], max_age_s=1.5)
-        if msg is None:
-            try:
-                msg = await self.ros.wait_message(f["people_topic"], timeout)
-            except asyncio.TimeoutError:
-                raise RobotError(f"No {f['people_topic']} message in {timeout:.0f} s: the person tracker on the "
-                                 "robot (person_follower + yolo_ros) is not running. Ask a person to start it.")
-        return json.loads(msg["data"])
+        while True:
+            if msg is None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise RobotError(f"No {f['people_topic']} message in {timeout:.0f} s: the person tracker on the "
+                                     "robot (person_follower + yolo_ros) is not running. Ask a person to start it.")
+                try:
+                    msg = await self.ros.wait_message(f["people_topic"], rem)
+                except asyncio.TimeoutError:
+                    raise RobotError(f"No {f['people_topic']} message in {timeout:.0f} s: the person tracker on the "
+                                     "robot (person_follower + yolo_ros) is not running. Ask a person to start it.")
+            data = json.loads(msg["data"])
+            # 若車上 person_follower 剛從休眠被喚醒，等 0.8 s 讓 YOLO 跑出第一批偵測再回傳
+            if "sensing" in data and (not data["sensing"] or float(data.get("sensing_age_s", 0.0)) < 0.8):
+                if time.monotonic() < deadline:
+                    msg = None
+                    continue
+            return data
 
     async def yolo_boxes(self, timeout: float = 5.0) -> dict:
         """車上 YOLO 最新一張的 2D 框：{"stamp", "width", "height", "boxes": [{"id", "label", "score", "x1".."y2", "dist_m"}]}。"""
         f = self.cfg["follow"]
         topic = f.get("boxes_topic", "/follow_person/boxes")
         await self.ros.subscribe(topic, "std_msgs/msg/String")
-        msg = self.ros.latest(topic, max_age_s=1.0)
-        if msg is None:
+        t_wake = time.monotonic()
+        # 判斷車上目前是不是剛從休眠醒來：若是就等喚醒後的新框，不拿休眠前的舊空框
+        pmsg = self.ros.latest(f["people_topic"], max_age_s=3.0)
+        was_sleeping = False
+        if pmsg is not None:
             try:
-                msg = await self.ros.wait_message(topic, timeout)
-            except asyncio.TimeoutError:
-                raise RobotError(f"No {topic} message in {timeout:.0f} s: person_follower on the robot is not "
-                                 "publishing YOLO boxes (old version or not running), or the link to the robot "
-                                 "is congested. Ask a person to check.")
+                was_sleeping = json.loads(pmsg["data"]).get("sensing") is False
+            except Exception:
+                pass
+        await self._wake_follower()
+        msg = None if was_sleeping else self.ros.latest(topic, max_age_s=1.0)
+        if msg is None:
+            deadline = t_wake + timeout
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise RobotError(f"No {topic} message in {timeout:.0f} s: person_follower on the robot is not "
+                                     "publishing YOLO boxes (old version or not running), or the link to the robot "
+                                     "is congested. Ask a person to check.")
+                try:
+                    msg = await self.ros.wait_message(topic, rem)
+                except asyncio.TimeoutError:
+                    raise RobotError(f"No {topic} message in {timeout:.0f} s: person_follower on the robot is not "
+                                     "publishing YOLO boxes (old version or not running), or the link to the robot "
+                                     "is congested. Ask a person to check.")
+                # 若剛喚醒且收到的是休眠清空的空框，多等 0.8 s 看有沒有第一張真框進來
+                if was_sleeping and not json.loads(msg["data"]).get("boxes") and time.monotonic() - t_wake < 1.2:
+                    continue
+                break
         return json.loads(msg["data"])
 
     async def follow_person(self, person_id: int, max_s: float | None = None, standoff_m: float | None = None,

@@ -49,7 +49,7 @@ from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.time import Time
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from tf2_ros import Buffer, TransformException, TransformListener
 from yolo_msgs.msg import DetectionArray
 
@@ -92,31 +92,43 @@ class PersonFollower(Node):
         self.tf = Buffer(cache_time=Duration(seconds=10))
         TransformListener(self.tf, self)
         self.depth_source = p("depth_source", "zed").value
+        # 2026-12-09：按需喚醒（lazy_sensing=True 時平時不訂 1920x1200 深度與 YOLO，0% CPU；收到 wake/follow 才訂）
+        self.lazy_sensing = bool(p("lazy_sensing", True).value)
+        self.idle_sleep_s = float(p("idle_sleep_s", 20.0).value)
+        self._sensing = False
+        self._sensing_since = 0.0
+        self._wake_until = 0.0
+        self._depth_sub = None
+        self._depth_info_sub = None
+        self._tracking_sub = None
+        self._det3d_sub = None
+        self.zed_ns = p("zed_ns", "/zed_48131268/zed_node").value
+        self.tracking_topic = p("tracking_topic", "/yolo/tracking").value
+        self.detections_topic = p("detections_topic", "/yolo/detections_3d").value
         if self.depth_source == "zed":
-            zed = p("zed_ns", "/zed_48131268/zed_node").value
             self.depth_msgs: list = []                               # 最近幾張深度（對時間戳用）
             self.depth_k = None
             self._cam_tf = {}
-            self.create_subscription(Image, zed + "/depth/depth_registered", self.on_depth, qos_profile_sensor_data)
-            self.create_subscription(CameraInfo, zed + "/depth/depth_registered/camera_info", self.on_depth_info,
-                                     qos_profile_sensor_data)
-            self.create_subscription(DetectionArray, p("tracking_topic", "/yolo/tracking").value,
-                                     self.on_tracking, 10)
-        else:
-            self.create_subscription(DetectionArray, p("detections_topic", "/yolo/detections_3d").value,
-                                     self.on_detections, 10)
+            self._depth_info_sub = self.create_subscription(
+                CameraInfo, self.zed_ns + "/depth/depth_registered/camera_info", self.on_depth_info,
+                qos_profile_sensor_data)
         self.create_subscription(String, p("health_topic", "/planar_map_odom/status").value, self.on_health, 10)
         self.create_subscription(String, "/follow_person/cmd", self.on_cmd, 10)
         self.pub_people = self.create_publisher(String, "/follow_person/people", 10)
         self.pub_boxes = self.create_publisher(String, "/follow_person/boxes", 10)
+        self.pub_yolo_active = self.create_publisher(Bool, "/follow_person/yolo_active", 10)
         self.image_size = tuple(p("image_size", [1920, 1200]).value)   # 彩色影像大小（框的像素座標）
         self.pub_status = self.create_publisher(String, "/follow_person/status", 10)
         self.pub_goal = self.create_publisher(PoseStamped, p("goal_update_topic", "/goal_update").value, 10)
         self.pub_speed = self.create_publisher(SpeedLimit, p("speed_limit_topic", "/speed_limit").value, 10)
         self.nav = ActionClient(self, NavigateToPose, p("navigate_action", "navigate_to_pose").value)
-        # 跟隨時調高 Nav2 的速度上限，結束時還原（一般導航維持原本的 0.35 m/s；2026-12-01 Jordan 同意）。
-        # 不改設定檔：MPPI 的 vx_max、velocity_smoother 的 max_velocity 都能在執行中改。0 = 不調。
-        self.follow_max_speed = p("follow_max_speed", 0.7).value
+        # 跟隨時調高 Nav2 的速度上限，結束時還原（2026-12-09：三相機模式下先保守 0.5 m/s，避免移動過快 cuVSLAM 掉幀）
+        self.follow_max_speed = p("follow_max_speed", 0.5).value
+        if not self.lazy_sensing:
+            self._set_sensing(True)
+        else:
+            self.pub_yolo_active.publish(Bool(data=False))
+            self.get_logger().info(f"person_follower: lazy_sensing=True (idle sleep {self.idle_sleep_s:.0f}s); waiting for wake/follow")
         self._speed_saved = None
         self.cli_ctrl_set = self.create_client(SetParameters, "/controller_server/set_parameters")
         self.cli_ctrl_get = self.create_client(GetParameters, "/controller_server/get_parameters")
@@ -179,6 +191,47 @@ class PersonFollower(Node):
 
     def on_depth_info(self, msg: CameraInfo):
         self.depth_k = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
+        if self._depth_info_sub is not None:
+            self.destroy_subscription(self._depth_info_sub)
+            self._depth_info_sub = None
+
+    def _set_sensing(self, active: bool) -> None:
+        if active == self._sensing:
+            self.pub_yolo_active.publish(Bool(data=active))
+            return
+        self._sensing = active
+        if active:
+            self._sensing_since = time.monotonic()
+            if self.depth_source == "zed":
+                if self._depth_sub is None:
+                    self._depth_sub = self.create_subscription(
+                        Image, self.zed_ns + "/depth/depth_registered", self.on_depth, qos_profile_sensor_data)
+                if self._tracking_sub is None:
+                    self._tracking_sub = self.create_subscription(
+                        DetectionArray, self.tracking_topic, self.on_tracking, 10)
+            else:
+                if self._det3d_sub is None:
+                    self._det3d_sub = self.create_subscription(
+                        DetectionArray, self.detections_topic, self.on_detections, 10)
+            self.pub_yolo_active.publish(Bool(data=True))
+            self.get_logger().info("person_follower: sensing ACTIVE (subscribed depth + YOLO)")
+        else:
+            if self._depth_sub is not None:
+                self.destroy_subscription(self._depth_sub)
+                self._depth_sub = None
+            if self._tracking_sub is not None:
+                self.destroy_subscription(self._tracking_sub)
+                self._tracking_sub = None
+            if self._det3d_sub is not None:
+                self.destroy_subscription(self._det3d_sub)
+                self._det3d_sub = None
+            if hasattr(self, "depth_msgs"):
+                self.depth_msgs.clear()
+            self.people.clear()
+            self.pub_yolo_active.publish(Bool(data=False))
+            self.pub_boxes.publish(String(data=json.dumps({
+                "stamp": self.now(), "width": self.image_size[0], "height": self.image_size[1], "boxes": []})))
+            self.get_logger().info("person_follower: sensing IDLE (unsubscribed depth + YOLO)")
 
     def _depth_for(self, stamp_ns: int):
         if not self.depth_msgs:
@@ -279,11 +332,24 @@ class PersonFollower(Node):
         except json.JSONDecodeError:
             return
         now = self.now()
+        if c.get("cmd") == "wake":
+            ttl = float(c.get("ttl_s", self.idle_sleep_s))
+            self._wake_until = max(self._wake_until, time.monotonic() + max(5.0, min(ttl, 300.0)))
+            self._set_sensing(True)
+            return
+        if c.get("cmd") == "sleep":
+            if not self.ctrl.active and self.lazy_sensing:
+                self._wake_until = 0.0
+                self._set_sensing(False)
+            return
         if c.get("cmd") == "keepalive":
+            self._wake_until = max(self._wake_until, time.monotonic() + self.idle_sleep_s)
             self.ctrl.keepalive(now, c.get("req"))
         elif c.get("cmd") == "stop":
             self.finish(self.ctrl.stop())
         elif c.get("cmd") == "follow":
+            self._wake_until = max(self._wake_until, time.monotonic() + self.idle_sleep_s)
+            self._set_sensing(True)
             if self.ctrl.active:
                 self.finish(self.ctrl.stop("replaced by a new follow command"))
             robot = self.robot_pose()
@@ -303,6 +369,8 @@ class PersonFollower(Node):
     # ── 每 0.1 s ────────────────────────────────────────────────
     def tick(self):
         if not self.ctrl.active:
+            if self.lazy_sensing and self._sensing and time.monotonic() > self._wake_until:
+                self._set_sensing(False)
             return
         robot = self.robot_pose()
         if robot is None:
@@ -438,10 +506,13 @@ class PersonFollower(Node):
     def report(self):
         now = self.now()
         self._last_state = self.ctrl.state
+        self.pub_yolo_active.publish(Bool(data=self._sensing))
         self.pub_status.publish(String(data=json.dumps(self.ctrl.status(now))))
         robot = self.robot_pose()
         if robot is not None:
             rep = people_report(now, robot, self.people, self.ctrl.cfg["lost_timeout_s"])
+            rep["sensing"] = self._sensing
+            rep["sensing_age_s"] = round(time.monotonic() - self._sensing_since, 2) if self._sensing else 0.0
             self.pub_people.publish(String(data=json.dumps(rep)))
 
 

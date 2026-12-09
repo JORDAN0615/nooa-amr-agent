@@ -31,6 +31,7 @@ DEBUG=False
 [[ "${2:-}" == "--debug" ]] && DEBUG=True
 TRACKER="${TRACKER:-bytetrack.yaml}"
 YOLO_MAX_RATE_HZ="${YOLO_MAX_RATE_HZ:-6}"
+YOLO_LAZY_SUB="${YOLO_LAZY_SUB:-1}"
 YOLO_MODEL="${YOLO_MODEL:-/work/yolo26s.engine}"
 # 2026-12-07 用 21 張車上真照片比：26s 大多更準、信心更高，但有一張正面站著的人只給 0.30（v8n 0.85）。先維持 0.35。
 YOLO_THRESHOLD="${YOLO_THRESHOLD:-0.35}"
@@ -73,9 +74,9 @@ if docker exec "$CONTAINER" pgrep -f install/yolo_ros/lib >/dev/null; then
   echo "yolo_ros is already running in $CONTAINER (run: $0 stop)" >&2; exit 1
 fi
 docker exec -d -u 1000:1001 -e HOME=/tmp -e YOLO_CONFIG_DIR=/tmp/yolo_cfg -e YOLO_AUTOINSTALL=False \
-  -e YOLO_MAX_RATE_HZ="$YOLO_MAX_RATE_HZ" "$CONTAINER" \
+  -e YOLO_MAX_RATE_HZ="$YOLO_MAX_RATE_HZ" -e YOLO_LAZY_SUB="$YOLO_LAZY_SUB" "$CONTAINER" \
   bash -c "source /opt/ros/humble/setup.bash && source /work/ws/install/setup.bash && cd /tmp && \
-    ros2 launch yolo_bringup yolo.launch.py model:=$YOLO_MODEL tracker:=$TRACKER device:=cuda:0 \
+    nice -n 10 ros2 launch yolo_bringup yolo.launch.py model:=$YOLO_MODEL tracker:=$TRACKER device:=cuda:0 \
       half:=True imgsz_height:=640 imgsz_width:=640 threshold:=$YOLO_THRESHOLD image_reliability:=1 \
       use_debug:=$DEBUG $ARGS > /tmp/yolo.log 2>&1"
-echo "started yolo_ros ($MODE, model=$(basename "$YOLO_MODEL"), threshold=$YOLO_THRESHOLD, tracker=$TRACKER, max ${YOLO_MAX_RATE_HZ} Hz, debug=$DEBUG); log: docker exec $CONTAINER tail -f /tmp/yolo.log"
+echo "started yolo_ros ($MODE, model=$(basename "$YOLO_MODEL"), threshold=$YOLO_THRESHOLD, tracker=$TRACKER, max ${YOLO_MAX_RATE_HZ} Hz, lazy=${YOLO_LAZY_SUB}, debug=$DEBUG); log: docker exec $CONTAINER tail -f /tmp/yolo.log"
