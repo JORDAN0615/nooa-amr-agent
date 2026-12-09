@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -139,6 +140,8 @@ class RecoverySession:
         self.n_try = 0
         self.applied: Pose | None = None
         self.conflict: dict | None = None            # cuVGL 很一致、卻跟推算位置差很多（交給人選）
+        self._did_undo = False                       # 拒絕嘗試後曾用 /initialpose 退回 before（會把 guard 洗成 ok）
+        self._undo_min_est = 0                       # 退回後應至少看到的 pose_estimates 數值
         self.journal: list[dict] = []                # 寫進 runs/recovery/*.jsonl
 
     def _note(self, **kw) -> None:
@@ -248,7 +251,15 @@ class RecoverySession:
         now = self.svc.current_pose()
         if before and now and (now.dist(before) > 0.10 or now.dyaw(before) > 3.0):
             try:
+                est_before = self.be.guard_pose_estimates() if hasattr(self.be, "guard_pose_estimates") else 0
                 await self._apply(before, f"undo: the map pose moved {now.dist(before):.2f} m during a rejected try")
+                self._did_undo = True
+                # 讓 /planar_map_odom/status（1 Hz）同步上新的 pose_estimates，避免鎖定門檻差 1 筆
+                if hasattr(self.be, "guard_pose_estimates"):
+                    deadline = time.monotonic() + 1.5
+                    while time.monotonic() < deadline and self.be.guard_pose_estimates() <= est_before:
+                        await asyncio.sleep(0.1)
+                    self._undo_min_est = max(self._undo_min_est, self.be.guard_pose_estimates(), est_before + 1)
             except RobotError as e:
                 summary += f"; could not undo the pose change: {e}"
         if self.svc.dropped_vgl:
@@ -327,6 +338,20 @@ class RecoverySession:
 
     # ── 結束 ──
     def result(self, accepted: bool, reason: str, steps: list[StepRecord]) -> RelocResult:
+        if accepted:
+            if hasattr(self.be, "clear_human_relocalize_lock"):
+                self.be.clear_human_relocalize_lock()
+        elif self.conflict or self._did_undo:
+            # 2026-12-09：衝突拒絕或 undo 寫回 /initialpose 後，guard 會被洗成 reason=ok；
+            # 必須鎖住導航直到操作員從外部確認重設位置（pose_estimates 再次增加），否則車會帶著數公尺誤差照開
+            if hasattr(self.be, "lock_needs_human_relocalize"):
+                lock_why = (
+                    f"cuVGL conflict ({self.conflict['dist_m']} m from dead-reckoned)"
+                    if self.conflict else "rejected recovery restored unverified pose"
+                )
+                self.be.lock_needs_human_relocalize(
+                    lock_why, min_pose_estimates=self._undo_min_est if self._did_undo else None
+                )
         if not accepted and self.conflict:
             c = self.conflict
             reason = (f"cuVGL consistently says {c['vgl']}, {c['dist_m']} m from the dead-reckoned "

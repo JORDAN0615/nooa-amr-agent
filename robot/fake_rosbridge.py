@@ -56,6 +56,7 @@ class FakePerceptor:
         self.map_to_odom = (1.0, 0.5, math.radians(30))   # 故意不是 0：只看 odom 會算錯位置
         self.tf_alive = True
         self.health = {"reason": "ok", "tilt": 0.4, "localized": "True"}   # /planar_map_odom/status
+        self.pose_estimates = 0             # 收到幾次 /initialpose（跟真車 planar_map_odom 同步）
         self.health_alive = True
         self.err = (0.0, 0.0, 0.0)          # 報出去的 map 位置 = err ∘ 真實位置（yaw 單位：弧度）
         self.v = 0.0                        # 目前線速度（/odom twist）
@@ -311,6 +312,7 @@ class FakePerceptor:
                 h = self.health
                 await self.broadcast("/planar_map_odom/status", {"data": (
                     f"source=wheel localized={h['localized']} publish_tf=True enforce=True "
+                    f"pose_estimates={self.pose_estimates} "
                     f"counts={{'published': 1, 'tilt': 7, 'jump': 3}} map_odom=(1.0, 0.5, 0.52) "
                     f"tilt={h['tilt']} reason={h['reason']}"
                     + "".join(f" {k}={v}" for k, v in h.items() if k not in ("reason", "tilt", "localized")))})
@@ -505,6 +507,7 @@ class FakePerceptor:
                     elif m["topic"] == "/visual_localization/trigger_localization":
                         self.trigger_vgl()
                     elif m["topic"] == "/initialpose":
+                        self.pose_estimates += 1
                         if self.cuvslam_busy:
                             self._cv_interrupted = True      # guard 會呼叫 set_slam_pose
                         pp = m["msg"]["pose"]["pose"]

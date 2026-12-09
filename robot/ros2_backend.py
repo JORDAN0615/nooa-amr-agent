@@ -399,6 +399,8 @@ class Ros2Backend:
         self._vgl_expected = False                  # LocalizationService 觸發時設成 True
         self._vgl_unexpected: tuple[float, dict] | None = None   # 不是我們要求的 cuVGL 結果
         self._vgl_unexpected_startup = False
+        # 重定位失敗／衝突交給人處理時鎖住導航（防止 undo 發 /initialpose 把紅燈洗白成綠燈 ok；2026-12-09）
+        self._needs_human_reloc: tuple[str, int] | None = None   # (原因, 鎖定時的 pose_estimates)
         self._wheel_only_logged = False        # 那時 guard 還沒定位（Perceptor 剛啟動的開機定位）
         self._loc_events: list[dict] = []           # cuVSLAM 定位事件：start / hint / end / ok / xy
         self._vgl_pose_times: deque = deque(maxlen=50)
@@ -538,6 +540,26 @@ class Ros2Backend:
 
     def clear_unexpected_vgl(self) -> None:
         self._vgl_unexpected = None
+
+    def guard_pose_estimates(self) -> int:
+        hc = self.health_cfg
+        msg = self.ros.latest(hc.get("topic", ""), max_age_s=60.0) if hc.get("topic") else None
+        if not msg:
+            return 0
+        try:
+            return int(parse_status(msg.get("data", "")).get("pose_estimates", 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def lock_needs_human_relocalize(self, reason: str, min_pose_estimates: int | None = None) -> None:
+        """重定位失敗／衝突交給人時鎖住導航，直到操作員從外部重設位置（pose_estimates 增加）才解鎖。"""
+        est = self.guard_pose_estimates()
+        if min_pose_estimates is not None:
+            est = max(est, int(min_pose_estimates))
+        self._needs_human_reloc = (reason, est)
+
+    def clear_human_relocalize_lock(self) -> None:
+        self._needs_human_reloc = None
 
     def _clear_startup_vgl(self, guard: dict) -> None:
         """guard 模式：Perceptor 每次啟動，cuVGL 都會自己發一次位置給 cuVSLAM（開機定位）。那時 guard 還沒定位，
@@ -827,6 +849,17 @@ class Ros2Backend:
                                 "(SLAM and wheels disagree)")
         self._clear_startup_vgl(f)
         problems += self._vgl_problems()
+        if self._needs_human_reloc is not None:
+            why_lock, locked_est = self._needs_human_reloc
+            try:
+                cur_est = int(f.get("pose_estimates", locked_est))
+            except (TypeError, ValueError):
+                cur_est = locked_est
+            if cur_est > locked_est:
+                self._needs_human_reloc = None
+                self.log.append(f"human relocalize lock cleared (pose_estimates {locked_est} -> {cur_est})")
+            else:
+                problems.append(f"waiting for human relocalization ({why_lock})")
         f["ok"] = not problems
         if problems:
             f["why"] = ", ".join(problems)

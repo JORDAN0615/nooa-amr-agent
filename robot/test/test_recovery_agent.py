@@ -55,6 +55,7 @@ async def reset(fake, be):
     fake.shifts.clear()
     be.reset_drift_history()
     be.clear_unexpected_vgl()
+    be.clear_human_relocalize_lock()
     await asyncio.sleep(1.5)
     assert be.localization_health()["ok"], be.localization_health()
 
@@ -216,7 +217,15 @@ async def main():
             assert any(k.startswith("vgl_t") for k in r.candidates) and "dead_reckoned" in r.candidates, r.candidates
             p = be._pose()
             assert math.hypot(p["x"] - before["x"], p["y"] - before["y"]) < 0.15, (p, before)
-            print("  ✅ cuVGL 一致但離推算位置 5 m → 停下交給人看圖選（兩個候選都給），不再試，地圖位置沒被改歪")
+            # 2026-12-09：衝突拒絕後（即使 undo 寫了 /initialpose 把 guard 洗成 ok），localization_health 仍必須鎖定不健康，
+            # 直到操作員從外部再發一次 /initialpose（pose_estimates 增加）才解鎖！
+            h_locked = be.localization_health()
+            assert not h_locked["ok"] and "waiting for human relocalization" in h_locked["why"], h_locked
+            await svc.apply(svc.current_pose())
+            await asyncio.sleep(1.2)
+            h_unlocked = be.localization_health()
+            assert h_unlocked["ok"], h_unlocked
+            print("  ✅ cuVGL 一致但離推算位置 5 m → 停下交給人看圖選、鎖住導航不讓 undo 洗白成綠燈；外部人工重設後自動解鎖")
             await reset(fake, be)
 
             # 12. 配對不到：沒有改動就不寫 /initialpose（以前每失敗一次都把推算位置寫回去）
