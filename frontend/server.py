@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import aiohttp
 import yaml
 from aiohttp import WSMsgType, web
 
@@ -333,41 +334,127 @@ class App:
             asyncio.ensure_future(_close(old))
         self.on_log(f"[ui] 連上 rosbridge，agent 就緒（dry-run={self.args.dry_run}）")
 
+    def _video_base_url(self, ros_url: str) -> str | None:
+        base = self.cfg.get("video_base_url")
+        if base:
+            return str(base).rstrip("/")
+        port = int(self.cfg.get("video_http_port") or 0)
+        if port <= 0:
+            return None
+        host = urlsplit(ros_url).hostname
+        return f"http://{host}:{port}" if host else None
+
+    async def _probe_video_http(self, base_url: str) -> bool:
+        try:
+            timeout = aiohttp.ClientTimeout(total=1.5)
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.get(f"{base_url}/health") as resp:
+                    return resp.status == 200
+        except Exception:
+            return False
+
+    async def _http_cam_stream(self, cam_id: str, stream_url: str) -> None:
+        """從車上 ui_video_node 的 HTTP MJPEG 串流收圖（drop-oldest、不經 rosbridge）。斷線自動重連。"""
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=3.0, sock_read=10.0)
+        while True:
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as sess:
+                    async with sess.get(stream_url) as resp:
+                        if resp.status != 200:
+                            await asyncio.sleep(2.0)
+                            continue
+                        reader = resp.content
+                        while True:
+                            clen = None
+                            while True:
+                                line = await reader.readline()
+                                if not line:
+                                    raise EOFError("stream closed")
+                                s = line.strip()
+                                if not s:
+                                    if clen is not None:
+                                        break
+                                    continue
+                                if s.lower().startswith(b"content-length:"):
+                                    try:
+                                        clen = int(s.split(b":", 1)[1].strip())
+                                    except ValueError:
+                                        clen = None
+                            if clen is None or clen <= 0 or clen > 4 * 1024 * 1024:
+                                raise ValueError(f"bad frame length {clen}")
+                            jpg = await reader.readexactly(clen)
+                            self.frames[cam_id] = {"data": jpg, "t": time.time()}
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(2.0)
+
     async def cam_link_loop(self) -> None:
-        """相機和 YOLO 框走另一條 rosbridge 連線：影像塞住時不會卡到控制車子的訊息（2026-12-02 同一條連線
-        被 1920x1200 影像塞住 9 s，agent 以為定位壞了、連線還被 keepalive 斷掉）。斷線就重連。"""
+        """相機和 YOLO 框連線：
+        - 2026-12-09 起相機優先直連車上 ui_video_node 的 HTTP MJPEG（:8096，drop-oldest），完全不經 rosbridge，
+          避免 Wi-Fi 慢時把 rosbridge 塞爆、也省下車上 CPU；若車上未開 HTTP 端點則退回走獨立 rosbridge 連線。
+        - YOLO 框仍經這條獨立 rosbridge 連線訂閱（資料量極小）。斷線就重連。"""
         from robot.ros2_backend import RosbridgeClient
         url = self.args.url or yaml.safe_load((ROOT / "robot" / "perceptor.yaml").read_text())["rosbridge_url"]
-        thr = int(1000 / max(1, self.cfg.get("camera_fps", 4)))
+        thr = int(1000 / max(1, self.cfg.get("camera_fps", 3)))
         idle_s = float(self.cfg.get("camera_idle_s", 30))
         cams = [c for c in self.cfg["cameras"] if c.get("enabled")]
+        video_base = self._video_base_url(url)
         while True:
             ros = RosbridgeClient(url)
+            http_tasks: dict[str, asyncio.Task] = {}
             try:
                 await ros.connect()
                 ros.on_message(self.cfg["yolo_topic"], self.on_yolo)
                 await ros.subscribe(self.cfg["yolo_topic"], "std_msgs/msg/String", throttle_ms=150)
-                self.on_log("[ui] 相機連線就緒")
-                cbs = {}                                       # 相機 id → 收畫面的 callback；空的 = 沒在收
+                use_http = bool(video_base and await self._probe_video_http(video_base))
+                self.on_log(
+                    f"[ui] 相機連線就緒（{'HTTP MJPEG ' + video_base if use_http else 'rosbridge 備援'}）"
+                )
+                cbs = {}                                       # rosbridge 模式：相機 id → callback；空的 = 沒在收
                 while ros.alive:
                     # 沒有瀏覽器開著網頁超過 idle_s 秒就不收相機：車上 ui_video_node 跟著取消 ZED 的壓縮影像（2026-12-08）
                     if self.hub.clients:
                         self.cam_watched_at = time.monotonic()
                     want = time.monotonic() - self.cam_watched_at < idle_s
-                    if want and not cbs:
-                        for cam in cams:
-                            cbs[cam["id"]] = lambda m, c=cam["id"]: self.on_camera(c, m)
-                            ros.on_message(cam["topic"], cbs[cam["id"]])
-                            await ros.subscribe(cam["topic"], "sensor_msgs/msg/CompressedImage", throttle_ms=thr)
-                    elif not want and cbs:
-                        for cam in cams:
-                            ros.off_message(cam["topic"], cbs.pop(cam["id"]))
-                            await ros.unsubscribe(cam["topic"])
-                        self.on_log(f"[ui] 網頁關掉 {idle_s:.0f} 秒了，先不收相機畫面（車上不用壓縮影像）")
+                    if use_http:
+                        if want and not http_tasks:
+                            for cam in cams:
+                                http_tasks[cam["id"]] = asyncio.ensure_future(
+                                    self._http_cam_stream(cam["id"], f"{video_base}/stream/{cam['id']}")
+                                )
+                        elif not want and http_tasks:
+                            for t in http_tasks.values():
+                                t.cancel()
+                            await asyncio.gather(*http_tasks.values(), return_exceptions=True)
+                            http_tasks.clear()
+                            self.on_log(f"[ui] 網頁關掉 {idle_s:.0f} 秒了，先不收相機畫面（車上不用壓縮影像）")
+                    else:
+                        if want and not cbs:
+                            for cam in cams:
+                                cbs[cam["id"]] = lambda m, c=cam["id"]: self.on_camera(c, m)
+                                ros.on_message(cam["topic"], cbs[cam["id"]])
+                                await ros.subscribe(cam["topic"], "sensor_msgs/msg/CompressedImage", throttle_ms=thr)
+                        elif not want and cbs:
+                            for cam in cams:
+                                ros.off_message(cam["topic"], cbs.pop(cam["id"]))
+                                await ros.unsubscribe(cam["topic"])
+                            self.on_log(f"[ui] 網頁關掉 {idle_s:.0f} 秒了，先不收相機畫面（車上不用壓縮影像）")
                     await asyncio.sleep(1.0)
                 self.on_log("[ui] 相機連線斷了，重新連線…")
+            except asyncio.CancelledError:
+                for t in http_tasks.values():
+                    t.cancel()
+                if http_tasks:
+                    await asyncio.gather(*http_tasks.values(), return_exceptions=True)
+                raise
             except Exception as e:
                 self.on_log(f"[ui] 相機連線失敗（{e!r}），3 秒後重試")
+            finally:
+                for t in http_tasks.values():
+                    t.cancel()
+                if http_tasks:
+                    await asyncio.gather(*http_tasks.values(), return_exceptions=True)
             try:
                 await ros.close()
             except Exception:

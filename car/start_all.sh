@@ -87,7 +87,7 @@ if [[ $MODE == start ]]; then
   if r "pgrep -f '[r]osbridge_server/rosbridge_websocket' >/dev/null"; then
     ok "已經在跑"
   else
-    r "docker exec -d -u admin -e ROS_DOMAIN_ID=99 $ISAAC bash -c 'source /opt/ros/humble/setup.bash && ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090 > /tmp/rosbridge.log 2>&1'"
+    r "docker exec -d -u admin -e ROS_DOMAIN_ID=99 -e FASTRTPS_DEFAULT_PROFILES_FILE=/usr/local/share/middleware_profiles/rtps_udp_profile.xml $ISAAC bash -c 'source /opt/ros/humble/setup.bash && ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090 > /tmp/rosbridge.log 2>&1'"
     sleep 6; ok "已啟動"
   fi
 
@@ -171,7 +171,8 @@ if [[ $FOLLOW == 1 ]]; then
 else
   echo "    YOLO、跟隨節點沒開（--follow 才開），不檢查"
 fi
-check_hz "網頁縮圖 /nooa_ui/front/compressed（有人訂閱才會發）" /nooa_ui/front/compressed 1
+vh=$(r "curl -s -m4 http://127.0.0.1:8096/health"); echo "$vh" | grep -q '"ok": true' && ok "網頁縮圖 HTTP MJPEG（:8096）：就緒" || bad "網頁縮圖 HTTP MJPEG（:8096）沒回應"
+check_hz "網頁縮圖 ROS 備援 /nooa_ui/front/compressed（有人訂閱才會發）" /nooa_ui/front/compressed 1
 load=$(r "uptime | sed 's/.*load average: //'"); echo "    車上 load average：$load"
 echo "    ⚠ 底盤能不能真的動，這裡驗不出來（要送速度指令）：急停、馬達電源、手動／自動模式請在現場確認"
 

@@ -1,17 +1,20 @@
-"""網頁 UI 的相機：前、左、右三顆，只有瀏覽器開著網頁時才訂閱（2026-12-08）。
+"""網頁 UI 的相機：前、左、右三顆，只有瀏覽器開著網頁時才收影像（2026-12-08；12-09 改預設走 HTTP MJPEG）。
 
-沒人看時 server 不訂閱車上的縮圖 topic，車上 ui_video_node 就會取消 ZED 的壓縮影像，ZED 不用一直壓 JPEG。
-1. 沒有瀏覽器：只訂閱 YOLO 框，不訂閱相機
-2. 開了網頁：1～2 秒內訂閱前、左、右三顆，畫面轉給瀏覽器
-3. 網頁關掉超過 camera_idle_s 秒：取消三顆相機（YOLO 框照樣訂閱）；再打開又訂閱回來
+1. HTTP MJPEG 模式（預設，不經 rosbridge）：
+   - 沒有瀏覽器：只訂閱 YOLO 框，不開 HTTP 串流、rosbridge 不訂閱相機
+   - 開了網頁：開 HTTP MJPEG 串流收前、左、右三顆（480x300），rosbridge 依然不訂閱任何相機 topic
+   - 網頁關掉超過 camera_idle_s 秒：關掉 HTTP 串流（車上 ui_video_node 跟著停壓 JPEG）；再打開又連回來
+2. rosbridge 備援模式（video_http_port=0 或車上未開 HTTP 端點）：
+   - 維持原有「有瀏覽器才經 rosbridge 訂閱、關掉就取消」行為。
 
-假 rosbridge，不連車、不連模型。執行：uv run python -m robot.test.test_ui_cameras
+假 rosbridge + 假 HTTP MJPEG，不連車、不連模型。執行：uv run python -m robot.test.test_ui_cameras
 """
 import asyncio
 import base64
 import io
 from types import SimpleNamespace
 
+from aiohttp import web
 from PIL import Image as PImage
 
 from robot.fake_rosbridge import serve
@@ -32,11 +35,86 @@ async def wait_for(cond, timeout=6.0):
     return cond()
 
 
-async def main():
+async def test_http_mjpeg(fake):
     from frontend.server import App
-    fake, server, task = await serve(PORT)
+    buf = io.BytesIO()
+    PImage.new("RGB", (480, 300), (20, 90, 160)).save(buf, "JPEG")
+    jpg = buf.getvalue()
+    active_streams: set[str] = set()
+
+    async def handle_health(_req):
+        return web.json_response({"ok": True})
+
+    async def handle_stream(req):
+        cam = req.match_info["cam"]
+        resp = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame"})
+        await resp.prepare(req)
+        active_streams.add(cam)
+        try:
+            header = (
+                b"--frame\r\nContent-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(jpg)}\r\n\r\n".encode()
+            )
+            while True:
+                await resp.write(header + jpg + b"\r\n")
+                await asyncio.sleep(0.2)
+        except (asyncio.CancelledError, ConnectionResetError, Exception):
+            pass
+        finally:
+            active_streams.discard(cam)
+        return resp
+
+    mjpeg_app = web.Application()
+    mjpeg_app.router.add_get("/health", handle_health)
+    mjpeg_app.router.add_get("/stream/{cam}", handle_stream)
+    runner = web.AppRunner(mjpeg_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    http_port = site._server.sockets[0].getsockname()[1]
+
     a = App(SimpleNamespace(dry_run=True, url=URL))
     a.cfg["camera_idle_s"] = 1.5
+    a.cfg["video_http_port"] = http_port
+    cams = {c["id"]: c["topic"] for c in a.cfg["cameras"] if c.get("enabled")}
+    sent = []
+    a.hub.broadcast = lambda m: sent.append(m)
+    loop = asyncio.ensure_future(a.cam_link_loop())
+    shower = asyncio.ensure_future(a.camera_loop())
+    try:
+        # 1. 沒有瀏覽器：只訂 YOLO，不開 HTTP 串流、rosbridge 不訂相機
+        assert await wait_for(lambda: a.cfg["yolo_topic"] in subs(fake)), subs(fake)
+        await asyncio.sleep(0.5)
+        assert not active_streams, active_streams
+        assert not (set(cams.values()) & subs(fake)), subs(fake)
+        print("  ✅ HTTP MJPEG 沒有瀏覽器：只訂 YOLO，不開串流、rosbridge 不訂相機")
+
+        # 2. 開了網頁：開三路 HTTP MJPEG，收到 480x300 畫面，rosbridge 仍零相機訂閱
+        a.hub.clients.add(object())
+        assert await wait_for(lambda: active_streams == {"front", "left", "right"}), active_streams
+        assert await wait_for(lambda: {m["cam"] for m in sent if m.get("type") == "frame"} >= {"front", "left", "right"})
+        assert not (set(cams.values()) & subs(fake)), f"rosbridge 不該訂相機：{subs(fake)}"
+        f = next(m for m in sent if m.get("type") == "frame" and m["cam"] == "left")
+        assert (f["w"], f["h"]) == (480, 300), f
+        print("  ✅ HTTP MJPEG 開了網頁：三路直連收到 480x300 畫面，rosbridge 零相機流量")
+
+        # 3. 網頁關掉：超過 camera_idle_s 秒關掉三路 HTTP 串流
+        a.hub.clients.clear()
+        assert await wait_for(lambda: not active_streams), active_streams
+        assert a.cfg["yolo_topic"] in subs(fake), subs(fake)
+        print("  ✅ HTTP MJPEG 網頁關掉：關掉三路 HTTP 串流（車上停壓 JPEG），YOLO 框照樣收")
+    finally:
+        loop.cancel()
+        shower.cancel()
+        await asyncio.gather(loop, shower, return_exceptions=True)
+        await runner.cleanup()
+
+
+async def test_rosbridge_fallback(fake):
+    from frontend.server import App
+    a = App(SimpleNamespace(dry_run=True, url=URL))
+    a.cfg["camera_idle_s"] = 1.5
+    a.cfg["video_http_port"] = 0
     cams = {c["id"]: c["topic"] for c in a.cfg["cameras"] if c.get("enabled")}
     assert set(cams) == {"front", "left", "right"}, cams
     assert cams["left"] == "/nooa_ui/left/compressed" and cams["right"] == "/nooa_ui/right/compressed", cams
@@ -49,13 +127,13 @@ async def main():
         assert await wait_for(lambda: a.cfg["yolo_topic"] in subs(fake)), subs(fake)
         await asyncio.sleep(1.5)
         assert not (set(cams.values()) & subs(fake)), subs(fake)
-        print("  ✅ 沒有瀏覽器開著網頁：只訂閱 YOLO 框，前、左、右相機都不訂閱")
+        print("  ✅ rosbridge 備援沒有瀏覽器：只訂閱 YOLO 框，前、左、右相機都不訂閱")
 
         # 2. 開了網頁
         a.hub.clients.add(object())
         assert await wait_for(lambda: set(cams.values()) <= subs(fake)), subs(fake)
         buf = io.BytesIO()
-        PImage.new("RGB", (960, 600), (20, 90, 160)).save(buf, "JPEG")
+        PImage.new("RGB", (480, 300), (20, 90, 160)).save(buf, "JPEG")
         jpeg = base64.b64encode(buf.getvalue()).decode()
         for ws, topics in fake.clients.items():
             if cams["left"] in topics:
@@ -65,8 +143,8 @@ async def main():
         assert await wait_for(lambda: {m["cam"] for m in sent if m.get("type") == "frame"} >= {"left", "right"}), \
             [m.get("cam") for m in sent]
         f = next(m for m in sent if m.get("type") == "frame" and m["cam"] == "left")
-        assert (f["w"], f["h"]) == (960, 600), f
-        print("  ✅ 開了網頁：訂閱前、左、右三顆，左右的畫面照原樣（車上已縮成 960 寬）轉給瀏覽器")
+        assert (f["w"], f["h"]) == (480, 300), f
+        print("  ✅ rosbridge 備援開了網頁：訂閱前、左、右三顆，畫面照原樣（480x300）轉給瀏覽器")
 
         # 3. 網頁關掉
         a.hub.clients.clear()
@@ -74,10 +152,19 @@ async def main():
         assert a.cfg["yolo_topic"] in subs(fake), subs(fake)
         a.hub.clients.add(object())
         assert await wait_for(lambda: set(cams.values()) <= subs(fake)), subs(fake)
-        print("  ✅ 網頁關掉超過 camera_idle_s 秒：取消三顆相機、YOLO 框照樣收；再打開又訂閱回來")
+        print("  ✅ rosbridge 備援網頁關掉：取消三顆相機、YOLO 框照樣收；再打開又訂閱回來")
     finally:
         loop.cancel()
         shower.cancel()
+        await asyncio.gather(loop, shower, return_exceptions=True)
+
+
+async def main():
+    fake, server, task = await serve(PORT)
+    try:
+        await test_http_mjpeg(fake)
+        await test_rosbridge_fallback(fake)
+    finally:
         task.cancel()
         server.close()
     print("全部通過")
