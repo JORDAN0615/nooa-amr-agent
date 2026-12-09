@@ -38,7 +38,7 @@ async def wait_for(cond, timeout=6.0):
 async def test_http_mjpeg(fake):
     from frontend.server import App
     buf = io.BytesIO()
-    PImage.new("RGB", (480, 300), (20, 90, 160)).save(buf, "JPEG")
+    PImage.new("RGB", (960, 600), (20, 90, 160)).save(buf, "JPEG")
     jpg = buf.getvalue()
     active_streams: set[str] = set()
 
@@ -95,8 +95,8 @@ async def test_http_mjpeg(fake):
         assert await wait_for(lambda: {m["cam"] for m in sent if m.get("type") == "frame"} >= {"front", "left", "right"})
         assert not (set(cams.values()) & subs(fake)), f"rosbridge 不該訂相機：{subs(fake)}"
         f = next(m for m in sent if m.get("type") == "frame" and m["cam"] == "left")
-        assert (f["w"], f["h"]) == (480, 300), f
-        print("  ✅ HTTP MJPEG 開了網頁：三路直連收到 480x300 畫面，rosbridge 零相機流量")
+        assert (f["w"], f["h"]) == (960, 600), f
+        print("  ✅ HTTP MJPEG 開了網頁：三路直連收到 960x600 畫面，rosbridge 零相機流量")
 
         # 3. 網頁關掉：超過 camera_idle_s 秒關掉三路 HTTP 串流
         a.hub.clients.clear()
@@ -133,7 +133,7 @@ async def test_rosbridge_fallback(fake):
         a.hub.clients.add(object())
         assert await wait_for(lambda: set(cams.values()) <= subs(fake)), subs(fake)
         buf = io.BytesIO()
-        PImage.new("RGB", (480, 300), (20, 90, 160)).save(buf, "JPEG")
+        PImage.new("RGB", (960, 600), (20, 90, 160)).save(buf, "JPEG")
         jpeg = base64.b64encode(buf.getvalue()).decode()
         for ws, topics in fake.clients.items():
             if cams["left"] in topics:
@@ -143,8 +143,8 @@ async def test_rosbridge_fallback(fake):
         assert await wait_for(lambda: {m["cam"] for m in sent if m.get("type") == "frame"} >= {"left", "right"}), \
             [m.get("cam") for m in sent]
         f = next(m for m in sent if m.get("type") == "frame" and m["cam"] == "left")
-        assert (f["w"], f["h"]) == (480, 300), f
-        print("  ✅ rosbridge 備援開了網頁：訂閱前、左、右三顆，畫面照原樣（480x300）轉給瀏覽器")
+        assert (f["w"], f["h"]) == (960, 600), f
+        print("  ✅ rosbridge 備援開了網頁：訂閱前、左、右三顆，畫面照原樣（960x600）轉給瀏覽器")
 
         # 3. 網頁關掉
         a.hub.clients.clear()

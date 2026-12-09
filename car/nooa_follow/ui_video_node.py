@@ -3,7 +3,7 @@
 為什麼：
   1. 原本 960 寬 q70 @ 10 fps × 3 顆經 rosbridge（Base64 JSON）要送 ~16 Mbps，公司 Wi-Fi 只有 ~1.1 Mbps 時
      rosbridge 會堆積爆記憶體、UI 掉到 1 fps、還拖吃車上 ~50% CPU 干擾 cuVSLAM。
-  2. 2026-12-09 改為預設 480 寬、品質 50、最高 3 fps（IMREAD_REDUCED_COLOR_4 直接解成 480x300 免縮圖），
+  2. 2026-12-09 改為預設 960 寬、品質 60、最高 6 fps（IMREAD_REDUCED_COLOR_2 直接解成 960x600 免縮圖），
      並內建輕量 HTTP MJPEG（:8096，/stream/<name>、/snapshot/<name>、/health），只送最新 1 幀（drop-oldest），
      讓網頁 UI 直接走 HTTP 拿圖、完全不經 rosbridge。
   3. 相容舊路徑：如果仍有 ROS 訂閱者訂 /nooa_ui/<name>/compressed（例如 start_all.sh --check），依然會發。
@@ -15,7 +15,7 @@
 省資源：某顆既沒有 HTTP 觀看者、也沒有 ROS 訂閱者超過 idle_s 秒，就連 ZED 的壓縮影像也取消訂閱。
 ZED 驅動只在有人訂閱時才壓 JPEG，所以沒人看的相機完全不花力氣。有人連線後 0.5 秒內開始收。
 
-參數（--ros-args -p）：cameras、width（480）、quality（50）、max_fps（3.0）、idle_s（10.0）、http_port（8096，0=關）
+參數（--ros-args -p）：cameras、width（960）、quality（60）、max_fps（6.0）、idle_s（10.0）、http_port（8096，0=關）
 """
 from __future__ import annotations
 
@@ -177,9 +177,9 @@ class UiVideo(Node):
     def __init__(self):
         super().__init__("nooa_ui_video")
         p = self.declare_parameter
-        self.width = int(p("width", 480).value)
-        self.quality = int(p("quality", 50).value)
-        self.period = 1.0 / max(0.2, float(p("max_fps", 3.0).value))
+        self.width = int(p("width", 960).value)
+        self.quality = int(p("quality", 60).value)
+        self.period = 1.0 / max(0.2, float(p("max_fps", 6.0).value))
         self.idle_s = float(p("idle_s", 10.0).value)
         self.http_port = int(p("http_port", 8096).value)
         self._stop = threading.Event()

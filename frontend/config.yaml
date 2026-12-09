@@ -24,10 +24,10 @@ cameras:
     topic: /nooa_ui/right/compressed
     enabled: true
 
-camera_fps: 3            # 每顆相機送到瀏覽器的最高張數／秒（2026-12-09：定位導航優先，UI 3 fps 夠看又省頻寬與 CPU）
+camera_fps: 6            # 每顆相機送到瀏覽器的最高張數／秒（2026-12-09：960x600 q60 @ 6 fps，走 1/2 直解免縮圖）
 camera_idle_s: 30        # 沒有瀏覽器開著網頁超過幾秒就不收相機畫面（重新打開網頁 1～2 秒內恢復）
-camera_max_width: 480    # 送到瀏覽器前縮到這個寬度（車上 ui_video_node 已直接解成 480x300）
-camera_jpeg_quality: 50
+camera_max_width: 960    # 送到瀏覽器前縮到這個寬度（車上 ui_video_node 已直接解成 960x600，原樣轉送免重壓）
+camera_jpeg_quality: 60
 video_http_port: 8096    # 車上 nooa-ui-video 的 HTTP MJPEG 埠（不經 rosbridge；設 0 則退回 rosbridge 訂閱）
 
 yolo_topic: /follow_person/boxes    # 車上 person_follower 發的 YOLO 2D 框（JSON）
