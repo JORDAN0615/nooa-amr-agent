@@ -20,6 +20,7 @@ ZED 驅動只在有人訂閱時才壓 JPEG，所以沒人看的相機完全不�
 from __future__ import annotations
 
 import json
+import select
 import socket
 import threading
 import time
@@ -141,6 +142,7 @@ def _make_handler(node: "UiVideo"):
                 with c.cond:
                     c.http_watchers += 1
                 last_seq = -1
+                idle_since = time.monotonic()
                 try:
                     while not node._stop.is_set():
                         with c.cond:
@@ -149,9 +151,19 @@ def _make_handler(node: "UiVideo"):
                             if node._stop.is_set():
                                 break
                             if c.seq == last_seq or c.latest_jpeg is None:
+                                # 相機關閉／停幀時偵測對端是否已斷線，或無新幀超 10 秒主動結束，避免累積殭屍 thread
+                                if time.monotonic() - idle_since > 10.0:
+                                    break
+                                try:
+                                    r, _, _ = select.select([self.connection], [], [], 0.0)
+                                    if r and not self.connection.recv(1, socket.MSG_PEEK):
+                                        break
+                                except OSError:
+                                    break
                                 continue
                             jpg = c.latest_jpeg
                             last_seq = c.seq
+                            idle_since = time.monotonic()
                         header = (
                             b"--frame\r\n"
                             b"Content-Type: image/jpeg\r\n"
