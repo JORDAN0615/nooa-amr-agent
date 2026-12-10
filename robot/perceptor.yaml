@@ -23,12 +23,12 @@ places:
   room_202:    {x: 0.00,  y: 0.00,  yaw: 0,    desc: "202 / 202室 / room 202"}                       # S，0.89 m
   room_204:    {x: 1.09,  y: -6.18, yaw: 2,    desc: "204 / 204室 / 204會議室 / room 204"}           # 8，1.30 m
   bar:         {x: 5.72,  y: -2.04, yaw: 14,   desc: "吧台 / 吧台區 / bar counter"}                   # 5，1.16 m
-  tables:      {x: 10.52, y: -1.55, yaw: -77,  desc: "桌椅區 / 座位區 / 用餐區 / tables / seating area"}  # 6，1.10 m
+  tables:      {x: 11.00, y: -1.55, yaw: -77,  desc: "桌椅區 / 座位區 / 用餐區 / tables / seating area"}  # 2026-12-10 東移 0.48 m（原 10.52 離 nvblox 椅子 0.30 m 落入 99；11.00 為 cost=0、離椅 0.63 m）
   high_stools: {x: 20.23, y: -7.37, yaw: -2,   desc: "高腳椅區 / 高腳椅 / high chairs"}               # 10，1.65 m
   back_area:   {x: 19.84, y: -3.33, yaw: -101, desc: "咖啡廳後面 / 後面區域 / back of the cafe"}      # 7，1.15 m
   back_corner: {x: 21.43, y: 0.42,  yaw: -73,  desc: "咖啡廳後面的角落（靠牆那頭）/ back corner of the cafe"}  # 4，1.15 m
   # 2026-12-10 Jordan 挑的新站（live map nvfusion_barfence 上，離障礙物距離寫在註解）：
-  north_west:  {x: 3.10,  y: 4.60,  yaw: 0,    desc: "北側走道西段 / 吧台玻璃房北邊 / north corridor west"}   # L，1.17 m（原 4.0 離北牆太近，北移 0.6）
+  north_west:  {x: 3.10,  y: 4.60,  yaw: 0,    desc: "咖啡廳入口 / 電梯廳入口 / 北側走道西段 / 吧台玻璃房北邊 / cafe entrance / north corridor west"}   # L，1.17 m（原 4.0 離北牆太近，北移 0.6）
   north_hall:  {x: 8.20,  y: 4.20,  yaw: -70,  desc: "北側走道東段 / 玻璃房東北角 / north corridor east"}     # E，1.05 m
   east_north:  {x: 15.70, y: 1.10,  yaw: 0,    desc: "東側北段 / 桌椅區東北邊 / east side north"}             # J，0.82 m
 # 2F 小圖（20261202_ZED_2F_local_01_first132s_map_C_sdkplanar_nvfusion）的地點，2026-12-02 Jordan 命名：
@@ -48,9 +48,11 @@ bounds: {x_min: -6.0, x_max: 26.85, y_min: -12.8, y_max: 9.65}
 # 判定「現在在哪個地點」的距離容許值（公尺）。
 place_tolerance_m: 0.6
 
-# 導航逾時 = base + 距離 / 速度；超過就取消並回報失敗。
-nav_timeout_base_s: 30
-nav_assumed_speed_mps: 0.3
+# 導航逾時 = base + 直線距離 / 假設均速；超過就取消並回報失敗。
+# 2026-12-10：繞中央吧台實走約為直線 1.8–2 倍且窄道會減速（vx_max=0.35 m/s），由 30/0.3 放寬至 50/0.18；
+# 真卡死仍會由 Nav2 progress_checker (20s) 與 nav_abort_after_plan_failures (3) 提早中止。
+nav_timeout_base_s: 50
+nav_assumed_speed_mps: 0.18
 # Nav2 規劃不出路時會一直重試到逾時。規劃器（/rosout 的 planner_server）連續說找不到路這麼多次、
 # 車子也還沒離開起點，就提早取消並回報原因。0 = 不提早停。
 nav_abort_after_plan_failures: 3
