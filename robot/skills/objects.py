@@ -25,6 +25,21 @@ class Objects(RobotSkill):
       Together they see about 290° around the robot, but not straight behind it. The result says which
       camera saw it. You do not need to turn the robot before `look_for` / `go_to_object`.
     - If the thing is not found, report that; do not search by driving around unless asked.
+    - Taking the operator to a thing (帶我去找滅火器 / 帶我去垃圾桶那邊 / 去找紙箱) when it may be out of view:
+      1. `go_to_object` from here first.
+      2. If it is not found, check memory: `recall` with `keyword` = the shortest Traditional Chinese word a
+         photo description would use (滅火器, 背包, 箱, 瓶, 椅子), `hours` = the period the operator gave or 72,
+         no `at_place`. If there are no records, you may `recall` ONCE more with one other common word for the
+         same thing (滅火器 → 消防, 垃圾桶 → 垃圾).
+      3. Take the newest record that shows the thing and has a place name (not just a spot), `go_to_place`
+         there, then `go_to_object` again with the same object. Retrying it at the new place is expected.
+         Go to ONE place only, even if other records name other places.
+      4. `finish` saying where the robot ended up, and where and when the thing was last recorded. If memory
+         has no such record, the newest one has only a spot, `go_to_place` fails, or `go_to_object` fails again
+         there, stop and say what you checked (cameras here, memory, that place) and which other places the
+         records name; do not drive anywhere else to look unless the operator asks.
+    - 某某在哪 / 有沒有看到 X (only asking, not to go): `look_for`; if it is not found, `recall` as in step 2 and
+      say where and when it was last recorded. Do not move.
     """
 
     name = "objects"

@@ -49,7 +49,11 @@ class Memory(RobotSkill):
       one place, `keyword` (Traditional Chinese, e.g. 紙箱, 門) for one thing. Then `finish` with an organized
       summary in the operator's language: per place, what it looked like and what changed over time, every
       anomaly with its time, and patrol stops that were missed and why. Use only what `recall` returned; if
-      there are no records, say so. Do not call `recall` again for the same question.
+      there are no records, say so. Do not call `recall` again for the same question (except as the
+      Finding things rules say, when looking for a thing to go to or locate).
+    - `recall` records only say where the robot was when it saw something (a place name or a spot). To take the
+      operator to a thing, follow the Finding things rules (`go_to_place`, then `go_to_object`); never
+      `go_to_pose` with coordinates from a record.
     - `recall` and `recall_patrol` attach the most relevant photos to your next step (when comparing runs: the
       same view from two runs side by side, earlier run left); mention what they show only if it helps.
     - `look` is for "what is in front now" and stores nothing.
