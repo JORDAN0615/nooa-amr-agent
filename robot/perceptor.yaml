@@ -262,10 +262,12 @@ patrols:
   inspection:
     # 2026-12-10 Jordan 改：中段改成 202 → L → E → tables → J → back_corner（吧台站拿掉，繞玻璃房北側），
     #   前後的 room_204 / back_area / high_stools 照舊；不轉向，每站三顆 ZED 各拍一張。
+    #   2026-12-10 12:3x Jordan 改：tables 站取消（north_hall → tables 要過吧台東側窄通道，下午實測會間歇斷路）；
+    #   places.tables 保留，單獨「去 tables」照樣可用。
     #   cameras：每站用哪幾顆相機拍（cameras 段的名字）；views：每站轉幾個方向（1 = 不轉）。
     #   2026-12-09 版：[room_204, room_202, bar, tables, back_corner, back_area, high_stools]
     #   舊 2F 小圖路線：[meeting_204, room_205, seating]，views 4，只用前相機。
-    stops: [room_204, room_202, cafe_entrance, north_hall, tables, east_north, back_corner, back_area, high_stools]
+    stops: [room_204, room_202, cafe_entrance, north_hall, east_north, back_corner, back_area, high_stools]
     cameras: [front, left, right]
     views: 1
     return: home
