@@ -56,6 +56,10 @@ nav_assumed_speed_mps: 0.18
 # Nav2 規劃不出路時會一直重試到逾時。規劃器（/rosout 的 planner_server）連續說找不到路這麼多次、
 # 車子也還沒離開起點，就提早取消並回報原因。0 = 不提早停。
 nav_abort_after_plan_failures: 3
+# 定位健康但行進中遇到 Nav2 ABORTED（例如行人路過或 nvblox 殘影尚未衰減，SmacPlanner2D 9 秒就耗盡重試）：
+# 僅在「ended with ABORTED」且定位 ok、未按 E-STOP 時才等這麼久自動重試，不影響正常導航／逾時／取消／定位異常。
+nav_aborted_retries: 1
+nav_aborted_retry_wait_s: 15
 
 # 安全上限：LLM 遇到失敗時可能會自己「一段一段試探」，在真機上很危險。
 # 每句話最多送幾個導航目標；同一句話裡同一個目標失敗幾次後就拒絕再送（下一句話重新算）。

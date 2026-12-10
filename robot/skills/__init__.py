@@ -18,6 +18,8 @@ follow_core.py、recovery_agent.py，沒有因為拆分而改變。
 """
 from __future__ import annotations
 
+import asyncio
+
 from robot.backend import RobotError
 from robot.object_nav import make_locator
 from robot.recovery_agent import LlmDecider, agentic_recover
@@ -174,19 +176,42 @@ class RobotSkills:
             self.log(f"[agent] 無法自動重新定位：{e}")
             return False
 
-    async def drive(self, fn, label: str) -> str:
-        """導航：定位壞掉就修一次再重試同一個目標；其他錯誤原樣往上丟。"""
-        try:
-            await fn()
-        except RobotError as e:
-            if "ocalization" not in str(e) or self.be.localization_health()["ok"]:
+    async def drive(self, fn, label: str, *, aborted_retries: int | None = None) -> str:
+        """導航：定位壞掉就修一次再重試同一個目標；僅在定位正常卻遇到 Nav2 ABORTED 時冷靜等待後重試。"""
+        retries = max(0, int(self.be.cfg.get("nav_aborted_retries", 0) if aborted_retries is None else aborted_retries))
+        wait_s = max(0.0, float(self.be.cfg.get("nav_aborted_retry_wait_s", 15.0)))
+        relocalized = False
+        aborted_tries = 0
+        while True:
+            try:
+                await fn()
+                if relocalized:
+                    return f"arrived at {label} (after automatic re-localization)"
+                if aborted_tries:
+                    return f"arrived at {label} (after {aborted_tries} ABORTED retry)"
+                return f"arrived at {label}"
+            except RobotError as e:
+                msg = str(e)
+                if not relocalized and "ocalization" in msg and not self.be.localization_health()["ok"]:
+                    if not await self._relocalize_once():
+                        raise RobotError(f"{e} Automatic re-localization did not succeed; a person must re-localize "
+                                         "the robot before it can drive again.") from e
+                    relocalized = True
+                    continue
+                if (
+                    "ended with ABORTED" in msg
+                    and aborted_tries < retries
+                    and not getattr(self.be, "estopped", False)
+                    and self.be.localization_health()["ok"]
+                ):
+                    aborted_tries += 1
+                    self.log(f"[nav] {label} 遇到 ABORTED（定位正常），等待 {wait_s:.0f} s 後自動重試（{aborted_tries}/{retries}）")
+                    if wait_s > 0:
+                        await asyncio.sleep(wait_s)
+                    if getattr(self.be, "estopped", False) or not self.be.localization_health()["ok"]:
+                        raise
+                    continue
                 raise
-            if not await self._relocalize_once():
-                raise RobotError(f"{e} Automatic re-localization did not succeed; a person must re-localize "
-                                 "the robot before it can drive again.") from e
-            await fn()
-            return f"arrived at {label} (after automatic re-localization)"
-        return f"arrived at {label}"
 
 
 __all__ = ["CATALOG", "MOVING_TOOLS", "OFFLINE_TOOLS", "SKILLS", "RobotSkill", "RobotSkills", "ToolSpec", "Turn", "pose_source",

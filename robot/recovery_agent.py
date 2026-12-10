@@ -49,6 +49,14 @@ class StepRecord(BaseModel):
     outcome: str
 
 
+class RecoveryAction(BaseModel):
+    """保留匯入相容層（Phase 2 確定性 FSM 不再由 LLM 回傳 RecoveryAction）。"""
+    skill: str = "ask_human"
+    reason: str = ""
+    angle_deg: float | None = None
+    distance_m: float | None = None
+
+
 class LlmDecider:
     """保留匯入相容層；Phase 2 確定性 FSM 不再於恢復迴圈呼叫 LLM。"""
 

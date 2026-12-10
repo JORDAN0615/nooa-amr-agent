@@ -89,7 +89,7 @@ class Patrol(RobotSkill):
             if abort is None and home:
                 self.ctx.log(f"[patrol] {route}：回 {home}")
                 try:
-                    await self._go(home)
+                    await self._go_home(route, home)
                 except RobotError as e:
                     notes.append(f"return to {home} failed: {e}")
             if abort:
@@ -114,6 +114,27 @@ class Patrol(RobotSkill):
     async def _go(self, place: str) -> None:
         self.be.new_mission()            # 固定路線：每一段各自算導航目標上限（上限是防模型一直試探）
         await self.ctx.tool("go_to_place")(place=place)
+
+    async def _go_home(self, route: str, home: str) -> None:
+        """回程（return home）：若定位正常卻仍 ABORTED（即使 go_to_place 已重試過），再冷靜等一次補試，避免把車丟在半路。"""
+        try:
+            await self._go(home)
+        except RobotError as e:
+            if "ended with ABORTED" not in str(e) or self._abort_reason():
+                raise
+            wait_s = max(0.0, float(self.be.cfg.get("nav_aborted_retry_wait_s", 15.0)))
+            self.ctx.log(f"[patrol] {route}：回 {home} 遇到 ABORTED（定位正常），等待 {wait_s:.0f} s 後再重試一次")
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+            if self._abort_reason():
+                raise
+            self.be.new_mission()
+            if self.ctx.dry_run:
+                await self.ctx.tool("go_to_place")(place=home)
+            elif hasattr(self.be, "navigate"):
+                await self.ctx.drive(lambda: self.be.navigate(home), home, aborted_retries=0)
+            else:
+                await self.ctx.tool("go_to_place")(place=home)
 
     def _abort_reason(self) -> str | None:
         if getattr(self.be, "estopped", False):

@@ -83,6 +83,7 @@ async def main():
             be.cfg["bounds"] = {"x_min": -5.0, "x_max": 20.0, "y_min": -10.0, "y_max": 10.0}
             be.cfg["object_nav"]["image_dir"] = "runs/test_object_images"
             be.cfg["agent_image_dir"] = "runs/test_agent/img"      # look 的照片不寫進真的 runs/agent_images
+            be.cfg["nav_aborted_retry_wait_s"] = 0.05              # 加速 ABORTED 重試測試
             await be.start_cuvslam()
             await be.start_nvblox()
             await asyncio.sleep(1.5)
@@ -206,6 +207,31 @@ async def main():
             assert "already failed 2 times" in res[2] and r.status == "done", res
             print("  ✅ 路被擋 → agent 收到錯誤；同一個失敗動作最多重試一次，之後執行前就擋下")
 
+            # 4b. 僅在 Nav2 ABORTED 且定位正常時冷靜等待重試；逾時／取消／定位不健康不進入等待重試
+            calls = []
+
+            async def flaky_aborted():
+                calls.append("aborted")
+                if len(calls) == 1:
+                    raise RobotError("Navigation to shelf_a ended with ABORTED. The path may be blocked.")
+
+            res_retry = await skills.drive(flaky_aborted, "shelf_a")
+            assert len(calls) == 2 and "ABORTED retry" in res_retry, (calls, res_retry)
+
+            timeout_calls = []
+
+            async def always_timeout():
+                timeout_calls.append("timeout")
+                raise RobotError("Navigation to shelf_a took longer than 50 s; goal cancelled.")
+
+            try:
+                await skills.drive(always_timeout, "shelf_a")
+                raise AssertionError("expected timeout RobotError")
+            except RobotError as e:
+                assert "took longer than" in str(e), e
+            assert len(timeout_calls) == 1, f"timeout must not retry: {timeout_calls}"
+            print("  ✅ 僅在 ABORTED 且定位正常時等待重試；逾時／非 ABORTED 不受影響直接回報")
+
             # 5. 模型掛掉 → 停下來，不亂動
             n = len(goals(fake))
             r = await RobotAgent(skills, Script(fail=True), cfg, log).handle("去 A 貨架")
@@ -322,7 +348,7 @@ async def main():
             assert not r.steps[0].ok and "did not succeed" in r.steps[0].result and "Tried:" in r.steps[0].result, \
                 r.steps[0]
             assert "already failed" in r.steps[1].result and r.status == "asked", r.steps
-            assert Rec.calls == 1, Rec.calls
+            assert Rec.calls == 0, f"Phase 2 deterministic FSM must not call LLM decider, got {Rec.calls}"
             print("  ✅ 修不好 → 回報試過什麼、候選位置；同一句話不准再修第二次 → agent 改成問人")
             # 修完的善後：cuVGL 可能還在背景找，等它停、恢復健康，再讓後面的測試跑
             fake.vgl_match_if = lambda f: True

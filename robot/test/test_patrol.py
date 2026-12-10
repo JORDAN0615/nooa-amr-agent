@@ -261,6 +261,25 @@ async def main():
     assert "unknown patrol route 'night'" in sk.check("patrol", {"route": "night"}, Turn())
     assert sk.check("patrol", {}, Turn()) is None
     print("  ✅ dry-run 只檢查不拍；不存在的路線會擋")
+
+    # 8. 回 home 遇到 ABORTED 且定位正常 → 冷靜等待後重試一次並成功回家；若 E-STOP 則立刻中止不重試
+    be, sk, visits, _ = setup()
+    be.cfg["nav_aborted_retry_wait_s"] = 0.02
+    home_tries = [0]
+    orig_go = sk.skills["navigation"].go_to_place
+
+    async def flaky_home(place):
+        if place == "home":
+            home_tries[0] += 1
+            if home_tries[0] == 1:
+                visits.append(place)
+                raise RobotError("Navigation to home ended with ABORTED. The path may be blocked.")
+        return await orig_go(place)
+
+    sk.skills["navigation"].go_to_place = flaky_home
+    out = await sk.patrol()
+    assert home_tries[0] == 2 and "return to home failed" not in out and "(run #1) done" in out, (home_tries, out)
+    print("  ✅ 巡檢回 home 遇 ABORTED（定位正常）→ 等待後重試成功回家")
     print("全部通過")
 
 
