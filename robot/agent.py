@@ -323,6 +323,9 @@ class RobotAgent:
                 self.log(f"[agent] {a.skill} 程式出錯：{traceback.format_exc()}")
                 steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
                                         result=f"INTERNAL ERROR (a bug in the robot code): {e!r}", decide_s=dsec))
+                # 每個 tool_start 都要有 tool_end：網頁靠它收掉這一步的轉圈和 DINO 畫面（2026-12-10 按停後 DINO 留 10 分鐘）
+                self._emit("tool_end", step=i, tool=a.skill, ok=False, result=steps[-1].result,
+                           seconds=round(time.monotonic() - tt, 1), images=[])
                 status, message = "stopped", (f"執行 {a.skill} 時程式出錯（{e!r}），這句話先停下來；"
                                               "請把這段訊息給開發的人看。")
                 self._emit("error", step=i, message=message)
@@ -330,6 +333,8 @@ class RobotAgent:
             if out is None:
                 steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
                                         result="STOPPED by the operator", decide_s=dsec))
+                self._emit("tool_end", step=i, tool=a.skill, ok=False, result="STOPPED by the operator",
+                           seconds=round(time.monotonic() - tt, 1), images=[])
                 status, message = "stopped", f"已依照指示停止（{a.skill} 已中斷）。"
                 self.log(f"[agent]   → 操作員要求停止，{a.skill} 已中斷")
                 break

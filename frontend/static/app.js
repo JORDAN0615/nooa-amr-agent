@@ -98,6 +98,8 @@ function onHello(m) {
   $("#timeline").innerHTML = `<div class="empty slim">agent 每一步選的工具、理由和結果會出現在這裡</div>`;
   S.steps.clear(); S.active.clear();
   for (const h of m.history || []) handle(h);
+  // 重播的是過去的事：沒有還在跑的 tool 就不要再把舊的 DINO／YOLO 畫面蓋上來（2026-12-10 重新整理就又出現 10 分鐘）
+  if (!S.active.size) { S.dinoHoldUntil = 0; S.yoloHoldUntil = 0; }
   if (m.client) onIdentified({ client: m.client });
   if (m.queue) onQueue(m.queue);
 }
@@ -289,6 +291,10 @@ function onAgent(m) {
     clearThinking(); const [s, c] = stepShell("err", icon("alert")); c.textContent = m.message; tl.appendChild(s);
   } else if (m.kind === "turn_end") {
     clearThinking(); S.active.clear(); setBusy(false);
+    // 這句話結束了：框最多再留 overlay_hold_s（tool_end 沒來時，例如舊版 agent 按停，不會卡著 10 分鐘）
+    const end = Date.now() / 1000 + S.cfg.overlay_hold_s;
+    S.dinoHoldUntil = Math.min(S.dinoHoldUntil, end); S.yoloHoldUntil = Math.min(S.yoloHoldUntil, end);
+    for (const s of S.steps.values()) if (s.classList.contains("running")) { s.classList.remove("running"); s.classList.add("err"); $(".secs .spin", s)?.remove(); }
   }
   scroll(tl);
 }

@@ -390,6 +390,37 @@ async def main():
             assert await ag._decide(Hang().next_action(None), 5.0) is None
             print("  ✅ 模型還在想時按停：馬上停、請求取消、沒送導航目標（不用等 300 s）")
 
+            # 14. 每個 tool_start 都要有 tool_end（網頁靠它收掉轉圈和 DINO 畫面；2026-12-10 按停後 DINO 留了 10 分鐘）
+            #     開車途中按停、tool 程式出錯：都要送 tool_end（ok=False）再送 turn_end
+            import math as _m
+            to = max(PLACES, key=lambda k: _m.dist((fake.x, fake.y), (PLACES[k]["x"], PLACES[k]["y"])) if k != "far" else -1)
+            ag = RobotAgent(skills, Script(A("go_to_place", place=to), A("finish", message="ok")), cfg, log)
+            evs = []
+            ag.on_event = evs.append
+            t = asyncio.ensure_future(ag.handle(f"去 {to}"))
+            while not any(e["type"] == "tool_start" for e in evs):
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.3)
+            ag.request_stop()
+            r = await t
+            kinds = [e["type"] for e in evs if e["type"] in ("tool_start", "tool_end", "turn_end")]
+            end = next(e for e in evs if e["type"] == "tool_end")
+            assert r.status == "stopped" and kinds == ["tool_start", "tool_end", "turn_end"], (r.status, kinds)
+            assert end["ok"] is False and end["result"] == "STOPPED by the operator" and end["tool"] == "go_to_place"
+
+            async def boom(a):
+                raise ValueError("bug")
+            ag = RobotAgent(skills, Script(A("where_am_i"), A("finish", message="ok")), cfg, log)
+            ag._run_stoppable = boom
+            evs = []
+            ag.on_event = evs.append
+            r = await ag.handle("我在哪")
+            kinds = [e["type"] for e in evs if e["type"] in ("tool_start", "tool_end", "turn_end")]
+            end = next(e for e in evs if e["type"] == "tool_end")
+            assert r.status == "stopped" and kinds == ["tool_start", "tool_end", "turn_end"], (r.status, kinds)
+            assert end["ok"] is False and "INTERNAL ERROR" in end["result"], end
+            print("  ✅ 開車途中按停、tool 程式出錯：照樣送 tool_end（網頁的 DINO 畫面、轉圈才收得掉）")
+
             # 9. 每句話一行 JSON 紀錄
             lines = [json.loads(l) for f in sorted(__import__("pathlib").Path("runs/test_agent").glob("*.jsonl"))
                      for l in f.read_text().splitlines()]
