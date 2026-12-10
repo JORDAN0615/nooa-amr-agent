@@ -80,6 +80,10 @@ button, label.switch, .chip, .thumbs > * { cursor: pointer; }
 .stat.bad { color: #fecaca; border-color: rgba(239,68,68,.4); }
 #dry { color: var(--amber); border-color: rgba(245,158,11,.45); background: var(--amber-soft); font-weight: 600; }
 #dry svg { color: var(--amber); }
+.user-pill { padding: 0 10px; gap: 6px; }
+.user-pill input { width: 88px; border: 0; background: transparent; color: var(--text); font: 500 12.5px var(--font); outline: none; }
+.user-pill input::placeholder { color: var(--muted); }
+.user-pill:focus-within { border-color: rgba(var(--accent-rgb),.7); box-shadow: 0 0 0 2px rgba(var(--accent-rgb),.18); }
 
 /* ── 版面 ─────────────────────────────────────────────── */
 /* 整頁兩欄：左＝頂列＋相機，右＝對話＋執行過程（從最上面到底） */
@@ -184,6 +188,29 @@ button, label.switch, .chip, .thumbs > * { cursor: pointer; }
 @keyframes rise { from { transform: translateY(6px); } to { transform: none; } }
 
 .chips { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 14px 10px; }
+.queue-bar { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line);
+  background: var(--surface-2); font-size: 12.5px; }
+.queue-pause { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 10px; border-radius: 9px; background: var(--amber-soft); border: 1px solid rgba(245,158,11,.45); color: #fcd34d; }
+[data-theme="ivory"] .queue-pause { color: #92400e; }
+.qp-text { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.qp-text svg { width: 15px; height: 15px; color: var(--amber); }
+.qp-actions { display: flex; gap: 6px; }
+.q-btn { height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--surface);
+  color: var(--text); font: 600 12px var(--font); cursor: pointer; }
+.q-btn:hover { border-color: var(--accent); }
+.q-btn.primary { background: var(--cta); color: var(--on-cta); border-color: transparent; }
+.q-btn.primary:hover { background: var(--cta-hover); }
+.queue-items { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.q-label { color: var(--muted); font-weight: 600; font-size: 11.5px; margin-right: 2px; }
+.queue-item { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 3px 8px; border-radius: 999px;
+  background: var(--surface-3); border: 1px solid var(--line-2); color: var(--text-2); font-size: 12px; }
+.queue-item.mine { border-color: rgba(var(--accent-rgb),.55); background: rgba(var(--accent-rgb),.12); color: var(--text); }
+.q-pos { font-family: var(--mono); font-size: 11px; color: var(--accent-2); font-weight: 600; }
+.q-who { font-weight: 600; color: var(--text); }
+.q-txt { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.q-cancel { border: 0; background: transparent; color: var(--muted); font-size: 12px; line-height: 1; padding: 0 2px; cursor: pointer; }
+.q-cancel:hover { color: var(--red); }
 .chip { padding: 5px 11px; border-radius: 999px; font-size: 12px; color: var(--text-2); background: var(--surface-2);
   border: 1px solid var(--line-2); transition: border-color .2s, color .2s, background .2s; }
 .chip:hover { color: var(--text); border-color: rgba(var(--accent-rgb),.6); background: rgba(var(--accent-rgb),.12); }

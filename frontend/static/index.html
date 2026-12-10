@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=12">
+  <link rel="stylesheet" href="/static/style.css?v=13">
 </head>
 <body>
   <!-- 圖示（Lucide 風格，24×24、stroke） -->
@@ -55,6 +55,8 @@
             <button type="button" class="t-ivory" data-theme="ivory" title="米白金" aria-label="米白金配色"></button>
           </div>
           <span class="stat hidden" id="dry"><svg><use href="#i-shield"/></svg>DRY-RUN<small>不動車</small></span>
+          <label class="stat user-pill" title="你的暱稱（多人操作時顯示）"><svg><use href="#i-user"/></svg><input id="user-name" maxlength="20" autocomplete="off" placeholder="輸入暱稱" aria-label="操作員暱稱"></label>
+          <span class="stat" id="users-count" title="目前線上人數"><svg><use href="#i-users"/></svg><span class="v">1 人</span></span>
           <span class="stat" id="conn"><i class="dot"></i><svg><use href="#i-link"/></svg><span class="v">連線中</span></span>
           <span class="stat" id="loc"><i class="dot"></i><svg><use href="#i-loc"/></svg><span class="v">定位 —</span></span>
           <span class="stat mono" id="pose"><svg><use href="#i-pin"/></svg><span class="v">—</span></span>
@@ -102,8 +104,9 @@
       <article class="panel chat" aria-label="對話">
         <header class="panel-head"><svg><use href="#i-chat"/></svg>對話<span class="sub" id="busy-label"></span></header>
         <div class="messages" id="messages">
-          <div class="empty" id="chat-empty"><svg><use href="#i-bot"/></svg><p>用一句話指揮 AMR</p><small>下面有常用指令，也可以直接輸入。說「停」或按停止會中斷。</small></div>
+          <div class="empty" id="chat-empty"><svg><use href="#i-bot"/></svg><p>用一句話指揮 AMR</p><small>下面有常用指令，也可以直接輸入。忙碌時送出會自動排隊。</small></div>
         </div>
+        <div class="queue-bar hidden" id="queue-bar" aria-live="polite"></div>
         <div class="chips" id="chips"></div>
         <form class="composer" id="composer">
           <label for="prompt" class="sr">指令</label>
@@ -120,6 +123,6 @@
       </article>
     </section>
   </main>
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>
