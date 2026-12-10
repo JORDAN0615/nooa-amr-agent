@@ -27,6 +27,10 @@ places:
   high_stools: {x: 20.23, y: -7.37, yaw: -2,   desc: "高腳椅區 / 高腳椅 / high chairs"}               # 10，1.65 m
   back_area:   {x: 19.84, y: -3.33, yaw: -101, desc: "咖啡廳後面 / 後面區域 / back of the cafe"}      # 7，1.15 m
   back_corner: {x: 21.43, y: 0.42,  yaw: -73,  desc: "咖啡廳後面的角落（靠牆那頭）/ back corner of the cafe"}  # 4，1.15 m
+  # 2026-12-10 Jordan 挑的新站（live map nvfusion_barfence 上，離障礙物距離寫在註解）：
+  north_west:  {x: 3.10,  y: 4.60,  yaw: 0,    desc: "北側走道西段 / 吧台玻璃房北邊 / north corridor west"}   # L，1.17 m（原 4.0 離北牆太近，北移 0.6）
+  north_hall:  {x: 8.20,  y: 4.20,  yaw: -70,  desc: "北側走道東段 / 玻璃房東北角 / north corridor east"}     # E，1.05 m
+  east_north:  {x: 15.70, y: 1.10,  yaw: 0,    desc: "東側北段 / 桌椅區東北邊 / east side north"}             # J，0.82 m
 # 2F 小圖（20261202_ZED_2F_local_01_first132s_map_C_sdkplanar_nvfusion）的地點，2026-12-02 Jordan 命名：
 #   home (-0.50, 2.00, -90)、meeting_204 (6.15, 0.29, 0)、room_205 (8.07, -3.03, -90)、seating (0.10, -2.67, -130)
 # ZED_02b 地圖（20261130_ZED_02b_map_C_sdkplanar_nvfusion）的地點，2026-12-01 從 5F 換算、沒實車確認過：
@@ -254,10 +258,12 @@ memory:
 #   settle_s：轉完等多久再拍（避免糊掉）。某站到不了就跳過；E-STOP 或定位壞掉就整趟中止、停在原地。
 patrols:
   inspection:
-    # 2026-12-09 Jordan 定：咖啡廳新圖全部 7 站，不轉向，每站三顆 ZED 各拍一張（直線距離合計約 56 m）。
+    # 2026-12-10 Jordan 改：中段改成 202 → L → E → tables → J → back_corner（吧台站拿掉，繞玻璃房北側），
+    #   前後的 room_204 / back_area / high_stools 照舊；不轉向，每站三顆 ZED 各拍一張。
     #   cameras：每站用哪幾顆相機拍（cameras 段的名字）；views：每站轉幾個方向（1 = 不轉）。
+    #   2026-12-09 版：[room_204, room_202, bar, tables, back_corner, back_area, high_stools]
     #   舊 2F 小圖路線：[meeting_204, room_205, seating]，views 4，只用前相機。
-    stops: [room_204, room_202, bar, tables, back_corner, back_area, high_stools]
+    stops: [room_204, room_202, north_west, north_hall, tables, east_north, back_corner, back_area, high_stools]
     cameras: [front, left, right]
     views: 1
     return: home
