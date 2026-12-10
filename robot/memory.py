@@ -8,6 +8,7 @@
     再附上一筆的摘要，叫它只講真的變了的東西。
   - 失敗也存（ok=0、error）：三天後才看得出「那次 205 沒拍到，原因是…」。
   - 巡檢（之後的階段）：每 3 小時、只在上班時間；每站原地轉四個面各拍一張；一次巡檢一筆 patrol_runs。
+  - 物件記憶（objects，2026-12-10）：找過的東西在地圖哪裡、停哪裡看得到它（停車點），下次可以直接開過去。
 
 這個檔案只有資料庫和 VLM 描述；給 agent 用的 tools 在 robot/skills/memory.py。
 """
@@ -58,6 +59,27 @@ CREATE TABLE IF NOT EXISTS observations (
 );
 CREATE INDEX IF NOT EXISTS obs_t ON observations(t);
 CREATE INDEX IF NOT EXISTS obs_place ON observations(place, t);
+-- 物件記憶（2026-12-10）：找過的東西記住在地圖哪裡、停哪裡看得到它，下次「帶我去找 X」可以直接開過去。
+-- 一列 = 一個東西（同名、離上次位置 merge_m 內就算同一個，更新位置和時間）。
+CREATE TABLE IF NOT EXISTS objects (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,                         -- 給偵測器的英文名詞（小寫），例如 red fire extinguisher
+    place TEXT NOT NULL DEFAULT '',             -- 停車點最近的有名字地點；不在任何地點附近就是 ''
+    x REAL NOT NULL, y REAL NOT NULL,           -- 物體在地圖上的位置
+    z REAL,                                     -- 離地高度
+    goal_x REAL NOT NULL, goal_y REAL NOT NULL, goal_yaw REAL NOT NULL,  -- 算過、驗證過的停車點（面向物體）
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,                    -- 最後一次真的看到
+    seen_count INTEGER NOT NULL DEFAULT 1,
+    last_checked REAL NOT NULL,                 -- 最後一次去確認（看到或沒看到）
+    status TEXT NOT NULL DEFAULT 'seen',        -- seen / missing（最後一次確認沒看到）
+    source TEXT NOT NULL DEFAULT '',            -- go_to_object / look_for / patrol / backfill
+    camera TEXT NOT NULL DEFAULT '',
+    score REAL,                                 -- 偵測分數
+    verified INTEGER,                           -- VLM 審核：1 通過、0 沒通過、NULL 沒審（審核之前的紀錄）
+    image TEXT NOT NULL DEFAULT ''              -- 證據照片（object_images 裡的路徑）
+);
+CREATE INDEX IF NOT EXISTS obj_name ON objects(name, last_seen);
 """
 
 
@@ -122,6 +144,38 @@ class Obs:
     @property
     def when(self) -> str:
         return time.strftime("%m/%d %H:%M", time.localtime(self.t))
+
+
+@dataclass
+class ObjRec:
+    id: int
+    name: str
+    place: str
+    x: float
+    y: float
+    z: float | None
+    goal_x: float
+    goal_y: float
+    goal_yaw: float
+    first_seen: float
+    last_seen: float
+    seen_count: int
+    last_checked: float
+    status: str
+    source: str
+    camera: str
+    score: float | None
+    verified: bool | None
+    image: str
+
+    @property
+    def when(self) -> str:
+        return time.strftime("%m/%d %H:%M", time.localtime(self.last_seen))
+
+
+def object_name(name: str) -> str:
+    """物件名稱正規化：小寫、去頭尾空白和標點、多個空白變一個。"""
+    return " ".join(name.lower().strip(" .,;:!?").split())
 
 
 def heading_diff(a: float, b: float) -> float:
@@ -195,6 +249,61 @@ class MemoryStore:
         self.db.execute("UPDATE patrol_runs SET ended = ?, status = ?, note = ? WHERE id = ?",
                         (t or time.time(), status, note, run_id))
         self.db.commit()
+
+    # ── 物件記憶 ─────────────────────────────────────────────────
+    def remember_object(self, *, name: str, x: float, y: float, goal: tuple[float, float, float], z=None,
+                        place: str = "", t: float | None = None, source: str = "", camera: str = "",
+                        score: float | None = None, verified: bool | None = None, image: str = "",
+                        merge_m: float = 1.0) -> int:
+        """看到一個東西：同名、離上次位置 merge_m 內就更新那一列（位置、停車點、時間換成這次的），否則新增。回傳 id。"""
+        t = t or time.time()
+        n = object_name(name)
+        gx, gy, gyaw = goal
+        v = None if verified is None else int(verified)
+        for r in self.db.execute("SELECT * FROM objects WHERE name = ? ORDER BY last_seen DESC", (n,)):
+            if math.dist((r["x"], r["y"]), (x, y)) <= merge_m:
+                self.db.execute(
+                    "UPDATE objects SET place = ?, x = ?, y = ?, z = ?, goal_x = ?, goal_y = ?, goal_yaw = ?, "
+                    "last_seen = ?, seen_count = seen_count + 1, last_checked = ?, status = 'seen', source = ?, "
+                    "camera = ?, score = ?, verified = ?, image = ? WHERE id = ?",
+                    (place or "", x, y, z, gx, gy, gyaw, t, t, source, camera, score, v, image, r["id"]))
+                self.db.commit()
+                return r["id"]
+        cur = self.db.execute(
+            "INSERT INTO objects (name, place, x, y, z, goal_x, goal_y, goal_yaw, first_seen, last_seen, "
+            "last_checked, source, camera, score, verified, image) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (n, place or "", x, y, z, gx, gy, gyaw, t, t, t, source, camera, score, v, image))
+        self.db.commit()
+        return cur.lastrowid
+
+    def mark_object_missing(self, obj_id: int, t: float | None = None) -> None:
+        """去確認時沒看到：標 missing（last_seen 不動，還是最後真的看到的時間）。"""
+        self.db.execute("UPDATE objects SET status = 'missing', last_checked = ? WHERE id = ?",
+                        (t or time.time(), obj_id))
+        self.db.commit()
+
+    @staticmethod
+    def _objrec(row: sqlite3.Row) -> ObjRec:
+        d = dict(row)
+        d["verified"] = None if d["verified"] is None else bool(d["verified"])
+        return ObjRec(**d)
+
+    def get_object(self, obj_id: int) -> ObjRec | None:
+        row = self.db.execute("SELECT * FROM objects WHERE id = ?", (obj_id,)).fetchone()
+        return self._objrec(row) if row else None
+
+    def objects(self, keyword: str = "", since: float | None = None, include_missing: bool = False) -> list[ObjRec]:
+        """已知的東西，最近看到的在前。keyword：名稱裡有這個字（英文，不分大小寫）。"""
+        sql, args = "SELECT * FROM objects WHERE 1 = 1", []
+        if keyword:
+            sql += " AND name LIKE ?"
+            args.append(f"%{object_name(keyword)}%")
+        if since is not None:
+            sql += " AND last_seen >= ?"
+            args.append(since)
+        if not include_missing:
+            sql += " AND status != 'missing'"
+        return [self._objrec(r) for r in self.db.execute(sql + " ORDER BY last_seen DESC", args)]
 
     # ── 讀取 ─────────────────────────────────────────────────────
     @staticmethod
@@ -295,6 +404,7 @@ class MemoryStore:
         if old:
             self.db.execute("DELETE FROM observations WHERE t < ?", (cutoff,))
         self.db.execute("DELETE FROM patrol_runs WHERE started < ?", (cutoff,))
+        self.db.execute("DELETE FROM objects WHERE last_seen < ?", (cutoff,))   # 照片在 object_images，不歸這裡刪
         self.db.commit()
         for d in self.root.iterdir():                   # 空的日期資料夾
             if d.is_dir() and not any(d.iterdir()):

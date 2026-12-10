@@ -218,6 +218,57 @@ async def main():
     be.snapshot = real_snapshot
     print("  ✅ 截斷的照片：認得出來（重拍、記錯誤）；並排照樣能畫，但不改 PIL 的全域設定")
 
+    # 物件記憶：同名 1 m 內合併、遠的或不同名分開；沒看到標 missing；30 天沒看到就刪
+    t0 = time.time()
+    a = store.remember_object(name=" Red Fire Extinguisher. ", x=22.35, y=1.69, z=0.14, goal=(22.13, 1.14, 68.6),
+                              place="back_corner", t=t0 - 3600, source="go_to_object", camera="left", score=0.72,
+                              image="runs/object_images/a.jpg")
+    o = store.get_object(a)
+    assert o.name == "red fire extinguisher" and o.seen_count == 1 and o.status == "seen" and o.verified is None
+    assert (o.goal_x, o.goal_y, o.goal_yaw) == (22.13, 1.14, 68.6) and o.first_seen == o.last_seen == t0 - 3600
+    b = store.remember_object(name="red fire extinguisher", x=22.6, y=1.9, goal=(22.3, 1.3, 70.0),
+                              place="back_corner", t=t0, source="look_for", verified=True)
+    o = store.get_object(a)
+    assert b == a and o.seen_count == 2 and (o.x, o.y) == (22.6, 1.9) and o.goal_yaw == 70.0, o
+    assert o.first_seen == t0 - 3600 and o.last_seen == t0 and o.verified is True and o.source == "look_for"
+    c = store.remember_object(name="red fire extinguisher", x=20.2, y=-7.3, goal=(20.0, -6.7, -90.0),
+                              place="high_stools", t=t0 - 60)
+    d = store.remember_object(name="red chair", x=22.5, y=1.7, goal=(22.0, 1.2, 60.0), t=t0 - 30)
+    assert len({a, c, d}) == 3, "遠的、不同名的是不同東西"
+    assert [x.id for x in store.objects("fire extinguisher")] == [a, c], "最近看到的在前"
+    assert [x.id for x in store.objects()] == [a, d, c]
+    assert [x.id for x in store.objects(since=t0 - 45)] == [a, d]
+    store.mark_object_missing(c, t=t0 + 5)
+    oc = store.get_object(c)
+    assert oc.status == "missing" and oc.last_checked == t0 + 5 and oc.last_seen == t0 - 60
+    assert c not in [x.id for x in store.objects()] and c in [x.id for x in store.objects(include_missing=True)]
+    store.remember_object(name="red fire extinguisher", x=20.3, y=-7.2, goal=(20.0, -6.7, -90.0), t=t0 + 10)
+    assert store.get_object(c).status == "seen", "又看到就恢復"
+    old = store.remember_object(name="cardboard box", x=1.0, y=1.0, goal=(0.5, 1.0, 0.0), t=t0 - 31 * 86400)
+    store.prune()
+    assert store.get_object(old) is None and store.get_object(a) is not None
+    # 舊的 memory.db（MIC 上那份沒有 objects 表）：打開就自動建好，原本的紀錄不動
+    import sqlite3
+    legacy = OUT / "legacy"
+    legacy.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(legacy / "memory.db")
+    db.executescript("CREATE TABLE observations (id INTEGER PRIMARY KEY, t REAL NOT NULL, run_id INTEGER, "
+                     "source TEXT NOT NULL, place TEXT NOT NULL DEFAULT '', x REAL, y REAL, heading_deg REAL, "
+                     "photo TEXT, ok INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '', image_ok INTEGER, "
+                     "summary TEXT NOT NULL DEFAULT '', people INTEGER, notable TEXT NOT NULL DEFAULT '[]', "
+                     "anomalies TEXT NOT NULL DEFAULT '[]', changes TEXT NOT NULL DEFAULT '[]', prev_id INTEGER, "
+                     "note TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '');"
+                     "CREATE TABLE patrol_runs (id INTEGER PRIMARY KEY, route TEXT NOT NULL, started REAL NOT NULL, "
+                     "ended REAL, status TEXT NOT NULL DEFAULT 'running', note TEXT NOT NULL DEFAULT '');")
+    db.execute("INSERT INTO observations (t, source, ok, summary) VALUES (?, 'patrol', 1, '舊紀錄')", (t0,))
+    db.commit(); db.close()
+    ls = MemoryStore(legacy)
+    assert ls.objects() == [] and ls.get(1).summary == "舊紀錄"
+    ls.remember_object(name="chair", x=0, y=0, goal=(0.5, 0, 180))
+    assert len(ls.objects()) == 1
+    ls.close()
+    print("  ✅ 物件記憶：同名 1 m 內合併、遠的分開、沒看到標 missing、30 天刪；舊資料庫自動加表")
+
     store.close()
     print("全部通過")
 
