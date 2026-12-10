@@ -14,18 +14,35 @@ const TOOL_GROUP = { go_to_place: "navigation", go_to_pose: "navigation", turn: 
 const GROUP_ICON = { navigation: "nav", objects: "box", vision: "eye", people: "users", localization: "loc", memory: "list", patrol: "shield", schedule: "list" };
 const COLORS = { yolo: "#5ed3dc", other: "rgba(214,211,209,.5)", cand: "rgba(224,168,79,.85)", chosen: "#e9c96b" };
 
+function loadClientId() {
+  try {
+    let id = localStorage.getItem("nooa-client-id");
+    if (!id) { id = Math.random().toString(16).slice(2, 10); localStorage.setItem("nooa-client-id", id); }
+    return id;
+  } catch (e) { return Math.random().toString(16).slice(2, 10); }
+}
+function loadUserName() {
+  try { return localStorage.getItem("nooa-user-name") || ""; } catch (e) { return ""; }
+}
+
 const S = {
   ws: null, cfg: null, cams: {}, active: new Map(),
   yolo: null, yoloHoldUntil: 0, dino: null, dinoHoldUntil: 0,
   steps: new Map(), thinking: null, busy: false, online: null,
+  clientId: loadClientId(), userName: loadUserName(),
+  queue: { current: null, items: [], paused: false, pause_reason: "", online_users: 1 },
 };
 
 // ── 連線 ─────────────────────────────────────────────────────────
+function sendIdentify() {
+  send({ type: "identify", client_id: S.clientId, name: S.userName });
+}
 function connect() {
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   S.ws = ws;
   ws.onopen = () => {
     S.online = null; setStat("#conn", "已連線", "ok");
+    sendIdentify();
     if ($("#yolo-always") && $("#yolo-always").checked) send({type: "yolo_always", enabled: true});
   };      // hello／robot 會再說車子有沒有連上
   ws.onclose = () => { setStat("#conn", "重新連線中", "bad"); setTimeout(connect, 1500); };
@@ -37,13 +54,17 @@ function setStat(sel, text, cls) { const p = $(sel); $(".v", p).textContent = te
 function handle(m) {
   switch (m.type) {
     case "hello": return onHello(m);
+    case "identified": return onIdentified(m);
+    case "queue": return onQueue(m);
+    case "stop_confirm": return onStopConfirm(m);
     case "frame": return onFrame(m);
     case "yolo": S.yolo = m; return;
     case "dino": return onDino(m);
     case "agent": return onAgent(m);
-    case "user": return addUser(m.text, m.source);
+    case "user": return addUser(m.text, m.source, m.sender);
     case "result": return onResult(m);
     case "busy": return addSys(m.text);
+    case "sys": return addSys(m.text);
     case "log": return onLog(m);
     case "robot": return onRobot(m);
     case "estop": return onEstop(m);
@@ -77,6 +98,83 @@ function onHello(m) {
   $("#timeline").innerHTML = `<div class="empty slim">agent 每一步選的工具、理由和結果會出現在這裡</div>`;
   S.steps.clear(); S.active.clear();
   for (const h of m.history || []) handle(h);
+  if (m.client) onIdentified({ client: m.client });
+  if (m.queue) onQueue(m.queue);
+}
+function onIdentified(m) {
+  if (!m.client) return;
+  if (m.client.client_id) S.clientId = m.client.client_id;
+  const inp = $("#user-name");
+  if (inp && document.activeElement !== inp) {
+    inp.placeholder = m.client.name || "輸入暱稱";
+    if (S.userName) inp.value = S.userName;
+  }
+  renderQueue();
+}
+function onQueue(m) {
+  S.queue = {
+    current: m.current || null,
+    items: m.items || [],
+    paused: !!m.paused,
+    pause_reason: m.pause_reason || "",
+    online_users: m.online_users || 1,
+  };
+  if ($("#users-count")) setStat("#users-count", `${S.queue.online_users} 人`);
+  renderBusyLabel();
+  renderQueue();
+  updatePromptHint();
+}
+function onStopConfirm(m) {
+  const owner = m.owner || "其他操作員";
+  const what = m.text ? `「${m.text}」` : "目前任務";
+  if (confirm(`目前正在執行 ${owner} 的 ${what}。\n\n確定要強制中斷嗎？（中斷後排隊將自動暫停）`)) {
+    send({ type: "stop", force: true });
+  }
+}
+function renderQueue() {
+  const bar = $("#queue-bar");
+  if (!bar) return;
+  const { items, paused, pause_reason } = S.queue;
+  if (!items.length && !paused) { bar.classList.add("hidden"); bar.innerHTML = ""; return; }
+  bar.classList.remove("hidden");
+  bar.innerHTML = "";
+  if (paused) {
+    const p = el("div", "queue-pause");
+    const info = el("span", "qp-text");
+    info.append(icon("alert"), document.createTextNode(pause_reason || "排隊已暫停"));
+    const acts = el("div", "qp-actions");
+    if (items.length) {
+      const btnResume = el("button", "q-btn primary", "繼續下一筆");
+      btnResume.type = "button";
+      btnResume.onclick = () => send({ type: "queue_resume" });
+      acts.appendChild(btnResume);
+    }
+    const btnClear = el("button", "q-btn", "清空排隊");
+    btnClear.type = "button";
+    btnClear.onclick = () => { if (confirm(`確定要清空排隊中的 ${items.length} 筆任務？`)) send({ type: "queue_clear" }); };
+    acts.appendChild(btnClear);
+    p.append(info, acts);
+    bar.appendChild(p);
+  }
+  if (items.length) {
+    const list = el("div", "queue-items");
+    list.appendChild(el("span", "q-label", `排隊中 (${items.length})`));
+    items.forEach((it, idx) => {
+      const mine = it.client_id && it.client_id === S.clientId;
+      const chip = el("span", "queue-item" + (mine ? " mine" : ""));
+      chip.appendChild(el("span", "q-pos", `#${idx + 1}`));
+      chip.appendChild(el("span", "q-who", it.name || "操作員"));
+      chip.appendChild(el("span", "q-txt", it.text));
+      if (mine) {
+        const x = el("button", "q-cancel", "✕");
+        x.type = "button"; x.title = "取消這筆排隊"; x.setAttribute("aria-label", "取消排隊");
+        x.onclick = () => send({ type: "queue_cancel", id: it.id });
+        chip.appendChild(x);
+      }
+      list.appendChild(chip);
+    });
+    bar.appendChild(list);
+  }
 }
 function mkCam(root, c) {
   return { root, conf: c, live: $("img.live", root), frozen: $("img.frozen", root), canvas: $("canvas.overlay", root),
@@ -100,12 +198,13 @@ function onDino(m) {
 // ── 對話 ─────────────────────────────────────────────────────────
 function chatBox() { $("#chat-empty").classList.add("hidden"); return $("#messages"); }
 function scroll(box) { box.scrollTop = box.scrollHeight; }
-function addUser(text, source) {
-  // source：排程觸發的指令（排程名稱）；看得出車子為什麼自己動了
+function addUser(text, source, sender) {
+  // source：排程觸發的指令（排程名稱）；sender：操作員暱稱
   const box = chatBox(), m = el("div", "msg user" + (source ? " sched" : "")), av = el("span", "avatar");
   av.appendChild(icon(source ? "list" : "user"));
   const b = el("div", "bubble");
   if (source) b.appendChild(el("span", "tag", "排程：" + source));
+  else if (sender) b.appendChild(el("span", "tag", sender));
   b.appendChild(document.createTextNode(text));
   m.append(av, b); box.appendChild(m); scroll(box);
 }
@@ -194,9 +293,20 @@ function onAgent(m) {
   scroll(tl);
 }
 function clearThinking() { if (S.thinking) { S.thinking.remove(); S.thinking = null; } }
+function renderBusyLabel() {
+  const l = $("#busy-label"); if (!l) return;
+  l.innerHTML = "";
+  if (S.busy) {
+    const who = S.queue.current && S.queue.current.name ? ` · ${S.queue.current.name}` : "";
+    l.append(el("span", "spin"), document.createTextNode(`執行中${who}`));
+  } else if (S.queue.paused && S.queue.items.length) {
+    l.appendChild(document.createTextNode(`排隊暫停 (${S.queue.items.length})`));
+  }
+}
 function setBusy(b) {
   S.busy = b; $("#stop").classList.toggle("active", b);
-  const l = $("#busy-label"); l.innerHTML = ""; if (b) l.append(el("span", "spin"), document.createTextNode("執行中"));
+  renderBusyLabel();
+  updatePromptHint();
 }
 function addDinoThumb(m) {
   const cv = el("canvas"); const img = new Image();
@@ -230,14 +340,26 @@ function onRobot(m) {
   if (m.busy !== S.busy) setBusy(!!m.busy);
 }
 // 車子有沒有連上（UI server 跟車子的連線；不是瀏覽器跟 UI server 的連線）
-const PROMPT_HINT = { on: "輸入指令，例如：走到紙箱前面", off: "車子沒連上：可以查記憶、管排程，例如：今天巡檢有什麼異常？" };
+const PROMPT_HINT = {
+  on: "輸入指令，例如：走到紙箱前面",
+  busy: "執行中・輸入指令會自動加入排隊",
+  paused: "排隊暫停中・輸入指令會加入排隊，按「繼續下一筆」才執行",
+  off: "車子沒連上：可以查記憶、管排程，例如：今天巡檢有什麼異常？",
+};
+function updatePromptHint() {
+  const inp = $("#prompt"); if (!inp) return;
+  if (S.online === false) inp.placeholder = PROMPT_HINT.off;
+  else if (S.queue.paused && S.queue.items.length) inp.placeholder = PROMPT_HINT.paused;
+  else if (S.busy) inp.placeholder = PROMPT_HINT.busy;
+  else inp.placeholder = PROMPT_HINT.on;
+}
 function setOnline(on) {
   if (S.online === on) return;
   S.online = on;
   $("#offline-banner").classList.toggle("hidden", on);
   document.body.classList.toggle("offline", !on);
   if (S.ws && S.ws.readyState === 1) setStat("#conn", on ? "已連線" : "車子沒連上", on ? "ok" : "bad");
-  $("#prompt").placeholder = on ? PROMPT_HINT.on : PROMPT_HINT.off;
+  updatePromptHint();
 }
 
 // ── 畫框 ─────────────────────────────────────────────────────────
@@ -332,6 +454,18 @@ $("#composer").addEventListener("submit", (e) => {
   send({ type: "prompt", text: t }); $("#prompt").value = "";
 });
 $("#stop").addEventListener("click", () => send({ type: "stop" }));
+const userNameInput = $("#user-name");
+if (userNameInput) {
+  if (S.userName) userNameInput.value = S.userName;
+  const commitName = () => {
+    const v = userNameInput.value.trim().slice(0, 20);
+    S.userName = v;
+    try { localStorage.setItem("nooa-user-name", v); } catch (e) { /* ignore */ }
+    sendIdentify();
+  };
+  userNameInput.addEventListener("change", commitName);
+  userNameInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); userNameInput.blur(); } });
+}
 $("#yolo-always").addEventListener("change", () => send({ type: "yolo_always", enabled: $("#yolo-always").checked }));
 // E-STOP：任何時候都能按（不管 agent 有沒有在跑）；Esc 也可以
 $("#estop").addEventListener("click", () => send({ type: "estop" }));

@@ -25,7 +25,9 @@ import io
 import ipaddress
 import json
 import os
+import re
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -46,6 +48,25 @@ from robot.skills import RobotSkills                                  # noqa: E4
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 STATIC = HERE / "static"
+
+
+DEFAULT_QUEUE_MAX_TOTAL = 5
+DEFAULT_QUEUE_MAX_PER_USER = 2
+DEFAULT_QUEUE_NEXT_DELAY_S = 0.5
+
+
+def _sanitize_client_id(raw) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw.strip())
+    return cleaned[:32]
+
+
+def _sanitize_name(raw, fallback: str) -> str:
+    if not isinstance(raw, str):
+        return fallback
+    cleaned = " ".join(raw.strip().split())
+    return cleaned[:20] if cleaned else fallback
 
 
 class Hub:
@@ -77,6 +98,14 @@ class App:
         self.estopped = False          # 緊急停止鎖住（重連後也要保持）
         self.turn: asyncio.Task | None = None
         self.turn_label = ""                         # 正在跑的是誰的指令（操作員／排程「巡檢」）
+        self._clients_info: dict[web.WebSocketResponse, dict] = {}
+        self.queue: list[dict] = []                  # 多人排隊佇列（FIFO）
+        self.current_task: dict | None = None        # 目前執行中任務的發起者與內容
+        self.queue_paused = False                    # 手動按停或異常時暫停佇列，不自動續跑
+        self.queue_pause_reason = ""
+        self._manual_stop_by: str | None = None
+        self._next_queue_id = 1
+        self._drain_task: asyncio.Task | None = None
         self.frames: dict[str, dict] = {}            # 相機 id → 最新一張（JPEG bytes、時間）
         self.sent_at: dict[str, float] = {}
         self.cam_watched_at = float("-inf")          # 最後一次有瀏覽器開著網頁（monotonic）；沒人看就不收相機
@@ -155,6 +184,90 @@ class App:
     def busy(self) -> bool:
         return self.turn is not None and not self.turn.done()
 
+    # ── 多人身分與排隊佇列 ──
+    def _client_info(self, ws) -> dict:
+        info = self._clients_info.get(ws)
+        if info is None:
+            cid = uuid.uuid4().hex[:8]
+            info = {"client_id": cid, "name": f"操作員-{cid[:4].upper()}"}
+            self._clients_info[ws] = info
+        return info
+
+    def queue_state(self) -> dict:
+        return {
+            "type": "queue",
+            "current": dict(self.current_task) if self.current_task else None,
+            "items": [dict(x) for x in self.queue],
+            "paused": self.queue_paused,
+            "pause_reason": self.queue_pause_reason,
+            "online_users": len(self.hub.clients),
+        }
+
+    def broadcast_queue(self) -> None:
+        self.hub.broadcast(self.queue_state())
+
+    def _cancel_drain(self) -> None:
+        if self._drain_task is not None and not self._drain_task.done():
+            self._drain_task.cancel()
+        self._drain_task = None
+
+    def _clear_queue(self) -> int:
+        self._cancel_drain()
+        n = len(self.queue)
+        self.queue.clear()
+        self.queue_paused = False
+        self.queue_pause_reason = ""
+        return n
+
+    def _request_stop(self, by_name: str, forced: bool = False) -> None:
+        if not self.busy() or self.agent is None:
+            return
+        self._manual_stop_by = by_name
+        self.agent.request_stop()
+        cur = self.current_task or {}
+        who = cur.get("name") or "目前任務"
+        msg = (f"[ui] {by_name} 強制中斷了 {who} 的任務，正在停止…"
+               if forced else f"[ui] 收到 {by_name} 的「停」，正在停止…")
+        self.push({"type": "log", "t": time.time(), "text": msg})
+        if forced:
+            self.push({"type": "sys", "t": time.time(), "text": f"{by_name} 已強制中斷 {who} 的任務"})
+
+    def _start_user_turn(self, text: str, client_id: str | None = None, name: str = "操作員") -> None:
+        self._cancel_drain()
+        self._manual_stop_by = None
+        self.turn_label = f"{name} 的指令"
+        self.current_task = {
+            "text": text,
+            "client_id": client_id,
+            "name": name,
+            "source": None,
+            "t": time.time(),
+        }
+        self.broadcast_queue()
+        self.turn = asyncio.ensure_future(self.run_turn(text, sender=name, client_id=client_id))
+
+    def _schedule_drain(self) -> None:
+        self._cancel_drain()
+        delay = float(self.cfg.get("queue_next_delay_s", DEFAULT_QUEUE_NEXT_DELAY_S))
+        self._drain_task = asyncio.ensure_future(self._drain_after(delay))
+
+    async def _drain_after(self, delay: float) -> None:
+        try:
+            if self.turn is not None and not self.turn.done():
+                await asyncio.gather(self.turn, return_exceptions=True)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._start_next_from_queue()
+        except asyncio.CancelledError:
+            pass
+
+    def _start_next_from_queue(self) -> bool:
+        if self.busy() or self.estopped or self.queue_paused or self.agent is None or not self.queue:
+            return False
+        nxt = self.queue.pop(0)
+        self._start_user_turn(nxt["text"], client_id=nxt["client_id"], name=nxt["name"])
+        return True
+
     async def _wake_yolo_once(self) -> None:
         if self.be is None or not hasattr(self.be, "_wake_follower") or not self.be.ros.alive:
             return
@@ -207,11 +320,16 @@ class App:
                 self.go_offline(f"連不上車子（{e!r}）")
             return False
 
-    async def estop(self) -> None:
-        """E-STOP：先鎖住、中斷 agent，再叫車停（零速度、跟隨停、取消所有 Nav2 目標）。
+    async def estop(self, by_name: str | None = None) -> None:
+        """E-STOP：先鎖住、清空排隊佇列、中斷 agent，再叫車停（零速度、跟隨停、取消所有 Nav2 目標）。
         agent 的連線卡住時另開一條新連線送。"""
         self.estopped = True
-        self.push({"type": "estop", "t": time.time(), "on": True, "text": "緊急停止：送出停車指令…"})
+        dropped = self._clear_queue()
+        who = f"（由 {by_name} 觸發）" if by_name else ""
+        self.push({"type": "estop", "t": time.time(), "on": True, "text": f"緊急停止{who}：送出停車指令…"})
+        if dropped:
+            self.push({"type": "sys", "t": time.time(), "text": f"因緊急停止，已清空排隊中的 {dropped} 筆任務"})
+        self.broadcast_queue()
         if self.agent is not None and self.turn is not None and not self.turn.done():
             self.agent.request_stop()
         out = None
@@ -248,12 +366,14 @@ class App:
             text += "（送的途中已解除急停）"
         self.push({"type": "estop", "t": time.time(), "on": self.estopped, "text": text})
 
-    def estop_release(self) -> None:
+    def estop_release(self, by_name: str | None = None) -> None:
         self.estopped = False
         if self.be is not None:
             self.be.estop_release()
-        self.on_log("[ui] E-STOP 解除")
-        self.push({"type": "estop", "t": time.time(), "on": False, "text": "緊急停止已解除"})
+        who = f"（由 {by_name} 操作）" if by_name else ""
+        self.on_log(f"[ui] E-STOP 解除{who}")
+        self.push({"type": "estop", "t": time.time(), "on": False, "text": f"緊急停止已解除{who}"})
+        self.broadcast_queue()
 
     async def _vslam_up(self) -> bool:
         try:
@@ -472,6 +592,7 @@ class App:
             await asyncio.sleep(3.0)
 
     async def stop(self, _app=None) -> None:
+        self._cancel_drain()
         if self.turn and not self.turn.done():
             self.agent.request_stop()
             await asyncio.sleep(1.0)
@@ -505,10 +626,24 @@ class App:
             return "E-STOP is on"
         if self.turn is not None and not self.turn.done():
             return f"busy with {self.turn_label or 'another request'}"
+        if self.queue_paused:
+            return "queue is paused for operator review"
+        if self.queue:
+            return f"busy with {len(self.queue)} queued operator request(s)"
         return None
 
     def _schedule_start(self, job):
+        self._cancel_drain()
+        self._manual_stop_by = None
         self.turn_label = f"排程「{job.name}」"
+        self.current_task = {
+            "text": job.prompt,
+            "client_id": None,
+            "name": f"排程：{job.name}",
+            "source": job.name,
+            "t": time.time(),
+        }
+        self.broadcast_queue()
         self.turn = asyncio.ensure_future(self._scheduled_turn(job))
         return self.turn
 
@@ -525,20 +660,52 @@ class App:
         return status, message
 
     # ── 對話 ──
-    async def run_turn(self, text: str, source: str | None = None) -> tuple[str, str, int]:
+    async def run_turn(self, text: str, source: str | None = None,
+                       sender: str | None = None, client_id: str | None = None) -> tuple[str, str, int]:
         """跑一句話（操作員打的，或排程 source 觸發的）。回傳 (status, message, 做了幾步) 給排程記錄。"""
-        self.push({"type": "user", "t": time.time(), "text": text, "source": source})
+        self.push({"type": "user", "t": time.time(), "text": text, "source": source,
+                   "sender": sender, "client_id": client_id})
+        status = "failed"
+        final: dict | None = None
         try:
             r = await self.agent.handle(text)
+            status = r.status
+            final = r.final if isinstance(r.final, dict) else None
             self.push({"type": "result", "t": time.time(), "status": r.status, "message": r.message,
-                       "final": r.final, "seconds": r.seconds, "steps": len(r.steps)})
+                       "final": r.final, "seconds": r.seconds, "steps": len(r.steps), "sender": sender})
             return r.status, r.message, len([s for s in r.steps if s.skill not in ("finish", "ask_operator")])
         except Exception as e:
             self.on_log(f"[ui] 這句話執行失敗：{e!r}")
             hint = ("；跟車子的連線斷了，正在自動重連，請稍後再試一次"
                     if self.online and self.be is not None and not self.be.ros.alive else "")
-            self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}{hint}"})
+            self.push({"type": "result", "t": time.time(), "status": "stopped", "message": f"執行失敗：{e!r}{hint}",
+                       "sender": sender})
             return "failed", repr(e), 0
+        finally:
+            manual_stop_by = self._manual_stop_by
+            self._manual_stop_by = None
+            self.current_task = None
+            if self.queue and not self.estopped:
+                pause_reason = None
+                if manual_stop_by:
+                    pause_reason = f"已由 {manual_stop_by} 手動停止，請確認後再繼續排隊"
+                elif status == "stopped":
+                    pause_reason = "上一筆任務已中止，請確認後再繼續排隊"
+                elif status == "failed":
+                    pause_reason = "上一筆任務執行失敗，請確認後再繼續排隊"
+                elif status == "asked":
+                    who = sender or "操作員"
+                    pause_reason = f"Agent 正在等待 {who} 回覆，已暫停後續排隊"
+                elif final and final.get("localization_ok") is False:
+                    pause_reason = "定位異常，已暫停後續排隊"
+                if pause_reason:
+                    self.queue_paused = True
+                    self.queue_pause_reason = pause_reason
+                    self.push({"type": "sys", "t": time.time(),
+                               "text": f"排隊已暫停（剩餘 {len(self.queue)} 筆）：{pause_reason}"})
+                elif status == "done" and not self.queue_paused:
+                    self._schedule_drain()
+            self.broadcast_queue()
 
     async def handle_ws(self, request: web.Request) -> web.StreamResponse:
         origin = request.headers.get("Origin")
@@ -549,13 +716,17 @@ class App:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
         await ws.prepare(request)
         self.hub.clients.add(ws)
+        info = self._client_info(ws)
         try:
             await self.hub.send(ws, {"type": "hello", "config": {
                 "cameras": [{k: c.get(k) for k in ("id", "name", "enabled", "yolo")} for c in self.cfg["cameras"]],
                 "yolo_tools": self.cfg["yolo_tools"], "dino_tools": self.cfg["dino_tools"],
                 "overlay_hold_s": self.cfg["overlay_hold_s"], "dry_run": self.args.dry_run,
                 "online": self.online if self.agent is not None else None},
+                "client": dict(info),
+                "queue": self.queue_state(),
                 "history": self.history})
+            self.broadcast_queue()
             async for m in ws:
                 if m.type != WSMsgType.TEXT:
                     continue
@@ -568,37 +739,132 @@ class App:
                 await self._on_ws_message(ws, d)
         finally:
             self._yolo_watchers.discard(ws)
+            self._clients_info.pop(ws, None)
             self.hub.clients.discard(ws)
+            self.broadcast_queue()
         return ws
 
     async def _on_ws_message(self, ws, d: dict) -> None:
+        info = self._client_info(ws)
+        msg_type = d.get("type")
         text = d.get("text") if isinstance(d.get("text"), str) else ""
-        busy = self.turn is not None and not self.turn.done()
-        if d.get("type") == "estop":
-            asyncio.ensure_future(self.estop())
-        elif d.get("type") == "estop_release":
-            self.estop_release()
-        elif d.get("type") == "yolo_always":
+        busy = self.busy()
+        if msg_type == "identify":
+            cid = _sanitize_client_id(d.get("client_id"))
+            if cid:
+                info["client_id"] = cid
+            fallback = f"操作員-{info['client_id'][:4].upper()}"
+            info["name"] = _sanitize_name(d.get("name"), fallback)
+            for item in self.queue:
+                if item.get("client_id") == info["client_id"]:
+                    item["name"] = info["name"]
+            if self.current_task and self.current_task.get("client_id") == info["client_id"]:
+                self.current_task["name"] = info["name"]
+            await self.hub.send(ws, {"type": "identified", "client": dict(info)})
+            self.broadcast_queue()
+        elif msg_type == "estop":
+            asyncio.ensure_future(self.estop(by_name=info["name"]))
+        elif msg_type == "estop_release":
+            self.estop_release(by_name=info["name"])
+        elif msg_type == "yolo_always":
             if d.get("enabled"):
                 self._yolo_watchers.add(ws)
                 asyncio.ensure_future(self._wake_yolo_once())
             else:
                 self._yolo_watchers.discard(ws)
-        elif d.get("type") == "stop" or (d.get("type") == "prompt" and busy and is_stop(text)):
-            if busy:
-                self.agent.request_stop()
-                self.push({"type": "log", "t": time.time(), "text": "[ui] 收到「停」，正在停止…"})
-        elif d.get("type") == "prompt" and text.strip():
-            if busy:
-                what = self.turn_label if self.turn_label.startswith("排程") else "上一句"
-                await self.hub.send(ws, {"type": "busy", "text": f"還在執行{what}；要中斷請按「停」"})
-            elif self.estopped:
+        elif msg_type == "stop":
+            if not busy:
+                return
+            is_owner = bool(self.current_task and self.current_task.get("client_id") == info["client_id"])
+            force = bool(d.get("force"))
+            if is_owner or force:
+                self._request_stop(by_name=info["name"], forced=(not is_owner))
+            else:
+                cur = self.current_task or {}
+                await self.hub.send(ws, {
+                    "type": "stop_confirm",
+                    "owner": cur.get("name") or "其他操作員",
+                    "text": cur.get("text") or "",
+                })
+        elif msg_type == "queue_cancel":
+            qid = d.get("id")
+            idx = next((i for i, item in enumerate(self.queue) if item["id"] == qid), None)
+            if idx is None:
+                return
+            item = self.queue[idx]
+            is_owner = item.get("client_id") == info["client_id"]
+            if not (is_owner or d.get("force")):
+                await self.hub.send(ws, {"type": "busy", "text": f"這筆是 {item['name']} 排的，不能直接取消"})
+                return
+            self.queue.pop(idx)
+            if not self.queue:
+                self.queue_paused = False
+                self.queue_pause_reason = ""
+            self.on_log(f"[ui] {info['name']} 取消了排隊任務：{item['text']}")
+            self.broadcast_queue()
+        elif msg_type == "queue_resume":
+            if self.estopped:
+                await self.hub.send(ws, {"type": "busy", "text": "緊急停止中；要先按「解除急停」才能繼續排隊"})
+                return
+            if not self.queue:
+                self.queue_paused = False
+                self.queue_pause_reason = ""
+                self.broadcast_queue()
+                return
+            self.queue_paused = False
+            self.queue_pause_reason = ""
+            self.push({"type": "sys", "t": time.time(), "text": f"{info['name']} 已恢復排隊"})
+            if not busy:
+                self._start_next_from_queue()
+            else:
+                self.broadcast_queue()
+        elif msg_type == "queue_clear":
+            n = self._clear_queue()
+            if n:
+                self.push({"type": "sys", "t": time.time(), "text": f"{info['name']} 已清空排隊（取消 {n} 筆）"})
+            self.broadcast_queue()
+        elif msg_type == "prompt" and text.strip():
+            clean = text.strip()
+            if busy and is_stop(clean):
+                is_owner = bool(self.current_task and self.current_task.get("client_id") == info["client_id"])
+                if is_owner:
+                    self._request_stop(by_name=info["name"], forced=False)
+                else:
+                    cur = self.current_task or {}
+                    await self.hub.send(ws, {
+                        "type": "stop_confirm",
+                        "owner": cur.get("name") or "其他操作員",
+                        "text": cur.get("text") or "",
+                    })
+                return
+            if self.estopped:
                 await self.hub.send(ws, {"type": "busy", "text": "緊急停止中；要先按「解除急停」才能下指令"})
             elif self.agent is None:
                 await self.hub.send(ws, {"type": "busy", "text": "agent 還在啟動，請過幾秒再試"})
+            elif busy or self.queue_paused or self.queue:
+                max_total = int(self.cfg.get("queue_max_total", DEFAULT_QUEUE_MAX_TOTAL))
+                max_user = int(self.cfg.get("queue_max_per_user", DEFAULT_QUEUE_MAX_PER_USER))
+                user_count = sum(1 for item in self.queue if item.get("client_id") == info["client_id"])
+                if len(self.queue) >= max_total:
+                    await self.hub.send(ws, {"type": "busy", "text": f"排隊已滿（最多 {max_total} 筆），請稍候再試"})
+                elif user_count >= max_user:
+                    await self.hub.send(ws, {"type": "busy", "text": f"你最多只能同時排隊 {max_user} 筆指令"})
+                else:
+                    item = {
+                        "id": self._next_queue_id,
+                        "text": clean,
+                        "client_id": info["client_id"],
+                        "name": info["name"],
+                        "t": time.time(),
+                    }
+                    self._next_queue_id += 1
+                    self.queue.append(item)
+                    pos = len(self.queue)
+                    note = "（佇列目前暫停中，按「繼續下一筆」才會執行）" if self.queue_paused else ""
+                    await self.hub.send(ws, {"type": "busy", "text": f"已加入排隊（第 {pos} 位）：{clean}{note}"})
+                    self.broadcast_queue()
             else:
-                self.turn_label = "操作員的指令"
-                self.turn = asyncio.ensure_future(self.run_turn(text.strip()))
+                self._start_user_turn(clean, client_id=info["client_id"], name=info["name"])
 
 
 async def _close(be) -> None:
