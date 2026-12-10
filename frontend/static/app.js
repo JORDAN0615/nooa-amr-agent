@@ -24,7 +24,10 @@ const S = {
 function connect() {
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   S.ws = ws;
-  ws.onopen = () => { S.online = null; setStat("#conn", "已連線", "ok"); };      // hello／robot 會再說車子有沒有連上
+  ws.onopen = () => {
+    S.online = null; setStat("#conn", "已連線", "ok");
+    if ($("#yolo-always") && $("#yolo-always").checked) send({type: "yolo_always", enabled: true});
+  };      // hello／robot 會再說車子有沒有連上
   ws.onclose = () => { setStat("#conn", "重新連線中", "bad"); setTimeout(connect, 1500); };
   ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (e) { console.error(e); } };
 }
@@ -329,6 +332,7 @@ $("#composer").addEventListener("submit", (e) => {
   send({ type: "prompt", text: t }); $("#prompt").value = "";
 });
 $("#stop").addEventListener("click", () => send({ type: "stop" }));
+$("#yolo-always").addEventListener("change", () => send({ type: "yolo_always", enabled: $("#yolo-always").checked }));
 // E-STOP：任何時候都能按（不管 agent 有沒有在跑）；Esc 也可以
 $("#estop").addEventListener("click", () => send({ type: "estop" }));
 $("#estop-release").addEventListener("click", () => { if (confirm("確定車子周圍安全、要解除緊急停止？")) send({ type: "estop_release" }); });

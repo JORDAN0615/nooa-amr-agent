@@ -82,6 +82,8 @@ class App:
         self.cam_watched_at = float("-inf")          # 最後一次有瀏覽器開著網頁（monotonic）；沒人看就不收相機
         self.history: list[dict] = []                # 新開的瀏覽器補看最近的事件
         self.yolo_last: dict | None = None
+        self._yolo_watchers: set = set()             # 勾選「一直顯示 YOLO 框」的瀏覽器連線（自動喚醒車上 lazy YOLO）
+        self._last_yolo_wake = 0.0
 
     # ── 事件 ──
     def push(self, msg: dict, keep: bool = True) -> None:
@@ -153,11 +155,19 @@ class App:
     def busy(self) -> bool:
         return self.turn is not None and not self.turn.done()
 
+    async def _wake_yolo_once(self) -> None:
+        if self.be is None or not hasattr(self.be, "_wake_follower") or not self.be.ros.alive:
+            return
+        self._last_yolo_wake = time.monotonic()
+        await self.be._wake_follower(ttl_s=18.0)
+
     async def robot_loop(self) -> None:
         next_try = 0.0
         while True:
             await asyncio.sleep(1.0)
             self.robot_tick()
+            if self._yolo_watchers and time.monotonic() - self._last_yolo_wake >= 8.0:
+                await self._wake_yolo_once()
             if self._ready is None and (self.be is None or not self.be.ros.alive) and time.monotonic() >= next_try:
                 if not await self.try_connect():                 # 沒連上或連線斷了：重連；連不上就用離線模式
                     next_try = time.monotonic() + 3.0
@@ -557,6 +567,7 @@ class App:
                     continue
                 await self._on_ws_message(ws, d)
         finally:
+            self._yolo_watchers.discard(ws)
             self.hub.clients.discard(ws)
         return ws
 
@@ -567,6 +578,12 @@ class App:
             asyncio.ensure_future(self.estop())
         elif d.get("type") == "estop_release":
             self.estop_release()
+        elif d.get("type") == "yolo_always":
+            if d.get("enabled"):
+                self._yolo_watchers.add(ws)
+                asyncio.ensure_future(self._wake_yolo_once())
+            else:
+                self._yolo_watchers.discard(ws)
         elif d.get("type") == "stop" or (d.get("type") == "prompt" and busy and is_stop(text)):
             if busy:
                 self.agent.request_stop()
