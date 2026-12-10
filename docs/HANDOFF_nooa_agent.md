@@ -122,7 +122,7 @@ uv run python -m robot.test.live_detectors "cardboard box" person   # 只看 YOL
 ### 框物體改用偵測模型（2026-11-27）
 
 - **原因**：deepseek 直接回答框座標很不準（真車照片：遠處水壺框到下方 80 px 的地板，近的回答找不到）。
-- **現在**：`object_nav.detector.enabled: true` → `DetectorLocator`：sky（172.17.5.205:8095）上的 Grounding DINO tiny 服務（`detector/detect_server.py`）列候選框 → 丟掉標籤不對、框太大、沒深度、距離／高度不合理、說「地上的」卻離地 > 0.5 m 的 → 剩一個直接用，剩多個才請 VLM（`CandidatePicker`）看編號圖挑。英文描述自己拆位置詞（不給 DINO，否則它會框整片地板）；中文才花一次模型呼叫翻譯。偵測服務連不到 → 清楚的錯誤；把 `enabled` 關掉就回到只用 VLM。
+- **現在**：`object_nav.detector.enabled: true` → `DetectorLocator`：sky（172.17.5.205:8095）上的 Grounding DINO tiny 服務（`detector/detect_server.py`）列候選框 → 丟掉標籤不對、框太大、沒深度、距離／高度不合理、說「地上的」卻離地 > 0.5 m 的 → 剩下的每次都請 VLM 審核員（`CandidateChecker`）看編號圖＋每個框的放大圖，逐項比對種類、顏色、數量、左右，全部符合才用（2026-12-10 起；DINO 分不清顏色，紅椅子曾被當成紫色）。英文描述自己拆位置詞（不給 DINO，否則它會框整片地板）；中文才花一次模型呼叫翻譯。偵測服務連不到 → 清楚的錯誤；把 `enabled` 關掉就回到只用 VLM。
 - **兩張真車照片的比較**（`vlm_test/dino_eval.py`、`vlm_test/nanoowl_eval.py`，結果圖在 `runs/object_images/*_dino.jpg`）：
 
   | | 近的水壺 | 遠的水壺（十幾 px） | 每張 |

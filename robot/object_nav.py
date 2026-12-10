@@ -1,7 +1,7 @@
 """看到東西就走過去：相機彩色 + 深度 → 物體在 map 的座標 → 停在物體前面、面向它。
 
 三顆相機（2026-12-08）：前、左、右三顆都拍（彩色＋深度）、都給偵測模型看。拍照一顆一顆來，拍下一顆時同時偵測上一顆。
-前方有候選就用前方，沒有才用左右裡分數最高的；剩好幾個候選時只在選定那顆請 VLM 挑。每顆相機各用自己的深度和
+前方有候選就用前方，沒有才用左右裡分數最高的；VLM 審核一顆一顆來（前方先），沒通過就換下一顆。每顆相機各用自己的深度和
 安裝位置算，所以左右相機看到的東西，座標、停車點、導航都跟前方一樣。不三顆同時拍：深度圖很大，同時傳會擠住車子的
 TF（見 _find_with_cameras）。只有偵測模型（DetectorLocator）會找左右；只用 VLM 的備用模式、預設相機不是三顆之一
 （例如 Orbbec）時只看那一顆。
@@ -13,9 +13,10 @@ TF（見 _find_with_cameras）。只有偵測模型（DetectorLocator）會找�
 分層（跟 recovery_agent 一樣：模型提出，確定性程式驗證）：
   框物體（兩種，設定檔 object_nav.detector.enabled 選）：
     偵測模型（預設）：Grounding DINO 服務（detector/detect_server.py）列出所有候選框 → 這裡用規則和深度
-      篩掉不合理的（標籤不對、框太大、沒深度、太遠、說「地上的」卻離地太高）→ 剩一個就用；
-      剩好幾個才請 VLM（CandidatePicker）看編號圖挑一個。VLM 框座標很不準（2026-11-27 框到旁邊 80 px
-      的地板），DINO 框得準（差 1～2 px）但不知道要哪一個，所以分工。
+      篩掉不合理的（標籤不對、框太大、沒深度、太遠、說「地上的」卻離地太高）→ 剩下的每次都請 VLM 審核員
+      （CandidateChecker）看編號圖＋每個框的放大圖，逐項比對要求（種類、顏色、數量、左右…），全部符合才用，
+      一個都不符合就算沒找到。VLM 框座標很不準（2026-11-27 框到旁邊 80 px 的地板），DINO 框得準（差 1～2 px）
+      但分不清顏色、數量（2026-12-10 紅椅子被當成「two purple chairs」，而且它的標籤就是查詢字串本身），所以分工。
     只用 VLM：ObjectLocator（NOOA Predict）直接回答框，偵測服務連不到時的備用。
   System 1  這裡的確定性程式：
               ① 車子停著時拍一組彩色、深度、CameraInfo，並記下拍照當下的位置（前後比對，動了就不算）
@@ -123,22 +124,43 @@ async def parse_query(text: str, llm) -> ParsedQuery:
     return await QueryParser(llm=llm).parse(text)
 
 
-class Pick(BaseModel):
-    index: int | None = Field(description="Number of the box that is the requested object, or null if none is.")
+class AttributeCheck(BaseModel):
+    attribute: str = Field(description="One thing the request asks for, e.g. 'kind: chair', 'colour: purple', "
+                                       "'count: two', 'position: left'.")
+    seen: str = Field(description="What the box actually shows for this attribute, e.g. 'red'.")
+    ok: bool = Field(description="True only if it matches. A close shade counts (red / pink, grey / silver); a "
+                                 "different colour does not (red is not purple, blue is not green).")
+
+
+class Verdict(BaseModel):
+    index: int | None = Field(description="Number of the box where EVERY attribute matches, or null if none does.")
+    checks: list[AttributeCheck] = Field(description="Every attribute of the request, checked against the chosen "
+                                                     "box, or against the closest box if index is null.")
+    seen_as: str = Field(description="Short English description of what that box really shows, e.g. "
+                                     "'two red chairs'.")
     reason: str
 
 
-class CandidatePicker(Agent):
-    """You choose which detected object a robot operator means."""
+class CandidateChecker(Agent):
+    """You check which detected box, if any, really is the object a robot operator asked for. An object detector
+    proposed the boxes. It finds things well but is often wrong about colour, count and other details, and it
+    labels every box with the request's own words, so check every detail yourself. Rejecting every box is a
+    normal, correct answer when none matches."""
 
     @strategy(PredictStrategy())
-    async def pick(self, image: Image, request: str, candidates: list[dict]) -> Pick:
-        """`image` is a photo from one of the robot's cameras (front, left or right) with numbered boxes drawn
-        on it. `candidates` lists each box's number, detector label and score, distance from the robot and
-        height above the floor (meters), and `position_in_photo` (where the box's center is, left to right in
-        the photo; for the front camera the photo's left is the robot's left).
-        Use `position_in_photo` for left / right / middle in `request`.
-        Return the number of the box that best matches `request`, or null if none of them is it."""
+    async def check(self, image: Image, request: str, candidates: list[dict]) -> Verdict:
+        """`image` has two parts. TOP: a photo from one of the robot's cameras (front, left or right) with
+        numbered yellow boxes drawn on it. BOTTOM: an enlarged crop of each numbered box (up to 4), cut from the
+        photo before the boxes were drawn; judge colours and details from the crops. The yellow boxes and
+        numbers are not part of the scene.
+        `candidates` lists each box's number, detector score, distance from the robot and height above the
+        floor (meters), and `position_in_photo` (left to right in the photo; for the front camera the photo's
+        left is the robot's left).
+        1. List every attribute `request` asks for: kind of object, colour, count, material, size, what it is
+           on or next to, left / right / middle (use `position_in_photo`).
+        2. Compare each box with every attribute.
+        3. `index` = the box where every attribute matches; if several do, the best one. If none does, null.
+        `checks` = those attributes for the chosen box (or the closest box when index is null)."""
         ...
 
 
@@ -174,8 +196,51 @@ def _post_json(url: str, obj: dict, timeout: float) -> dict:
         return json.loads(r.read())
 
 
+MAX_CROPS = 4          # 審核圖下方最多放幾個候選的放大圖
+
+
+def _review_image(image_path: Path, cands: list[dict], width: int = 1280, cell: int = 320) -> tuple[Path, int]:
+    """給審核員看的一張圖（NOOA 一次附一張最穩）：上面整張照片＋黃色編號框，下面前 MAX_CROPS 個候選的放大圖。
+    放大圖從沒畫框的原圖裁：紅框畫在紅椅子上會干擾顏色判斷；遠處的小框縮成整張看不清楚（2026-12-10 紅椅子被當紫色）。
+    存成 <照片>_review.jpg（事後查審核員看到什麼）。回傳 (圖的路徑, 原照片寬度)。"""
+    from PIL import Image as PImage, ImageDraw, ImageFont
+    src = PImage.open(image_path).convert("RGB")
+    s = width / src.width
+    top = src.resize((width, round(src.height * s)))
+    n = min(len(cands), MAX_CROPS)
+    out = PImage.new("RGB", (width, top.height + (cell if n else 0)), (40, 40, 40))
+    out.paste(top, (0, 0))
+    d = ImageDraw.Draw(out)
+    fs = max(16, width // 30)
+    try:
+        font = ImageFont.load_default(size=fs)
+    except TypeError:                              # 舊 Pillow 沒有 size
+        font = ImageFont.load_default()
+
+    def label(x, y, text):
+        d.rectangle([x, y, x + fs * 0.7 * len(text) + 10, y + fs + 6], fill=(255, 220, 0))
+        d.text((x + 5, y), text, fill=(0, 0, 0), font=font)
+
+    for i, c in enumerate(cands, 1):
+        x1, y1, x2, y2 = [v * s for v in c["box"]]
+        d.rectangle([x1, y1, x2, y2], outline=(255, 220, 0), width=3)
+        label(min(max(0, x1), width - fs * 2), y1 - fs - 8 if y1 - fs - 8 >= 0 else y1 + 4, str(i))
+    for i, c in enumerate(cands[:n], 1):
+        x1, y1, x2, y2 = c["box"]
+        m = max(20, 0.15 * max(x2 - x1, y2 - y1))  # 留一點邊，看得到周圍
+        crop = src.crop((max(0, x1 - m), max(0, y1 - m), min(src.width, x2 + m), min(src.height, y2 + m)))
+        k = (cell - 8) / max(crop.size)            # 縮放到剛好放進格子（小框放大、大框縮小）
+        crop = crop.resize((max(1, round(crop.width * k)), max(1, round(crop.height * k))))
+        cx = (i - 1) * (width // MAX_CROPS)
+        out.paste(crop, (cx + 4 + (cell - 8 - crop.width) // 2, top.height + 4 + (cell - 8 - crop.height) // 2))
+        label(cx + 4, top.height + 4, str(i))
+    p = image_path.with_name(image_path.stem + "_review.jpg")
+    out.save(p, quality=90)
+    return p, src.width
+
+
 class DetectorLocator:
-    """偵測服務列候選框 → 規則 + 深度篩選 → 還剩多個才請 VLM 挑。"""
+    """偵測服務列候選框 → 規則 + 深度篩選 → VLM 審核員逐項比對（每次都審）。"""
 
     def __init__(self, url: str, llm=None):
         self.url, self.llm = url.rstrip("/"), llm
@@ -189,44 +254,34 @@ class DetectorLocator:
         except Exception as e:
             raise RobotError(f"Object detector at {self.url} did not answer ({e!r}).") from e
 
-    async def pick(self, image_path: Path, request: str, cands: list[dict], timeout: float) -> int | None:
-        """回傳 cands 的索引；沒有模型、模型掛掉或逾時就回傳分數最高的（cands 已依分數排序）。"""
+    async def review(self, image_path: Path, request: str, cands: list[dict], timeout: float) -> int | None:
+        """VLM 審核（每次都審，只有一個候選也審）：回傳通過的 cands 索引，都不是就 None。
+        self.last["review"] 記下審核結果，verified = True（審過、通過）/ False（審過、都不是）/ None（沒審）。
+        沒有模型、模型掛掉或逾時：用分數最高的（cands 已依分數排序），verified = None，跟以前一樣不會更差。
+        模型說選第 N 個、卻有一項 ok=False：程式不採用（模型提出，程式驗證）。"""
         if self.llm is None:
+            self.last["review"] = {"verified": None, "note": "no reviewer model; using the highest score"}
             return 0
-        drawn = Path(image_path).with_name(Path(image_path).stem + "_cands.jpg")
         try:
-            from PIL import Image as PImage, ImageDraw, ImageFont
-            im = PImage.open(image_path).convert("RGB")
-            d = ImageDraw.Draw(im)
-            # 編號要大：預設字約 10 px，1920 寬的照片縮給模型看時讀不到（2026-12-01 右邊的紙箱挑成左邊的）
-            fs = max(16, im.width // 25)
-            try:
-                font = ImageFont.load_default(size=fs)
-            except TypeError:                          # 舊 Pillow 沒有 size
-                font = ImageFont.load_default()
-            for i, c in enumerate(cands, 1):
-                x1, y1, x2, y2 = [round(v) for v in c["box"]]
-                d.rectangle([x1, y1, x2, y2], outline=(255, 0, 0), width=max(3, im.width // 300))
-                tx = min(max(0, x1), im.width - fs)
-                ty = y1 - fs - 8 if y1 - fs - 8 >= 0 else y1 + 4
-                d.rectangle([tx, ty, tx + fs * 0.8 * len(str(i)) + 8, ty + fs + 6], fill=(255, 0, 0))
-                d.text((tx + 4, ty), str(i), fill=(255, 255, 255), font=font)
-            im.save(drawn)
-            info = [{"number": i, "label": c["label"], "score": c["score"], "distance_m": c["distance_m"],
-                     "height_m": c["height_m"], "position_in_photo": _side(c["box"], im.width)}
+            img, w = _review_image(Path(image_path), cands)
+            info = [{"number": i, "score": c["score"], "distance_m": c["distance_m"], "height_m": c["height_m"],
+                     "position_in_photo": _side(c["box"], w), "crop": i <= MAX_CROPS}
                     for i, c in enumerate(cands, 1)]
-            p = await model_call(CandidatePicker(llm=self.llm).pick(Image.from_file(str(drawn)), request, info),
+            v = await model_call(CandidateChecker(llm=self.llm).check(Image.from_file(str(img)), request, info),
                                  timeout)
         except Exception as e:
-            self.last["pick"] = f"picker failed ({e!r}); using the highest score"
+            self.last["review"] = {"verified": None, "note": f"review failed ({e!r}); using the highest score"}
             return 0
-        self.last["pick"] = p.model_dump()
-        if p.index is None:
-            return None
-        if not 1 <= p.index <= len(cands):
-            self.last["pick"]["note"] = "index out of range; using the highest score"
-            return 0
-        return p.index - 1
+        rec = self.last["review"] = {**v.model_dump(), "image": str(img)}
+        bad = [c.attribute for c in v.checks if not c.ok]
+        if v.index is not None and not 1 <= v.index <= len(cands):
+            rec["note"] = f"index {v.index} out of range; rejected"
+            v.index = None
+        elif v.index is not None and bad:
+            rec["note"] = f"box {v.index} chosen but these do not match: {', '.join(bad)}; rejected"
+            v.index = None
+        rec["verified"] = v.index is not None
+        return None if v.index is None else v.index - 1
 
     async def candidates(self, cap: dict, target: str, backend, cfg: dict, log=print, q=None) -> dict:
         """偵測 + 規則/深度篩選，不問 VLM、不碰 self.last（三顆相機同時跑）。
@@ -266,23 +321,30 @@ class DetectorLocator:
         return {"query": q.model_dump(), "kept": kept, "rejected": rejected}
 
     async def choose(self, cap: dict, target: str, rec: dict, cfg: dict, log=print) -> "ObjectFix":
-        """candidates() 的結果 → 選一個（剩好幾個才問 VLM）。沒有就丟 NotFound。rec 會變成 self.last（存檔用）。"""
+        """candidates() 的結果 → VLM 審核選一個（每次都審）。沒有或都沒通過就丟 NotFound。rec 會變成 self.last（存檔用）。"""
         dc = {**DEFAULTS["detector"], **cfg.get("detector", {})}
         cam = cap.get("camera_name", "front")
         kept, rejected, q = rec["kept"], rec["rejected"], ParsedQuery(**rec["query"])
         self.last = _public(rec)
         if not kept:
             raise NotFound(_nothing_kept(target, q.noun, cam, rejected))
-        i = 0 if len(kept) == 1 else await self.pick(cap["color_path"], target, kept, dc["pick_timeout_s"])
+        i = await self.review(cap["color_path"], target, kept, dc["pick_timeout_s"])
+        rv = self.last["review"]
         if i is None:
-            raise NotFound(f"None of the {len(kept)} candidates the {cam} camera saw is '{target}': "
-                           f"{self.last['pick'].get('reason')}")
+            seen = f" (closest: {rv['seen_as']})" if rv.get("seen_as") else ""
+            log(f"[object]   ✗ {cam} 相機 {len(kept)} 個候選都沒通過 VLM 審核{seen}：{rv.get('note') or rv.get('reason')}")
+            raise NotFound(f"None of the {len(kept)} candidates the {cam} camera saw is '{target}'{seen}: "
+                           f"{rv.get('note') or rv.get('reason')}")
         c = kept[i]
         log(f"[object]   ✓ 選 {c['label']} {[round(v) for v in c['box']]} {c['score']}，"
-            f"{c['distance_m']} m、離地 {c['height_m']} m" + (f"（{len(kept)} 個候選，VLM 挑）" if len(kept) > 1 else ""))
+            f"{c['distance_m']} m、離地 {c['height_m']} m（{len(kept)} 個候選，"
+            + ("VLM 審核通過）" if rv["verified"] else f"沒審核：{rv.get('note')}）"))
         fix = c["fix"]
         fix.score = c["score"]
-        fix.reason = f"detector {c['label']} {c['score']}" + (f"; picked: {self.last['pick']}" if len(kept) > 1 else "")
+        fix.verified = rv["verified"]
+        fix.reason = (f"detector {c['label']} {c['score']}; "
+                      + (f"reviewed: {rv.get('seen_as')} — {rv.get('reason')}" if rv["verified"] else
+                         f"not reviewed: {rv.get('note')}"))
         return fix
 
     async def find(self, cap: dict, target: str, backend, cfg: dict, log=print, q=None) -> "ObjectFix":
@@ -362,6 +424,7 @@ class ObjectFix:
     reason: str
     camera: str = "front"                        # 哪一顆相機看到的（front / left / right）
     score: float | None = None                   # 偵測模型的分數（兩顆都找到時比這個）
+    verified: bool | None = None                 # VLM 審核：True 通過；None 沒審（沒模型、模型掛掉、只用 VLM 模式）
 
     def summary(self) -> dict:
         return {"target": self.target, "bbox": [round(v) for v in self.bbox], "depth_m": round(self.depth_m, 2),
@@ -370,7 +433,7 @@ class ObjectFix:
                 "goal": {"x": round(self.goal.x, 2), "y": round(self.goal.y, 2), "yaw_deg": round(self.goal.yaw_deg, 1)},
                 "robot": {"x": round(self.robot.x, 2), "y": round(self.robot.y, 2),
                           "yaw_deg": round(self.robot.yaw_deg, 1)},
-                "image": str(self.image), "reason": self.reason, "camera": self.camera}
+                "image": str(self.image), "reason": self.reason, "camera": self.camera, "verified": self.verified}
 
 
 def _camera_cfg(backend, cap: dict) -> dict:
@@ -565,7 +628,7 @@ async def _find_with_cameras(backend, locator, target: str, cfg: dict, log, side
                 fix = await locator.choose(cap, target, cap["detector"], cfg, log)
             except NotFound as e:
                 why[cap["camera_name"]], fix = str(e), None
-            cap["detector"] = locator.last                # 去掉 ObjectFix、加上 VLM 挑選的結果
+            cap["detector"] = locator.last                # 去掉 ObjectFix、加上 VLM 審核的結果
             if fix:
                 return cap, Target(found=True, bbox=list(fix.bbox), reason=fix.reason), fix
         return None
