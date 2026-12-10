@@ -336,6 +336,41 @@ async def main():
             assert be.localization_health()["ok"], be.localization_health()
             print("  ✅ 13. 花台／玻璃區 pre_wall_match=misaligned 但 cuVGL+cuVSLAM 2cm 吻合現位 → 確認放行不誤鎖")
 
+            # 14. 2026-12-10 10:55 實車情境：tables 桌椅區 guard=settling 且 2D wall_match 低分（~30%），
+            #     但 cuVGL + cuVSLAM 2/2 收斂且輪速 plausible（0.05m）→ 主線直接放行並解鎖，不受桌椅低分卡關
+            await reset(fake, be)
+            fake.health = {"reason": "settling", "tilt": 0.4, "localized": "True"}
+            await asyncio.sleep(0.5)
+            gb = GridBroadcaster(fake, wrong_pts)  # 模擬桌椅區 2D wall_match 分數極低（~30%）
+            await gb.start()
+            orig_trigger = svc.trigger_vgl
+            t14_seq = iter([
+                VglResult(
+                    pose=Pose(x=TRUE_X + 0.02, y=TRUE_Y - 0.29, yaw_deg=TRUE_YAW + 6.0),
+                    cuvslam_xy=(TRUE_X + 0.05, TRUE_Y - 0.25),
+                    seconds=0.8,
+                ),
+                VglResult(
+                    pose=Pose(x=TRUE_X - 0.04, y=TRUE_Y + 0.03, yaw_deg=TRUE_YAW + 6.0),
+                    cuvslam_xy=(TRUE_X - 0.01, TRUE_Y - 0.06),
+                    seconds=0.8,
+                ),
+            ])
+
+            async def fake_t14_vgl(*args, **kwargs):
+                return next(t14_seq)
+
+            svc.trigger_vgl = fake_t14_vgl
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="reason=settling for 8.5 s (> 8.0 s)")
+            finally:
+                svc.trigger_vgl = orig_trigger
+                await gb.stop()
+            assert r.accepted and r.outcome == "recovered_verified", r
+            assert any(g.name == "primary_consensus" and g.passed for g in r.gates), r.gates
+            assert be.localization_health()["ok"], be.localization_health()
+            print("  ✅ 14. tables 桌椅區 2D wall_match 低分但 cuVGL+cuVSLAM+輪速一致 → 主線直接放行不誤鎖")
+
         print("全部通過")
     finally:
         task.cancel()

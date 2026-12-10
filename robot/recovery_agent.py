@@ -1,20 +1,21 @@
-"""確定性重定位狀態機（Phase 2）：以 wall_match 幾何貼合為統一裁判，取代原 LLM 盲猜迴圈。
+"""確定性重定位狀態機：以 cuVGL + cuVSLAM + 輪速合理性為主力，異常時才由 wall_match 介入裁判／產圖。
 
 狀態流轉（全程靜止，絕不盲轉／盲移）：
   1. PRE_CHECK
      - cuVSLAM 停擺 → 立即 Fail-Fast（blocked_slam_down），不浪費重試。
-     - 非操作員主動指錯、guard 正常、且 wall_match 判 aligned → 假警報（resolved_no_op），不動位姿。
+     - 唯讀 wall_match 僅作正向加速捷徑：guard 正常且 aligned → 假警報（resolved_no_op）；
+       jump/tilt 且純輪速 <= 1.0 m 且 aligned → 直接重錨定並驗收。非 aligned 時不擋路，交回主線。
   2. VGL_CANDIDATE
      - 保持靜止，單次執行 cuVGL（_vgl_pair）；配不到直接上鎖並附現況疊圖轉交人工。
   3. GEOMETRIC_JUDGE
-     - 若 cuVGL 吻合嘗試前地圖位置且未偏牆 → 確認現位（resolved_no_op），不寫 /initialpose。
-     - 用同一幀 nvblox 局部點雲對「嘗試前位姿 vs cuVGL 候選位姿」直接 PK（compare_poses）並產出雙欄疊圖。
-     - 自動套用（Option A）須同時通過：靜止、cuVGL 一致、cuVGL≈cuVSLAM、跳幅 <= conflict_m（3 m）、
-       且 wall_match 顯示 cuVGL 高度貼牆並符合幾何優勢（或無 nvblox 時退回完整 policy 四道檢查）。
-     - 任一關未過 → 還原被 cuVGL 帶偏的位姿、鎖定 _needs_human_reloc（防 undo 洗白綠燈）、附對照疊圖交人工。
+     - 主線（cuVGL + cuVSLAM + 輪速 plausible 全過且 <= 3 m 上限）：
+       直接信任並套用（或確認現位），不受桌椅／花台／玻璃區 2D 牆面低分干擾；套用後由 guard verify 驗收。
+     - 異常升級線（core 未過、超出 3 m 上限、或超出輪速 plausible 範圍如 1.7 m 真飄移 / 1.8 m 誤配對）：
+       呼叫 wall_match 同幀雙候選 PK（compare_poses）並附對照疊圖；只有高貼牆且顯著領先才放行並做 post-apply 驗收，
+       否則還原、上鎖並附圖交人工。
   4. APPLY_AND_VERIFY
-     - 寫入 /initialpose、等 guard 穩定（svc.verify），再抽一幀實時 nvblox 做 post-apply wall_match 驗收；
-       兩者皆過才解鎖（recovered_verified），否則維持硬鎖交人工。
+     - 寫入 /initialpose、等 guard 穩定（svc.verify）；若為越權覆寫輪速的大跳幅（wall_match 升級線），
+       再抽一幀實時 nvblox 做 post-apply wall_match 二次驗收。
 """
 from __future__ import annotations
 
@@ -432,13 +433,9 @@ class RecoveryFSM:
         ref_label = "dead-reckoned" if dead_pose else "current"
         jump_m = round(vgl_pose.dist(ref_pose), 2) if ref_pose else 0.0
         max_auto_jump_m = float(self.acfg.get("conflict_m", 3.0))
-        strict_core_ok = (
-            bool(gmap.get("still") and gmap["still"].passed)
-            and bool(gmap.get("vgl_consistent") and gmap["vgl_consistent"].passed)
-            and bool(gmap.get("vgl_vs_cuvslam") and gmap["vgl_vs_cuvslam"].passed)
-        )
+        strict_core_ok = still_ok and vgl_cons_ok and vgl_slam_ok
         converged_gate = None
-        if not strict_core_ok and wall_bundle is not None:
+        if not strict_core_ok:
             converged_gate = self._cuvslam_converged_ok(vgls, gmap)
             if converged_gate is not None:
                 self.gates.append(converged_gate)
@@ -447,15 +444,48 @@ class RecoveryFSM:
         plausible_ok = bool(gmap.get("plausible") and gmap["plausible"].passed)
 
         # 若超過自動套用距離上限，標記為 conflict（不論牆面多好都交給人工看圖確認）
-        vgl_consistent_or_conv = bool(gmap.get("vgl_consistent") and gmap["vgl_consistent"].passed) or (converged_gate is not None)
+        vgl_consistent_or_conv = vgl_cons_ok or (converged_gate is not None)
         if ref_pose and vgl_consistent_or_conv and jump_m > max_auto_jump_m:
             self.conflict = {"vgl": vgl_pose, "ref": ref_pose, "ref_label": ref_label, "dist_m": jump_m}
             self.cands["vgl_t1"] = vgl_pose
 
-        # 3c. 同幀點雲雙候選 PK（Current vs cuVGL）
+        # 3c. 主線：cuVGL + cuVSLAM + 輪速合理性全過、且與目前位姿差距 <= plausible_base (1.0 m / 20°)
+        #     → 直接放行（不讓桌椅／花台／玻璃 2D 牆面低分誤鎖）；大跳幅（> 1 m 或超出輪速）則進 3d 由 wall_match 把關。
+        agree_m = float(self.acfg.get("judge_agree_m", 0.50))
+        agree_deg = float(self.acfg.get("judge_agree_deg", 10.0))
+        poses_agree = bool(before and vgl_pose.dist(before) <= agree_m and vgl_pose.dyaw(before) <= agree_deg)
+        base_m = float(self.cfg.get("plausible_base_m", 1.0))
+        base_deg = float(self.cfg.get("plausible_base_deg", 20.0))
+        small_move = (before is None) or (vgl_pose.dist(before) <= base_m and vgl_pose.dyaw(before) <= base_deg)
+        if core_ok and plausible_ok and small_move and not self.conflict:
+            detail = (
+                f"primary cuVGL+cuVSLAM+wheel consensus passed "
+                f"(jump={jump_m:.2f}m from {ref_label}, wall_match not required)"
+            )
+            self._note(event="primary_consensus", pose=str(vgl_pose), jump_m=jump_m, guard_ok=guard_ok, poses_agree=poses_agree)
+            if guard_ok and poses_agree and before is not None:
+                self.gates.append(Gate(name="primary_consensus", passed=True, detail=detail))
+                self.be.reset_drift_history()
+                self.applied = before
+                if pre_chk is not None:
+                    self._add_overlay(pre_chk.overlay_path)
+                self._step("geometric_judge", "primary cuVGL+cuVSLAM+wheel consensus", f"PASS (confirmed): {before}")
+                return self._finish(
+                    True, "resolved_no_op",
+                    f"cuVGL and cuVSLAM confirm current pose {before}; nothing changed",
+                )
+            self.gates.append(Gate(name="primary_consensus", passed=True, detail=detail))
+            self._step("geometric_judge", "primary cuVGL+cuVSLAM+wheel consensus", f"PASS: {detail}")
+            return await self._apply_and_verify(
+                vgl_pose,
+                f"primary consensus passed: {detail}",
+                run_post_wall=False,
+                success_label="accepted and verified pose",
+            )
+
+        # 3d. 異常升級線（core 未過、超 3 m 上限、或超出輪速 plausible 範圍）→ 由 wall_match 同幀 PK 裁判＋產疊圖
         judge_ok = False
         judge_detail = ""
-        target_pose = vgl_pose
         if wall_bundle is not None and before is not None:
             matcher, pts_base, wcfg = wall_bundle
             cur_s, vgl_s, cmp_png = await asyncio.to_thread(
@@ -473,10 +503,6 @@ class RecoveryFSM:
             min_gain = float(wcfg.get("judge_min_gain", 0.15))
             gain = vgl_s.hit_20cm - cur_s.hit_20cm
             vgl_fits = vgl_s.hit_20cm >= judge_hit20 and vgl_s.mean_dist_m <= judge_mean
-            cur_fits = cur_s.hit_20cm >= judge_hit20 and cur_s.mean_dist_m <= judge_mean
-            agree_m = float(self.acfg.get("judge_agree_m", 0.50))
-            agree_deg = float(self.acfg.get("judge_agree_deg", 10.0))
-            poses_agree = vgl_pose.dist(before) <= agree_m and vgl_pose.dyaw(before) <= agree_deg
             scores_str = (
                 f"Current hit20={cur_s.hit_20cm*100:.1f}%/mean={cur_s.mean_dist_m:.2f}m vs "
                 f"cuVGL hit20={vgl_s.hit_20cm*100:.1f}%/mean={vgl_s.mean_dist_m:.2f}m"
@@ -504,48 +530,24 @@ class RecoveryFSM:
                     f"cuVGL pose does not fit walls strongly "
                     f"(need hit20>={judge_hit20*100:.0f}% & mean<={judge_mean:.2f}m; {scores_str})"
                 )
-            elif not plausible_ok and gain < min_gain:
+            elif gain < min_gain:
                 judge_ok = False
                 judge_detail = (
                     f"plausible gate failed and wall gain {gain*100:+.1f}% < {min_gain*100:.0f}% ({scores_str})"
                 )
-            elif cur_fits and poses_agree:
-                # 兩者在同一處且都貼牆：不是互相矛盾，而是互相印證
-                if guard_ok:
-                    self.gates.append(Gate(name="wall_judge", passed=True, detail=f"agreed on current pose ({scores_str})"))
-                    self.be.reset_drift_history()
-                    self.applied = before
-                    self._step("geometric_judge", "head-to-head wall + policy judge", f"PASS (confirmed): {scores_str}")
-                    return self._finish(
-                        True, "resolved_no_op",
-                        f"cuVGL and wall_match confirm the current pose {before} ({scores_str}); nothing changed",
-                    )
-                target_pose = before if cur_s.hit_20cm >= vgl_s.hit_20cm else vgl_pose
-                judge_ok = True
-                judge_detail = (
-                    f"current and cuVGL agree within {vgl_pose.dist(before):.2f}m/{vgl_pose.dyaw(before):.1f}° "
-                    f"and both fit walls ({scores_str}); re-anchoring SLAM to {target_pose}"
-                )
-            elif cur_fits and gain < min_gain:
-                judge_ok = False
-                judge_detail = f"ambiguous: current pose already fits walls strongly ({scores_str})"
             else:
                 judge_ok = True
                 judge_detail = (
-                    f"cuVGL fits walls strongly ({scores_str}, gain={gain*100:+.1f}%, jump={jump_m:.2f}m)"
+                    f"wall_match escalation passed: cuVGL fits walls strongly "
+                    f"({scores_str}, gain={gain*100:+.1f}%, jump={jump_m:.2f}m)"
                 )
             self.gates.append(Gate(name="wall_judge", passed=judge_ok, detail=judge_detail))
         else:
-            # 無 nvblox 點雲可用時（例如純單元測試或 wall_match 關閉），退回完整 4 道 policy 檢查＋距離上限
-            judge_ok = core_ok and plausible_ok and not self.conflict
-            judge_detail = (
-                "wall_match unavailable; all policy gates passed"
-                if judge_ok
-                else "wall_match unavailable; policy gates rejected"
-            )
+            judge_ok = False
+            judge_detail = "wall_match unavailable; policy gates rejected"
             self.gates.append(Gate(name="wall_judge", passed=judge_ok, detail=judge_detail))
 
-        self._step("geometric_judge", "head-to-head wall + policy judge", f"{'PASS' if judge_ok else 'REJECT'}: {judge_detail}")
+        self._step("geometric_judge", "wall_match escalation judge", f"{'PASS' if judge_ok else 'REJECT'}: {judge_detail}")
         if not judge_ok:
             undo_err = await self._undo_if_moved(before)
             msg = f"rejected cuVGL pose {vgl_pose}: {judge_detail}{undo_err}"
@@ -554,10 +556,10 @@ class RecoveryFSM:
                 force_lock=True, lock_reason=judge_detail,
             )
 
-        # ── State 4: APPLY_AND_VERIFY ──
+        # ── State 4: APPLY_AND_VERIFY（越權覆寫輪速的大跳幅，必跑 post-apply wall_match 驗收） ──
         return await self._apply_and_verify(
-            target_pose,
-            f"FSM judge passed: {judge_detail}",
+            vgl_pose,
+            f"FSM wall_match escalation passed: {judge_detail}",
             run_post_wall=(wall_bundle is not None),
             success_label="accepted and verified pose",
         )
