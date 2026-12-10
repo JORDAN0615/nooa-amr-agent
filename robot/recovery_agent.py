@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from pathlib import Path
 from typing import Literal
@@ -198,6 +199,93 @@ class RecoveryFSM:
         except Exception as e:
             self.log(f"[recovery] 寫修復紀錄失敗：{e!r}")
 
+    def _cuvslam_converged_ok(self, vgls, gmap: dict[str, Gate]) -> Gate | None:
+        """當 wall_match 可用時，允許 cuVGL 單次小抖動（<=0.55m/8°）只要 cuVSLAM 兩次收斂在同一處（<=0.25m）。"""
+        if not (gmap.get("still") and gmap["still"].passed):
+            return None
+        got = [v for v in vgls if v.pose]
+        if len(got) < 2 or any(v.cuvslam_xy is None for v in got):
+            return None
+        max_vgl_m = max(a.pose.dist(b.pose) for i, a in enumerate(got) for b in got[i + 1:])
+        max_vgl_deg = max(a.pose.dyaw(b.pose) for i, a in enumerate(got) for b in got[i + 1:])
+        max_slam_m = max(
+            math.hypot(a.cuvslam_xy[0] - b.cuvslam_xy[0], a.cuvslam_xy[1] - b.cuvslam_xy[1])
+            for i, a in enumerate(got) for b in got[i + 1:]
+        )
+        max_vs_slam = max(
+            math.hypot(v.pose.x - v.cuvslam_xy[0], v.pose.y - v.cuvslam_xy[1])
+            for v in got
+        )
+        tol_vgl_m = float(self.acfg.get("fsm_repeat_tol_m", 0.55))
+        tol_vgl_deg = float(self.acfg.get("fsm_repeat_tol_deg", 8.0))
+        tol_slam_m = float(self.acfg.get("fsm_slam_converge_m", 0.25))
+        tol_vs_slam = float(self.acfg.get("fsm_vgl_vs_slam_m", 0.50))
+        ok = (
+            max_vgl_m <= tol_vgl_m
+            and max_vgl_deg <= tol_vgl_deg
+            and max_slam_m <= tol_slam_m
+            and max_vs_slam <= tol_vs_slam
+        )
+        if not ok:
+            return None
+        return Gate(
+            name="cuvslam_converged",
+            passed=True,
+            detail=(
+                f"cuVSLAM converged {len(got)}/{len(got)} within {max_slam_m:.2f} m "
+                f"(cuVGL spread {max_vgl_m:.2f} m / {max_vgl_deg:.1f}°, max vs SLAM {max_vs_slam:.2f} m)"
+            ),
+        )
+
+    async def _apply_and_verify(
+        self,
+        target_pose: Pose,
+        why_apply: str,
+        *,
+        run_post_wall: bool,
+        success_label: str,
+    ) -> RelocResult:
+        """State 4：寫入 /initialpose、等 guard 穩定，並視情況做實時 post-apply wall_match 驗收。"""
+        await self._apply(target_pose, why_apply)
+        ok, why = await self.svc.verify(target_pose)
+        self.gates.append(Gate(name="verify_after_apply", passed=ok, detail=why))
+        self._note(event="verify_after_apply", passed=ok, detail=why)
+
+        if ok and run_post_wall:
+            post_bundle = await self._capture_wall_pts()
+            cur_after = self.svc.current_pose()
+            if post_bundle is not None and cur_after is not None:
+                p_matcher, p_pts, p_wcfg = post_bundle
+                post_chk = await asyncio.to_thread(
+                    p_matcher.check_alignment,
+                    cur_after.x, cur_after.y, cur_after.yaw_deg, p_pts,
+                    p_wcfg, self._overlay_path("post"),
+                )
+                self._add_overlay(post_chk.overlay_path)
+                post_ok = post_chk.verdict != "misaligned"
+                self.gates.append(Gate(name="post_wall_match", passed=post_ok, detail=post_chk.summary))
+                self._note(
+                    event="post_wall_match",
+                    verdict=post_chk.verdict,
+                    hit20=post_chk.reported.hit_20cm,
+                    mean_dist=post_chk.reported.mean_dist_m,
+                    overlay=post_chk.overlay_path,
+                )
+                if not post_ok:
+                    ok = False
+                    why = f"post-apply wall_match failed: {post_chk.summary}"
+
+        self._step("apply_and_verify", "apply /initialpose + guard & post wall verify", f"{'OK' if ok else 'FAIL'}: {why}")
+        if ok:
+            self.applied = target_pose
+            return self._finish(True, "recovered_verified", f"{success_label} {target_pose}")
+
+        return self._finish(
+            False, "needs_human_confirm",
+            f"applied pose {target_pose} failed post-apply verification: {why}",
+            force_lock=True, lock_reason=why,
+        )
+
     async def run(self, problem: str) -> RelocResult:
         # ── 準備：停車、靜止 ──
         if self.svc.goal_active():
@@ -218,7 +306,9 @@ class RecoveryFSM:
 
         before = self.svc.current_pose()
         dead_pose, _ = _dead(self.be, self.cands, self.log)
-        guard_ok = self.be.localization_health().get("reason") in ("ok", "localized", "settled")
+        health = self.be.localization_health()
+        guard_ok = health.get("reason") in ("ok", "localized", "settled")
+        wheel_only = health.get("wheel_only") if isinstance(health.get("wheel_only"), dict) else None
         p_low = (problem or "").lower()
         operator_claims_wrong = ("position is wrong" in p_low) or ("operator" in p_low and "wrong" in p_low)
 
@@ -243,6 +333,30 @@ class RecoveryFSM:
                 return self._finish(
                     True, "resolved_no_op",
                     f"pre-check confirms current pose {before} aligns with walls ({pre_chk.verdict}); nothing changed",
+                )
+            # jump / tilt 保護中但輪子剛走不到 fast_heal_max_wheel_m 且牆面明確貼合：
+            # 直接把驗證過的輪速位姿寫回 /initialpose 拉回 cuVSLAM，再做完整 verify + post-apply 驗收。
+            fast_heal_max_m = float(self.acfg.get("fast_heal_max_wheel_m", 1.0))
+            if (
+                not operator_claims_wrong
+                and not guard_ok
+                and wheel_only is not None
+                and float(wheel_only.get("m", 999.0)) <= fast_heal_max_m
+                and pre_chk.verdict == "aligned"
+            ):
+                self._add_overlay(pre_chk.overlay_path)
+                detail = (
+                    f"guard in {wheel_only.get('reason')} with only {wheel_only.get('m', 0.0):.2f} m wheel travel "
+                    f"and pre_wall_match={pre_chk.verdict} (hit20={pre_chk.reported.hit_20cm*100:.1f}%, "
+                    f"mean={pre_chk.reported.mean_dist_m:.2f}m); re-anchoring cuVSLAM to verified pose"
+                )
+                self.gates.append(Gate(name="pre_wall_fast_heal", passed=True, detail=detail))
+                self._note(event="pre_wall_fast_heal", wheel_only=wheel_only, pose=str(before))
+                return await self._apply_and_verify(
+                    before,
+                    f"pre-check fast-heal: {detail}",
+                    run_post_wall=True,
+                    success_label="re-anchored cuVSLAM to wall-verified pose",
                 )
         else:
             self._step("pre_check", "cuVSLAM alive; wall_match unavailable or skipped", "proceeding to cuVGL")
@@ -314,21 +428,30 @@ class RecoveryFSM:
         ref_label = "dead-reckoned" if dead_pose else "current"
         jump_m = round(vgl_pose.dist(ref_pose), 2) if ref_pose else 0.0
         max_auto_jump_m = float(self.acfg.get("conflict_m", 3.0))
-        core_ok = (
+        strict_core_ok = (
             bool(gmap.get("still") and gmap["still"].passed)
             and bool(gmap.get("vgl_consistent") and gmap["vgl_consistent"].passed)
             and bool(gmap.get("vgl_vs_cuvslam") and gmap["vgl_vs_cuvslam"].passed)
         )
+        converged_gate = None
+        if not strict_core_ok and wall_bundle is not None:
+            converged_gate = self._cuvslam_converged_ok(vgls, gmap)
+            if converged_gate is not None:
+                self.gates.append(converged_gate)
+                self.log(f"[recovery]   ✅ {converged_gate.name}: {converged_gate.detail}")
+        core_ok = strict_core_ok or (converged_gate is not None)
         plausible_ok = bool(gmap.get("plausible") and gmap["plausible"].passed)
 
         # 若超過自動套用距離上限，標記為 conflict（不論牆面多好都交給人工看圖確認）
-        if ref_pose and gmap.get("vgl_consistent") and gmap["vgl_consistent"].passed and jump_m > max_auto_jump_m:
+        vgl_consistent_or_conv = bool(gmap.get("vgl_consistent") and gmap["vgl_consistent"].passed) or (converged_gate is not None)
+        if ref_pose and vgl_consistent_or_conv and jump_m > max_auto_jump_m:
             self.conflict = {"vgl": vgl_pose, "ref": ref_pose, "ref_label": ref_label, "dist_m": jump_m}
             self.cands["vgl_t1"] = vgl_pose
 
         # 3c. 同幀點雲雙候選 PK（Current vs cuVGL）
         judge_ok = False
         judge_detail = ""
+        target_pose = vgl_pose
         if wall_bundle is not None and before is not None:
             matcher, pts_base, wcfg = wall_bundle
             cur_s, vgl_s, cmp_png = await asyncio.to_thread(
@@ -341,12 +464,19 @@ class RecoveryFSM:
                 cand_label="cuVGL",
             )
             self._add_overlay(cmp_png)
-            strong_hit20 = float(wcfg.get("strong_hit20", 0.65))
-            strong_mean = float(wcfg.get("strong_mean_dist_m", 0.15))
+            judge_hit20 = float(wcfg.get("judge_min_hit20", wcfg.get("ok_hit20", 0.55)))
+            judge_mean = float(wcfg.get("judge_max_mean_dist_m", wcfg.get("ok_mean_dist_m", 0.22)))
             min_gain = float(wcfg.get("judge_min_gain", 0.15))
             gain = vgl_s.hit_20cm - cur_s.hit_20cm
-            vgl_strong = vgl_s.hit_20cm >= strong_hit20 and vgl_s.mean_dist_m <= strong_mean
-            cur_strong = cur_s.hit_20cm >= strong_hit20 and cur_s.mean_dist_m <= strong_mean
+            vgl_fits = vgl_s.hit_20cm >= judge_hit20 and vgl_s.mean_dist_m <= judge_mean
+            cur_fits = cur_s.hit_20cm >= judge_hit20 and cur_s.mean_dist_m <= judge_mean
+            agree_m = float(self.acfg.get("judge_agree_m", 0.50))
+            agree_deg = float(self.acfg.get("judge_agree_deg", 10.0))
+            poses_agree = vgl_pose.dist(before) <= agree_m and vgl_pose.dyaw(before) <= agree_deg
+            scores_str = (
+                f"Current hit20={cur_s.hit_20cm*100:.1f}%/mean={cur_s.mean_dist_m:.2f}m vs "
+                f"cuVGL hit20={vgl_s.hit_20cm*100:.1f}%/mean={vgl_s.mean_dist_m:.2f}m"
+            )
 
             self._note(
                 event="wall_judge",
@@ -354,42 +484,51 @@ class RecoveryFSM:
                 vgl_hit20=vgl_s.hit_20cm, vgl_mean_dist=vgl_s.mean_dist_m,
                 gain=round(gain, 4), jump_m=jump_m,
                 core_ok=core_ok, plausible_ok=plausible_ok,
+                poses_agree=poses_agree,
                 overlay=cmp_png,
             )
 
             if not core_ok:
                 judge_ok = False
-                judge_detail = "core cuVGL consistency/cuVSLAM gates failed"
+                judge_detail = f"core cuVGL consistency/cuVSLAM gates failed ({scores_str})"
             elif self.conflict:
                 judge_ok = False
-                judge_detail = (
-                    f"jump {jump_m:.2f} m > auto limit {max_auto_jump_m:.1f} m "
-                    f"(Current hit20={cur_s.hit_20cm*100:.1f}% vs cuVGL hit20={vgl_s.hit_20cm*100:.1f}%)"
-                )
-            elif not vgl_strong:
+                judge_detail = f"jump {jump_m:.2f} m > auto limit {max_auto_jump_m:.1f} m ({scores_str})"
+            elif not vgl_fits:
                 judge_ok = False
                 judge_detail = (
                     f"cuVGL pose does not fit walls strongly "
-                    f"(hit20={vgl_s.hit_20cm*100:.1f}% < {strong_hit20*100:.0f}% or "
-                    f"mean_dist={vgl_s.mean_dist_m:.2f}m > {strong_mean:.2f}m)"
+                    f"(need hit20>={judge_hit20*100:.0f}% & mean<={judge_mean:.2f}m; {scores_str})"
                 )
             elif not plausible_ok and gain < min_gain:
                 judge_ok = False
                 judge_detail = (
-                    f"plausible gate failed and wall gain {gain*100:+.1f}% < {min_gain*100:.0f}% "
-                    f"(Current={cur_s.hit_20cm*100:.1f}% vs cuVGL={vgl_s.hit_20cm*100:.1f}%)"
+                    f"plausible gate failed and wall gain {gain*100:+.1f}% < {min_gain*100:.0f}% ({scores_str})"
                 )
-            elif cur_strong and gain < min_gain:
-                judge_ok = False
+            elif cur_fits and poses_agree:
+                # 兩者在同一處且都貼牆：不是互相矛盾，而是互相印證
+                if guard_ok:
+                    self.gates.append(Gate(name="wall_judge", passed=True, detail=f"agreed on current pose ({scores_str})"))
+                    self.be.reset_drift_history()
+                    self.applied = before
+                    self._step("geometric_judge", "head-to-head wall + policy judge", f"PASS (confirmed): {scores_str}")
+                    return self._finish(
+                        True, "resolved_no_op",
+                        f"cuVGL and wall_match confirm the current pose {before} ({scores_str}); nothing changed",
+                    )
+                target_pose = before if cur_s.hit_20cm >= vgl_s.hit_20cm else vgl_pose
+                judge_ok = True
                 judge_detail = (
-                    f"ambiguous: current pose already fits walls strongly "
-                    f"(Current={cur_s.hit_20cm*100:.1f}% vs cuVGL={vgl_s.hit_20cm*100:.1f}%)"
+                    f"current and cuVGL agree within {vgl_pose.dist(before):.2f}m/{vgl_pose.dyaw(before):.1f}° "
+                    f"and both fit walls ({scores_str}); re-anchoring SLAM to {target_pose}"
                 )
+            elif cur_fits and gain < min_gain:
+                judge_ok = False
+                judge_detail = f"ambiguous: current pose already fits walls strongly ({scores_str})"
             else:
                 judge_ok = True
                 judge_detail = (
-                    f"cuVGL fits walls strongly (hit20={vgl_s.hit_20cm*100:.1f}%, mean={vgl_s.mean_dist_m:.2f}m) "
-                    f"vs Current (hit20={cur_s.hit_20cm*100:.1f}%, gain={gain*100:+.1f}%, jump={jump_m:.2f}m)"
+                    f"cuVGL fits walls strongly ({scores_str}, gain={gain*100:+.1f}%, jump={jump_m:.2f}m)"
                 )
             self.gates.append(Gate(name="wall_judge", passed=judge_ok, detail=judge_detail))
         else:
@@ -412,41 +551,11 @@ class RecoveryFSM:
             )
 
         # ── State 4: APPLY_AND_VERIFY ──
-        await self._apply(vgl_pose, f"FSM judge passed: {judge_detail}")
-        ok, why = await self.svc.verify(vgl_pose)
-        self.gates.append(Gate(name="verify_after_apply", passed=ok, detail=why))
-        self._note(event="verify_after_apply", passed=ok, detail=why)
-
-        # Post-apply 實時 wall_match 二次驗收（只在有 nvblox 時執行）
-        if ok and wall_bundle is not None:
-            post_bundle = await self._capture_wall_pts()
-            cur_after = self.svc.current_pose()
-            if post_bundle is not None and cur_after is not None:
-                p_matcher, p_pts, p_wcfg = post_bundle
-                post_chk = await asyncio.to_thread(
-                    p_matcher.check_alignment,
-                    cur_after.x, cur_after.y, cur_after.yaw_deg, p_pts,
-                    p_wcfg, self._overlay_path("post"),
-                )
-                self._add_overlay(post_chk.overlay_path)
-                post_ok = post_chk.verdict != "misaligned"
-                self.gates.append(Gate(name="post_wall_match", passed=post_ok, detail=post_chk.summary))
-                self._note(event="post_wall_match", verdict=post_chk.verdict,
-                           hit20=post_chk.reported.hit_20cm, mean_dist=post_chk.reported.mean_dist_m,
-                           overlay=post_chk.overlay_path)
-                if not post_ok:
-                    ok = False
-                    why = f"post-apply wall_match failed: {post_chk.summary}"
-
-        self._step("apply_and_verify", "apply /initialpose + guard & post wall verify", f"{'OK' if ok else 'FAIL'}: {why}")
-        if ok:
-            self.applied = vgl_pose
-            return self._finish(True, "recovered_verified", f"accepted and verified cuVGL pose {vgl_pose}")
-
-        return self._finish(
-            False, "needs_human_confirm",
-            f"applied pose {vgl_pose} failed post-apply verification: {why}",
-            force_lock=True, lock_reason=why,
+        return await self._apply_and_verify(
+            target_pose,
+            f"FSM judge passed: {judge_detail}",
+            run_post_wall=(wall_bundle is not None),
+            success_label="accepted and verified pose",
         )
 
 

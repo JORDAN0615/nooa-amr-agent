@@ -23,7 +23,7 @@ import math
 from pathlib import Path
 
 from robot.fake_rosbridge import serve
-from robot.localization import LocalizationService, RelocalizationPolicy
+from robot.localization import LocalizationService, Pose, RelocalizationPolicy, VglResult
 from robot.recovery_agent import agentic_recover
 from robot.ros2_backend import Ros2Backend
 from robot.test.test_wall_match import _make_grid_from_base_pts, _sample_map_walls_in_base
@@ -243,6 +243,81 @@ async def main():
             kinds = {e["event"] for e in rec["events"]}
             assert {"pre_wall_match", "vgl_candidate", "wall_judge", "apply", "post_wall_match"} <= kinds, kinds
             print("  ✅ 9. 修復紀錄 runs/recovery/*.jsonl 完整紀錄每一步狀態與幾何分數")
+
+            # 10. 2026-12-10 10:00 實車情境 A：reason=jump（wheel_only 0.1m <= 1.0m）且 pre_wall_match=aligned
+            #     → 免等 cuVGL，直接以驗證過的輪速位姿重錨定 cuVSLAM ＋ verify ＋ post_wall_match → recovered_verified
+            await reset(fake, be)
+            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True", "wheel_only_m": "0.1"}
+            await asyncio.sleep(0.6)
+            h_jump = be.localization_health()
+            assert h_jump["ok"] and h_jump.get("wheel_only"), h_jump
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            nv0, ip0 = fake.vgl_count, initialposes()
+            try:
+                r = await agentic_recover(
+                    be, svc, policy, None, log,
+                    problem="SLAM rejected (reason=jump); driving on wheel odometry only: 0.1 of 3.0 m used.",
+                )
+            finally:
+                await gb.stop()
+            assert r.accepted and r.outcome == "recovered_verified", r
+            assert fake.vgl_count == nv0, f"fast-heal should not invoke cuVGL, got {fake.vgl_count - nv0}"
+            assert initialposes() > ip0, "fast-heal must publish /initialpose to re-anchor cuVSLAM"
+            assert be.localization_health()["ok"] and not be.localization_health().get("wheel_only"), be.localization_health()
+            assert len(r.overlay_paths) >= 2 and all(Path(op).exists() for op in r.overlay_paths), r.overlay_paths
+            print("  ✅ 10. reason=jump 輪速 0.1m + pre_wall_match=aligned → 免 cuVGL 直接重錨定並通過驗收")
+
+            # 11. 2026-12-10 10:00 實車情境 B：wheel_only=1.8m（走進 cuVGL），cuVGL 兩次抖動 0.42m
+            #     但 cuVSLAM 兩次收斂在 2.5cm 內且雙邊都貼牆 → cuvslam_converged 通過、重錨定成功
+            await reset(fake, be)
+            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True", "wheel_only_m": "1.8"}
+            await asyncio.sleep(0.6)
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            orig_trigger = svc.trigger_vgl
+            jitter_seq = iter([
+                VglResult(
+                    pose=Pose(x=TRUE_X - 0.15, y=TRUE_Y + 0.33, yaw_deg=TRUE_YAW - 2.0),
+                    cuvslam_xy=(TRUE_X + 0.17, TRUE_Y + 0.06),
+                    seconds=0.8,
+                ),
+                VglResult(
+                    pose=Pose(x=TRUE_X + 0.26, y=TRUE_Y + 0.24, yaw_deg=TRUE_YAW - 4.0),
+                    cuvslam_xy=(TRUE_X + 0.18, TRUE_Y + 0.08),
+                    seconds=0.8,
+                ),
+            ])
+
+            async def fake_jitter_vgl(*args, **kwargs):
+                return next(jitter_seq)
+
+            svc.trigger_vgl = fake_jitter_vgl
+            try:
+                r = await agentic_recover(
+                    be, svc, policy, None, log,
+                    problem="SLAM rejected (reason=jump); driving on wheel odometry only: 1.8 of 3.0 m used.",
+                )
+            finally:
+                svc.trigger_vgl = orig_trigger
+                await gb.stop()
+            assert r.accepted and r.outcome == "recovered_verified", r
+            assert any(g.name == "cuvslam_converged" and g.passed for g in r.gates), r.gates
+            assert be.localization_health()["ok"] and not be.localization_health().get("wheel_only"), be.localization_health()
+            print("  ✅ 11. cuVGL 抖動 0.42m 但 cuVSLAM 2/2 收斂 2.5cm + 牆面貼合 → 自動通過並解鎖 SLAM")
+
+            # 12. cuVGL 真正發散（0.70m 且 cuVSLAM 未收斂）→ 拒絕且原因明確帶出雙邊牆面分數（防 LLM 誤報很差）
+            await reset(fake, be)
+            fake.vgl_offsets, fake.vgl_count = [(0.0, 0.0, 0.0), (0.70, 0.0, 0.0)], 0
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="the operator says the position is wrong")
+            finally:
+                await gb.stop()
+            assert not r.accepted and r.outcome == "needs_human_confirm", r
+            assert "Current hit20=" in r.reason and "cuVGL hit20=" in r.reason, r.reason
+            print("  ✅ 12. cuVGL 發散拒絕時明確附帶雙邊 wall_match 分數（杜絕誤報牆面很差）")
 
         print("全部通過")
     finally:
