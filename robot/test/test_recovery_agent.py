@@ -319,6 +319,23 @@ async def main():
             assert "Current hit20=" in r.reason and "cuVGL hit20=" in r.reason, r.reason
             print("  ✅ 12. cuVGL 發散拒絕時明確附帶雙邊 wall_match 分數（杜絕誤報牆面很差）")
 
+            # 13. 2026-12-10 10:31 實車情境：花台／玻璃區使 pre_wall_match 誤判 misaligned，
+            #     但 guard=ok 且 cuVGL + cuVSLAM 雙獨立來源精準吻合現位（<=0.25m/6°）→ 確認現位不誤鎖
+            await reset(fake, be)
+            fake.vgl_offsets, fake.vgl_count = [(0.02, -0.01, 0.0)], 0
+            fake.vgl_slam_log = True
+            gb = GridBroadcaster(fake, wrong_pts)  # 模擬花台灌木叢／玻璃點雲導致 pre_check=misaligned
+            await gb.start()
+            n0 = initialposes()
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="the operator says the position is wrong")
+            finally:
+                await gb.stop()
+            assert r.accepted and r.outcome == "resolved_no_op", r
+            assert initialposes() == n0, f"confirm-current must not publish /initialpose, got {initialposes() - n0}"
+            assert be.localization_health()["ok"], be.localization_health()
+            print("  ✅ 13. 花台／玻璃區 pre_wall_match=misaligned 但 cuVGL+cuVSLAM 2cm 吻合現位 → 確認放行不誤鎖")
+
         print("全部通過")
     finally:
         task.cancel()

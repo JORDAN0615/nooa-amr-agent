@@ -398,14 +398,18 @@ class RecoveryFSM:
         self._step("vgl_candidate", "stationary cuVGL", f"matched {vgl_pose}")
 
         # ── State 3: GEOMETRIC_JUDGE ──
-        # 3a. 確認現位捷徑：cuVGL 與嘗試前地圖位置一致、guard 正常、且 pre_check 未判 misaligned
+        # 3a. 確認現位捷徑：guard 正常、車子靜止、cuVGL 兩次一致且吻合嘗試前地圖位置。
+        #     若 pre_check 判 misaligned（例如花台灌木叢／玻璃房拉低 2D 牆面分數），
+        #     仍須同時有 cuVSLAM 確認（vgl_vs_cuvslam 通過）才放行，避免雙獨立來源 2 cm 吻合反被誤鎖。
         ctol_m = float(self.acfg.get("confirm_tol_m", 0.25))
         ctol_deg = float(self.acfg.get("confirm_tol_deg", 6.0))
+        still_ok = bool(gmap.get("still") and gmap["still"].passed)
+        vgl_cons_ok = bool(gmap.get("vgl_consistent") and gmap["vgl_consistent"].passed)
+        vgl_slam_ok = bool(gmap.get("vgl_vs_cuvslam") and gmap["vgl_vs_cuvslam"].passed)
         if (
-            before and guard_ok
-            and gmap.get("vgl_consistent") and gmap["vgl_consistent"].passed
+            before and guard_ok and still_ok and vgl_cons_ok
             and vgl_pose.dist(before) <= ctol_m and vgl_pose.dyaw(before) <= ctol_deg
-            and (pre_chk is None or pre_chk.verdict != "misaligned")
+            and (pre_chk is None or pre_chk.verdict != "misaligned" or vgl_slam_ok)
         ):
             self.gates.append(Gate(
                 name="confirms_current", passed=True,
