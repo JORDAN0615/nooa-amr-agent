@@ -13,3 +13,6 @@ runs/
 # macOS、NOOA 的本機追蹤紀錄
 .DS_Store
 .nooa/traces.db
+
+# Demo videos live in GitHub Releases (media-*), not in the repository.
+DEMO VIDEO/

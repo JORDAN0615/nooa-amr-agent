@@ -12,7 +12,7 @@ Inspection patrol: the operator asks for the inspection patrol, the agent calls 
 
 ![Inspection patrol demo](docs/media/demo_patrol.gif)
 
-Full videos: [Inspection patrol](docs/media/demo_patrol.mp4) (3:24) · [Multi-step navigation: to room 205 and back](docs/media/demo_2f.mp4) (1:42) · [Object detection and ranging](docs/media/demo_yolo.mp4) (0:10)
+Full videos: [Inspection patrol](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_patrol.mp4) (3:24) · [Multi-step navigation: to room 205 and back](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_2f.mp4) (1:42) · [Object detection and ranging](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_yolo.mp4) (0:10) · [All demo videos](https://github.com/JORDAN0615/nooa-amr-agent/releases/tag/media-2026-12-11)
 
 ## Features
 
