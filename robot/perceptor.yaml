@@ -367,6 +367,18 @@ camera_profiles:
     depth_mount: [0.249, 0.000, 0.101]
 
 # 看到東西就走過去（robot/object_nav.py）：彩色 + 深度 → 物體在 map 的座標 → 停在前面、面向它
+# 物件記憶（robot/skills/objects.py、robot/memory.py 的 objects 表；Jordan 2026-12-11 定的規則）
+#   審核員確認過的東西都記；fixed（固定）一直信，movable（會搬動）超過 movable_hours 沒再看到就不信。
+#   開過去之前一定先問操作員；巡檢每張照片順便用偵測器確認附近已知的東西（只比方向）。
+object_memory:
+  movable_hours: 24
+  offer_valid_min: 10
+  recheck:
+    enabled: true
+    range_m: 4.0            # 只確認 4 m 內的（15 m 外分數掉到 0.29）
+    bearing_tol_deg: 15     # 2026-12-11 back_corner 8 張：預期 vs 框的方向平均差 5°、最大 11°
+    miss_limit: 2           # 連續 2 次該看到卻沒看到才標 missing
+
 object_nav:
   standoff_m: 0.6           # 停在物體表面前多遠（車子內切半徑 0.33 m）
   min_range_m: 0.4          # 深度可信的距離範圍（Orbbec 太近、太遠都不準）

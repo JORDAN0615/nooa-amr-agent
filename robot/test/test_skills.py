@@ -5,7 +5,7 @@
 from robot.agent import CONTROL, OperatorAction, load_rules
 from robot.skills import CATALOG, MOVING_TOOLS, SKILLS, skills_guide
 
-EXPECTED = {"navigation": ["go_to_place", "turn", "go_to_pose"], "objects": ["look_for", "go_to_object"],
+EXPECTED = {"navigation": ["go_to_place", "turn", "go_to_pose"], "objects": ["look_for", "go_to_object", "offer_known_object", "go_to_known_object"],
             "vision": ["look"], "localization": ["where_am_i", "check_localization_alignment", "relocalize"],
             "people": ["list_people", "find_person", "follow_person"],
             "memory": ["remember_here", "recall", "list_patrol_runs", "recall_patrol"],
@@ -14,7 +14,7 @@ EXPECTED = {"navigation": ["go_to_place", "turn", "go_to_pose"], "objects": ["lo
 
 got = {cls.name: [t.name for t in cls.tool_specs()] for cls in SKILLS}
 assert got == EXPECTED, got
-assert set(MOVING_TOOLS) == {"go_to_place", "go_to_pose", "turn", "go_to_object", "relocalize", "follow_person",
+assert set(MOVING_TOOLS) == {"go_to_place", "go_to_pose", "turn", "go_to_object", "go_to_known_object", "relocalize", "follow_person",
                             "patrol"}
 print(f"  ✅ {len(SKILLS)} 個 skill、{len(CATALOG)} 個 tool，其中 {len(MOVING_TOOLS)} 個會讓車子動")
 

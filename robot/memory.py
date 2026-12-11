@@ -9,6 +9,8 @@
   - 失敗也存（ok=0、error）：三天後才看得出「那次 205 沒拍到，原因是…」。
   - 巡檢（之後的階段）：每 3 小時、只在上班時間；每站原地轉四個面各拍一張；一次巡檢一筆 patrol_runs。
   - 物件記憶（objects，2026-12-10）：找過的東西在地圖哪裡、停哪裡看得到它（停車點），下次可以直接開過去。
+    Jordan 2026-12-11 定的規則：審核員確認過的東西都記；分固定（fixed）和會搬動（movable）兩類，
+    會搬動的超過一天沒再看到就不信；固定的一直信，直到巡檢連續 miss_limit 次在該看到的方向沒看到才標 missing。
 
 這個檔案只有資料庫和 VLM 描述；給 agent 用的 tools 在 robot/skills/memory.py。
 """
@@ -77,7 +79,10 @@ CREATE TABLE IF NOT EXISTS objects (
     camera TEXT NOT NULL DEFAULT '',
     score REAL,                                 -- 偵測分數
     verified INTEGER,                           -- VLM 審核：1 通過、0 沒通過、NULL 沒審（審核之前的紀錄）
-    image TEXT NOT NULL DEFAULT ''              -- 證據照片（object_images 裡的路徑）
+    image TEXT NOT NULL DEFAULT '',             -- 證據照片（object_images 裡的路徑）
+    mobility TEXT NOT NULL DEFAULT 'movable',   -- fixed（幾週都在同一處：牆上的滅火器、門、販賣機）/ movable（不知道也算）
+    seen_x REAL, seen_y REAL, seen_yaw REAL,    -- 看到它時車子在哪（停車點開不到時的備案：那裡一定開得到、看得到）
+    misses INTEGER NOT NULL DEFAULT 0           -- 巡檢經過、該看到卻沒看到的連續次數（看到就歸零）
 );
 CREATE INDEX IF NOT EXISTS obj_name ON objects(name, last_seen);
 """
@@ -167,15 +172,43 @@ class ObjRec:
     score: float | None
     verified: bool | None
     image: str
+    mobility: str = "movable"
+    seen_x: float | None = None
+    seen_y: float | None = None
+    seen_yaw: float | None = None
+    misses: int = 0
 
     @property
     def when(self) -> str:
         return time.strftime("%m/%d %H:%M", time.localtime(self.last_seen))
 
 
+def object_trust(o: ObjRec, now: float | None = None, movable_hours: float = 24.0) -> str | None:
+    """這筆紀錄能不能拿來開過去：可以就 None，不行就回傳原因（英文，原樣給模型）。
+    Jordan 2026-12-11：會搬動的超過一天沒再看到就不信；固定的一直信，除非已標 missing。"""
+    now = time.time() if now is None else now
+    if o.status == "missing":
+        return f"marked missing: the robot checked at {_hm(o.last_checked)} and did not see it there"
+    if o.mobility != "fixed" and now - o.last_seen > movable_hours * 3600:
+        return (f"it can be moved and was last seen {(now - o.last_seen) / 3600:.0f} h ago "
+                f"(more than {movable_hours:.0f} h), so it may not be there now")
+    return None
+
+
+def _hm(t: float) -> str:
+    return time.strftime("%m/%d %H:%M", time.localtime(t))
+
+
 def object_name(name: str) -> str:
     """物件名稱正規化：小寫、去頭尾空白和標點、多個空白變一個。"""
     return " ".join(name.lower().strip(" .,;:!?").split())
+
+
+def object_kind(name: str) -> str:
+    """名稱的最後一個字（英文名詞片語的中心詞）：red fire extinguisher / fire extinguisher → extinguisher。
+    合併同一個東西時比這個，不比整個名稱（操作員每次的說法不一樣）。"""
+    words = object_name(name).split()
+    return words[-1] if words else ""
 
 
 def heading_diff(a: float, b: float) -> float:
@@ -195,6 +228,7 @@ class MemoryStore:
         self.db = sqlite3.connect(self.root / "memory.db")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.prune()
 
     @classmethod
@@ -205,6 +239,17 @@ class MemoryStore:
 
     def close(self) -> None:
         self.db.close()
+
+    # 舊資料庫（2026-12-10 開的 objects 表）缺的欄位：補上（CREATE TABLE IF NOT EXISTS 不會改舊表）
+    _OBJECT_COLUMNS = {"mobility": "TEXT NOT NULL DEFAULT 'movable'", "seen_x": "REAL", "seen_y": "REAL",
+                       "seen_yaw": "REAL", "misses": "INTEGER NOT NULL DEFAULT 0"}
+
+    def _migrate(self) -> None:
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(objects)")}
+        for col, decl in self._OBJECT_COLUMNS.items():
+            if col not in have:
+                self.db.execute(f"ALTER TABLE objects ADD COLUMN {col} {decl}")
+        self.db.commit()
 
     # ── 照片位置 ─────────────────────────────────────────────────
     def photo_path(self, t: float, place: str, heading_deg: float | None, camera: str = "") -> Path:
@@ -254,27 +299,55 @@ class MemoryStore:
     def remember_object(self, *, name: str, x: float, y: float, goal: tuple[float, float, float], z=None,
                         place: str = "", t: float | None = None, source: str = "", camera: str = "",
                         score: float | None = None, verified: bool | None = None, image: str = "",
-                        merge_m: float = 1.0) -> int:
-        """看到一個東西：同名、離上次位置 merge_m 內就更新那一列（位置、停車點、時間換成這次的），否則新增。回傳 id。"""
+                        mobility: str | None = None, seen: tuple[float, float, float] | None = None,
+                        merge_m: float = 0.5) -> int:
+        """看到一個東西：同一種（名稱最後一個字相同）、離上次位置 merge_m 內就更新那一列，否則新增。回傳 id。
+        merge_m 0.5：同一個滅火器隔兩小時兩次量到的位置差 0.14 m；兩張咖啡桌相距 3.5 m（2026-12-11 MIC 紀錄）。
+        名稱留第一次的；mobility 用這次的（None = 不改，新的一列就是 movable）；seen = 看到時車子的 (x, y, yaw)。"""
         t = t or time.time()
         n = object_name(name)
         gx, gy, gyaw = goal
+        sx, sy, syaw = seen or (None, None, None)
         v = None if verified is None else int(verified)
-        for r in self.db.execute("SELECT * FROM objects WHERE name = ? ORDER BY last_seen DESC", (n,)):
-            if math.dist((r["x"], r["y"]), (x, y)) <= merge_m:
+        if mobility not in (None, "fixed", "movable"):
+            raise ValueError(f"mobility must be fixed or movable, not {mobility!r}")
+        for r in self.db.execute("SELECT * FROM objects ORDER BY last_seen DESC"):
+            if object_kind(r["name"]) == object_kind(n) and math.dist((r["x"], r["y"]), (x, y)) <= merge_m:
                 self.db.execute(
                     "UPDATE objects SET place = ?, x = ?, y = ?, z = ?, goal_x = ?, goal_y = ?, goal_yaw = ?, "
                     "last_seen = ?, seen_count = seen_count + 1, last_checked = ?, status = 'seen', source = ?, "
-                    "camera = ?, score = ?, verified = ?, image = ? WHERE id = ?",
-                    (place or "", x, y, z, gx, gy, gyaw, t, t, source, camera, score, v, image, r["id"]))
+                    "camera = ?, score = ?, verified = ?, image = ?, mobility = COALESCE(?, mobility), "
+                    "seen_x = COALESCE(?, seen_x), seen_y = COALESCE(?, seen_y), seen_yaw = COALESCE(?, seen_yaw), "
+                    "misses = 0 WHERE id = ?",
+                    (place or "", x, y, z, gx, gy, gyaw, t, t, source, camera, score, v, image, mobility,
+                     sx, sy, syaw, r["id"]))
                 self.db.commit()
                 return r["id"]
         cur = self.db.execute(
             "INSERT INTO objects (name, place, x, y, z, goal_x, goal_y, goal_yaw, first_seen, last_seen, "
-            "last_checked, source, camera, score, verified, image) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (n, place or "", x, y, z, gx, gy, gyaw, t, t, t, source, camera, score, v, image))
+            "last_checked, source, camera, score, verified, image, mobility, seen_x, seen_y, seen_yaw) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (n, place or "", x, y, z, gx, gy, gyaw, t, t, t, source, camera, score, v, image,
+             mobility or "movable", sx, sy, syaw))
         self.db.commit()
         return cur.lastrowid
+
+    def object_seen_again(self, obj_id: int, t: float | None = None, image: str = "") -> None:
+        """巡檢經過、在該看到的方向看到了：只更新時間（位置照舊，巡檢照片沒有深度），miss 歸零。"""
+        t = t or time.time()
+        self.db.execute("UPDATE objects SET last_seen = ?, last_checked = ?, seen_count = seen_count + 1, "
+                        "status = 'seen', misses = 0, image = CASE WHEN ? != '' THEN ? ELSE image END WHERE id = ?",
+                        (t, t, image, image, obj_id))
+        self.db.commit()
+
+    def object_missed(self, obj_id: int, limit: int, t: float | None = None) -> str:
+        """巡檢經過、該看到卻沒看到：misses + 1，到 limit 就標 missing。回傳新的 status。"""
+        t = t or time.time()
+        self.db.execute("UPDATE objects SET misses = misses + 1, last_checked = ?, "
+                        "status = CASE WHEN misses + 1 >= ? THEN 'missing' ELSE status END WHERE id = ?",
+                        (t, limit, obj_id))
+        self.db.commit()
+        return self.db.execute("SELECT status FROM objects WHERE id = ?", (obj_id,)).fetchone()["status"]
 
     def mark_object_missing(self, obj_id: int, t: float | None = None) -> None:
         """去確認時沒看到：標 missing（last_seen 不動，還是最後真的看到的時間）。"""

@@ -82,6 +82,10 @@ class PastTurn(BaseModel):
 class Observation(BaseModel):
     request: str = Field(description="What the operator just asked for.")
     places: dict[str, dict] = Field(description="Named places: x, y (m), yaw (deg) and a desc of what is there.")
+    known_objects: list[dict] = Field(default_factory=list, description=(
+        "Things the robot found and verified before, newest first: id, name, near (closest named place), "
+        "last_seen, mobility (fixed / movable), trusted, and why_not when it is not trusted. See the Finding "
+        "things rules."))
     robot: dict = Field(description="Where the robot is now (x, y, yaw_deg, nearest named place) and whether "
                                     "localization is healthy.")
     request_start: dict = Field(description="Where the robot was when this request was given (x, y, yaw_deg, "
@@ -165,13 +169,14 @@ def _args(a) -> dict:
 
 
 def validate(a, skills: RobotSkills, history: list[StepRecord], max_retries_same: int,
-             request: str = "", known: dict[str, dict] | None = None) -> str | None:
+             request: str = "", known: dict[str, dict] | None = None, earlier: list | None = None) -> str | None:
     """模型的決定能不能執行？不能就回傳原因（原樣告訴模型）。各 tool 自己的檢查在它的 skill（check_<tool>）。"""
     if a.skill in CONTROL:
         if not a.message:
             return f"{a.skill} needs `message`"
     else:
-        why = skills.check(a.skill, _args(a), Turn(request=request, history=history, known=known))
+        why = skills.check(a.skill, _args(a), Turn(request=request, history=history, known=known,
+                                                   earlier=list(earlier or [])))
         if why:
             return why
     same = [h for h in history if h.skill == a.skill and h.args == _args(a) and not h.ok]
@@ -273,6 +278,7 @@ class RobotAgent:
                               earlier_turns=self.turns,
                               places={k: {kk: v[kk] for kk in ("x", "y", "yaw", "desc") if kk in v}
                                       for k, v in self.s.be.places.items()},
+                              known_objects=self.s.skills["objects"].known_list(),
                               steps_left=c["max_steps"] - i + 1, dry_run=self.s.dry_run)
             td = time.monotonic()
             try:
@@ -293,7 +299,7 @@ class RobotAgent:
                 self.log(f"[agent] 操作員要求停止：模型想了 {dsec} s 還沒決定第 {i} 步，不等了")
                 break
             images = []                                  # 照片只附一步
-            why = validate(a, self.s, steps, c["max_retries_same"], request, known)
+            why = validate(a, self.s, steps, c["max_retries_same"], request, known, self.turns)
             if why:
                 invalid += 1
                 steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,

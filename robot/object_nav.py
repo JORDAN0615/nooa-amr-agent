@@ -138,6 +138,10 @@ class Verdict(BaseModel):
                                                      "box, or against the closest box if index is null.")
     seen_as: str = Field(description="Short English description of what that box really shows, e.g. "
                                      "'two red chairs'.")
+    stays_put: bool = Field(description="For the chosen (or closest) box: True if this kind of thing normally "
+                                        "stays in the same spot for weeks (wall-mounted fire extinguisher, door, "
+                                        "vending machine, pillar, AED cabinet, big shelf, sign); False if people "
+                                        "often move it (chair, bag, box, bottle, cup, cart, trash can, person).")
     reason: str
 
 
@@ -160,7 +164,8 @@ class CandidateChecker(Agent):
            on or next to, left / right / middle (use `position_in_photo`).
         2. Compare each box with every attribute.
         3. `index` = the box where every attribute matches; if several do, the best one. If none does, null.
-        `checks` = those attributes for the chosen box (or the closest box when index is null)."""
+        `checks` = those attributes for the chosen box (or the closest box when index is null).
+        4. `stays_put`: whether that kind of thing usually stays where it is (see the field)."""
         ...
 
 
@@ -342,6 +347,7 @@ class DetectorLocator:
         fix = c["fix"]
         fix.score = c["score"]
         fix.verified = rv["verified"]
+        fix.stays_put = rv.get("stays_put") if rv["verified"] else None
         fix.reason = (f"detector {c['label']} {c['score']}; "
                       + (f"reviewed: {rv.get('seen_as')} — {rv.get('reason')}" if rv["verified"] else
                          f"not reviewed: {rv.get('note')}"))
@@ -425,6 +431,7 @@ class ObjectFix:
     camera: str = "front"                        # 哪一顆相機看到的（front / left / right）
     score: float | None = None                   # 偵測模型的分數（兩顆都找到時比這個）
     verified: bool | None = None                 # VLM 審核：True 通過；None 沒審（沒模型、模型掛掉、只用 VLM 模式）
+    stays_put: bool | None = None                # 審核員說這種東西通常固定不動（物件記憶分 fixed / movable）
 
     def summary(self) -> dict:
         return {"target": self.target, "bbox": [round(v) for v in self.bbox], "depth_m": round(self.depth_m, 2),
@@ -433,7 +440,8 @@ class ObjectFix:
                 "goal": {"x": round(self.goal.x, 2), "y": round(self.goal.y, 2), "yaw_deg": round(self.goal.yaw_deg, 1)},
                 "robot": {"x": round(self.robot.x, 2), "y": round(self.robot.y, 2),
                           "yaw_deg": round(self.robot.yaw_deg, 1)},
-                "image": str(self.image), "reason": self.reason, "camera": self.camera, "verified": self.verified}
+                "image": str(self.image), "reason": self.reason, "camera": self.camera, "verified": self.verified,
+                "stays_put": self.stays_put}
 
 
 def _camera_cfg(backend, cap: dict) -> dict:

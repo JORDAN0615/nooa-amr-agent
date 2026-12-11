@@ -64,6 +64,7 @@ class Turn:
     request: str = ""
     history: list = field(default_factory=list)          # 這句話已經跑過的步驟（StepRecord）
     known: dict[str, dict] | None = None                 # 可以回去的位置：request_start、earlier_turns[i].ended_at
+    earlier: list = field(default_factory=list)          # 這個對話前面幾句（PastTurn：request、outcome、ended_at）
 
 
 def _clean(doc: str | None) -> str:

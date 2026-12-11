@@ -52,8 +52,8 @@ class Memory(RobotSkill):
       there are no records, say so. Do not call `recall` again for the same question (except as the
       Finding things rules say, when looking for a thing to go to or locate).
     - `recall` records only say where the robot was when it saw something (a place name or a spot). To take the
-      operator to a thing, follow the Finding things rules (`go_to_place`, then `go_to_object`); never
-      `go_to_pose` with coordinates from a record.
+      operator to a thing, follow the Finding things rules (`known_objects`, `offer_known_object`, ask first);
+      never `go_to_place` or `go_to_pose` to a place or spot from a record to look for a thing.
     - `recall` and `recall_patrol` attach the most relevant photos to your next step (when comparing runs: the
       same view from two runs side by side, earlier run left); mention what they show only if it helps.
     - `look` is for "what is in front now" and stores nothing.

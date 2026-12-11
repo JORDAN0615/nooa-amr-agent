@@ -55,6 +55,8 @@ class Patrol(RobotSkill):
         run_id = store.start_run(route)
         sem = asyncio.Semaphore(int((self.be.cfg.get("memory") or {}).get("describe_concurrency", 2)))
         pending: list[asyncio.Future] = []
+        checks: list[asyncio.Future] = []                 # 物件記憶：每張照片順便確認附近已知的東西（只用偵測器）
+        objs = self.ctx.skills.get("objects")
         failed: list[str] = []
         notes: list[str] = []
         done: list[str] = []
@@ -82,6 +84,8 @@ class Patrol(RobotSkill):
                     for cam in cams:                                 # 一顆一顆拍（同時拍會卡住 rosbridge）
                         cap = await mem.capture("patrol", run_id=run_id, place=stop, camera=cam)
                         pending.append(asyncio.ensure_future(mem.describe_and_store(cap, sem)))
+                        if objs is not None:
+                            checks.append(asyncio.ensure_future(objs.recheck(cap)))
                 done.append(stop)
                 abort = self._abort_reason()
                 if abort:
@@ -98,11 +102,14 @@ class Patrol(RobotSkill):
                 self.ctx.log(f"[patrol] {route}：等 {sum(not f.done() for f in pending)} 張照片描述完")
             # shield：等描述的時候被停，描述照樣在背景做完、存起來，不跟著被取消
             obs = await asyncio.gather(*(asyncio.shield(f) for f in pending))
+            line = _object_line(await asyncio.gather(*checks, return_exceptions=True))
+            if line:
+                notes.append(line)
         except (asyncio.CancelledError, Exception) as e:
             # 操作員說停（包括在等描述的時候）或程式出錯：這一趟一定要收尾，不能一直是 running（2026-12-07）
             why = "stopped by the operator" if isinstance(e, asyncio.CancelledError) else f"failed: {e!r}"
             store.end_run(run_id, "aborted", "; ".join([why] + failed + notes))
-            for f in pending:                    # 已拍的照片照樣在背景描述、存（不等）；留著參照，免得被回收
+            for f in pending + checks:           # 已拍的照片照樣在背景描述、存（不等）；留著參照，免得被回收
                 if not f.done():
                     BACKGROUND.add(f)
                     f.add_done_callback(BACKGROUND.discard)
@@ -198,3 +205,25 @@ class Patrol(RobotSkill):
             if unknown:
                 return f"patrol {r} has cameras the robot does not have: {unknown} (cameras: {names()})"
         return None
+
+
+def _object_line(results: list) -> str:
+    """巡檢順便確認已知物件的結果 → 一句給模型和操作員看的話（沒有要確認的就空字串）。"""
+    seen, missed, missing, errors = set(), set(), set(), 0
+    for r in results:
+        if isinstance(r, BaseException):
+            errors += 1
+            continue
+        seen |= set(r["seen"])
+        missed |= set(r["missed"])
+        missing |= set(r["missing"])
+    if not (seen or missed or errors):
+        return ""
+    parts = [f"known objects rechecked: seen again {sorted(seen)}" if seen else "known objects rechecked: none seen"]
+    if missed - seen:
+        parts.append(f"not seen where expected {sorted(missed - seen)}")
+    if missing:
+        parts.append(f"now marked missing {sorted(missing)}")
+    if errors:
+        parts.append(f"{errors} checks failed")
+    return "; ".join(parts)

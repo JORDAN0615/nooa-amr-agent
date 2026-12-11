@@ -78,9 +78,9 @@ class FakeChecker:
         return FakeChecker.answer
 
 
-def verdict(index, *checks, seen_as="two red chairs"):
+def verdict(index, *checks, seen_as="two red chairs", stays_put=False):
     return Verdict(index=index, checks=[AttributeCheck(attribute=a, seen=s, ok=ok) for a, s, ok in checks],
-                   seen_as=seen_as, reason="script")
+                   seen_as=seen_as, stays_put=stays_put, reason="script")
 
 
 async def expect_error(coro, contains):
