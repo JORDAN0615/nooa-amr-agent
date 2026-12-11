@@ -55,9 +55,9 @@ class Patrol(RobotSkill):
         run_id = store.start_run(route)
         sem = asyncio.Semaphore(int((self.be.cfg.get("memory") or {}).get("describe_concurrency", 2)))
         pending: list[asyncio.Future] = []
-        checks: list[asyncio.Future] = []                 # 物件記憶：每張照片順便確認附近已知的東西（只用偵測器）
+        recheck_caps: list[dict] = []                     # 延後到巡檢停車後才跑 DINO 確認（避免行進中與 cuVSLAM 搶 GPU 掉幀）
+        discover_jobs: list[tuple[asyncio.Future, object]] = []
         objs = self.ctx.skills.get("objects")
-        discovering = 0                                   # 幾張照片在背景找新東西（不等它們，巡檢照常結束）
         failed: list[str] = []
         notes: list[str] = []
         done: list[str] = []
@@ -88,13 +88,9 @@ class Patrol(RobotSkill):
                         described = asyncio.ensure_future(mem.describe_and_store(cap, sem))
                         pending.append(described)
                         if objs is not None:
-                            checks.append(asyncio.ensure_future(objs.recheck(cap)))
+                            recheck_caps.append(cap)
                             if meta is not None:
-                                # 發現新東西要等描述（VLM 列的東西）＋審核，很慢：放背景，不拖巡檢
-                                d = asyncio.ensure_future(objs.discover(asyncio.shield(described), meta))
-                                BACKGROUND.add(d)
-                                d.add_done_callback(BACKGROUND.discard)
-                                discovering += 1
+                                discover_jobs.append((described, meta))
                 done.append(stop)
                 abort = self._abort_reason()
                 if abort:
@@ -111,20 +107,42 @@ class Patrol(RobotSkill):
                 self.ctx.log(f"[patrol] {route}：等 {sum(not f.done() for f in pending)} 張照片描述完")
             # shield：等描述的時候被停，描述照樣在背景做完、存起來，不跟著被取消
             obs = await asyncio.gather(*(asyncio.shield(f) for f in pending))
-            line = _object_line(await asyncio.gather(*checks, return_exceptions=True))
+            # 車子已停妥（或中止靜止）：這時才跑本機 GPU 的 Grounding-DINO，避免行進中搶 GPU 造成 cuVSLAM 1.5–3s 掉幀
+            check_results = []
+            if objs is not None and recheck_caps:
+                self.ctx.log(f"[patrol] {route}：車已停妥，開始確認 {len(recheck_caps)} 張照片的已知物件")
+                for cap in recheck_caps:
+                    try:
+                        check_results.append(await objs.recheck(cap))
+                    except BaseException as e:
+                        if isinstance(e, asyncio.CancelledError):
+                            raise
+                        check_results.append(e)
+            line = _object_line(check_results)
             if line:
                 notes.append(line)
-            if discovering:
-                notes.append(f"looking for new things in {discovering} photos in the background "
+            if objs is not None and discover_jobs:
+                for described_f, meta in discover_jobs:
+                    d = asyncio.ensure_future(objs.discover(asyncio.shield(described_f), meta))
+                    BACKGROUND.add(d)
+                    d.add_done_callback(BACKGROUND.discard)
+                notes.append(f"looking for new things in {len(discover_jobs)} photos in the background "
                              "(verified ones are added to known objects)")
+                discover_jobs.clear()
         except (asyncio.CancelledError, Exception) as e:
             # 操作員說停（包括在等描述的時候）或程式出錯：這一趟一定要收尾，不能一直是 running（2026-12-07）
             why = "stopped by the operator" if isinstance(e, asyncio.CancelledError) else f"failed: {e!r}"
             store.end_run(run_id, "aborted", "; ".join([why] + failed + notes))
-            for f in pending + checks:           # 已拍的照片照樣在背景描述、存（不等）；留著參照，免得被回收
+            for f in pending:                    # 已拍的照片照樣在背景描述、存（不等）；留著參照，免得被回收
                 if not f.done():
                     BACKGROUND.add(f)
                     f.add_done_callback(BACKGROUND.discard)
+            if objs is not None and discover_jobs:
+                keep_depth = bool(((getattr(objs, "cfg", None) or {}).get("discover") or {}).get("keep_depth", False))
+                if not keep_depth and hasattr(objs, "_cleanup"):
+                    for _, meta in discover_jobs:
+                        if meta is not None:
+                            objs._cleanup(meta, False)
             raise
         status = "aborted" if abort else "done" if len(done) == len(stops) and not failed else "partial"
         store.end_run(run_id, status, "; ".join(failed + notes))

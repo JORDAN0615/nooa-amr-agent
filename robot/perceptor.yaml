@@ -105,7 +105,7 @@ localization_health:
   #   settling = SLAM 跟輪速推算差 0.3–1.5 m，觀察 3 s 穩定才採用；行進中常見，實測 0.1–5 s 就恢復
   #   jump / tilt / unlocalized = 不健康
   ok_reasons: [ok, localized, settled]
-  transient_reasons: {settling: 8.0}   # 這些 reason 連續超過幾秒才算不健康
+  transient_reasons: {settling: 12.0}  # 這些 reason 連續超過幾秒才算不健康（原 8.0，room_202 轉彎偶爾到 8.1s）
   max_tilt_deg: 10.0                   # 跟 guard 自己的 max_tilt_deg 一樣（原本設 5，行進中會誤判）
   # 累積偏移：--wheel-odom 時 map->odom 應該幾乎不動。2026-11-26 原地快轉時 VO 少算 49°，
   # guard 每次只看到 < 1° 的差就一點一點接受，reason 一直是 ok；這段時間 map->odom 在 4 s 內轉了 46°。
