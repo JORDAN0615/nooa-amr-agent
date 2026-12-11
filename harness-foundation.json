@@ -29,5 +29,8 @@
     "robot/mapping/fake_car/docker",
     "robot/mapping/fake_car/ros2",
     "robot/mapping/fake_car/timeout"
+  ],
+  "generated_paths": [
+    "runs/"
   ]
 }
