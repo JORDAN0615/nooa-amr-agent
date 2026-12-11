@@ -285,6 +285,7 @@ async def main():
     be, sk, visits, _ = setup()
     objs = sk.skills["objects"]
     depth_calls, found = [], []
+    release = asyncio.Event()                        # 審核卡住直到巡檢結束（不靠計時，慢機器也一樣）
 
     async def capture_depth(camera):
         depth_calls.append(camera)
@@ -292,16 +293,93 @@ async def main():
 
     async def discover(described, meta):
         obs = await described
-        await asyncio.sleep(0.2)                     # 審核很慢：巡檢已經結束了還在跑
+        await release.wait()
         found.append((obs.place, meta.name))
         return {"found": [], "rejected": [], "skipped": []}
     objs.capture_depth, objs.discover = capture_depth, discover
     out = await sk.patrol()
     assert len(depth_calls) == 12 and not found, (len(depth_calls), found)
     assert "looking for new things in 12 photos in the background" in out, out
-    await asyncio.sleep(0.4)
-    assert len(found) == 12 and found[0] == ("meeting_204", "fake_1_rgbd.json"), found
+    from robot.skills.patrol import BACKGROUND
+    assert len(BACKGROUND) == 12, len(BACKGROUND)    # 巡檢回來時 12 個找新東西的工作都還在背景
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*list(BACKGROUND)), 5)
+    assert len(found) == 12 and ("meeting_204", "fake_1_rgbd.json") in found, found
     print("  ✅ 巡檢每張照片拍深度、在背景找新東西，不拖巡檢")
+
+    # 9. 防 cuVSLAM 掉幀回歸測試：行進／回 home 期間不可呼叫 DINO（recheck / discover），停妥後才執行
+    be, sk, visits, _ = setup()
+    objs = sk.skills["objects"]
+    driving_active = [True]
+    dino_while_driving = []
+    recheck_calls, discover_started = [], []
+    orig_go_9 = sk.skills["navigation"].go_to_place
+
+    async def tracked_go(place):
+        r = await orig_go_9(place)
+        if place == "home":
+            driving_active[0] = False
+        return r
+
+    async def capture_depth_9(camera):
+        return Path(f"/tmp/deferred_{len(visits)}_{camera}_rgbd.json")
+
+    async def recheck_9(cap):
+        if driving_active[0]:
+            dino_while_driving.append(("recheck", list(visits)))
+        recheck_calls.append(cap["common"]["place"])
+        return {"seen": [1] if len(recheck_calls) == 1 else [], "missed": [], "missing": []}
+
+    async def discover_9(described, meta):
+        if driving_active[0]:
+            dino_while_driving.append(("discover", list(visits)))
+        obs = await described
+        discover_started.append((obs.place, meta.name))
+        return {"found": [], "rejected": [], "skipped": []}
+
+    sk.skills["navigation"].go_to_place = tracked_go
+    objs.capture_depth = capture_depth_9
+    objs.recheck = recheck_9
+    objs.discover = discover_9
+    out = await sk.patrol()
+    assert not dino_while_driving, f"DINO ran while driving: {dino_while_driving}"
+    assert len(recheck_calls) == 12 and "known objects rechecked: seen again [1]" in out, (len(recheck_calls), out)
+    await asyncio.wait_for(asyncio.gather(*list(BACKGROUND)), 5)
+    assert len(discover_started) == 12 and not dino_while_driving, (len(discover_started), dino_while_driving)
+    print("  ✅ 防掉幀回歸：行進與回程期間 0 次 DINO，回 home 停妥後才執行 recheck 與 discover")
+
+    # 9b. 行進途中被取消：未啟動的 discover 深度檔應被清理，且不執行 recheck
+    be, sk, visits, _ = setup()
+    objs = sk.skills["objects"]
+    cleaned, recheck_after_cancel = [], []
+    orig_go_9b = sk.skills["navigation"].go_to_place
+
+    async def cancel_on_second(place):
+        if place == "room_205":
+            raise asyncio.CancelledError()
+        return await orig_go_9b(place)
+
+    async def capture_depth_9b(camera):
+        return Path(f"/tmp/cancel_depth_{len(visits)}_{camera}_rgbd.json")
+
+    async def recheck_9b(cap):
+        recheck_after_cancel.append(cap)
+        return {"seen": [], "missed": [], "missing": []}
+
+    sk.skills["navigation"].go_to_place = cancel_on_second
+    objs.capture_depth = capture_depth_9b
+    objs.recheck = recheck_9b
+    objs._cleanup = lambda meta, keep_color: cleaned.append((meta.name, keep_color))
+    try:
+        await sk.patrol()
+        raise AssertionError("should have been cancelled")
+    except asyncio.CancelledError:
+        pass
+    assert not recheck_after_cancel, recheck_after_cancel
+    assert len(cleaned) == 4 and all(not keep for _, keep in cleaned), cleaned
+    if BACKGROUND:
+        await asyncio.wait_for(asyncio.gather(*list(BACKGROUND), return_exceptions=True), 5)
+    print("  ✅ 巡檢途中取消：不跑 recheck，且已拍未送出的深度檔全數清理")
     print("全部通過")
 
 
