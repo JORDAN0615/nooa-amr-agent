@@ -268,10 +268,10 @@ async def main():
             assert len(r.overlay_paths) >= 2 and all(Path(op).exists() for op in r.overlay_paths), r.overlay_paths
             print("  ✅ 10. reason=jump 輪速 0.1m + pre_wall_match=aligned → 免 cuVGL 直接重錨定並通過驗收")
 
-            # 11. 2026-12-10 10:00 實車情境 B：wheel_only=1.8m（走進 cuVGL），cuVGL 兩次抖動 0.42m
-            #     但 cuVSLAM 兩次收斂在 2.5cm 內且雙邊都貼牆 → cuvslam_converged 通過、重錨定成功
+            # 11. 2026-12-10 10:00 實車情境 B：wheel_only=4.5m（超過 strict fast-heal 上限，走進 cuVGL），
+            #     cuVGL 兩次抖動 0.42m 但 cuVSLAM 兩次收斂在 2.5cm 內且雙邊都貼牆 → cuvslam_converged 通過
             await reset(fake, be)
-            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True", "wheel_only_m": "1.8"}
+            fake.health = {"reason": "jump", "tilt": 0.4, "localized": "True", "wheel_only_m": "4.5"}
             await asyncio.sleep(0.6)
             gb = GridBroadcaster(fake, true_pts)
             await gb.start()
@@ -370,6 +370,48 @@ async def main():
             assert any(g.name == "primary_consensus" and g.passed for g in r.gates), r.gates
             assert be.localization_health()["ok"], be.localization_health()
             print("  ✅ 14. tables 桌椅區 2D wall_match 低分但 cuVGL+cuVSLAM+輪速一致 → 主線直接放行不誤鎖")
+
+            # 15. 2026-12-11 10:37 實車情境：reason=tilt、wheel_only=3.2m（預算剛滿）但牆面高信心貼合
+            #     (hit20>=50%, mean<=0.25m, drift<=0.25m/8°, >=500 pts) → Tier 2 strict wall fast-heal 直接救回、不打 cuVGL
+            await reset(fake, be)
+            fake.health = {"reason": "tilt", "tilt": 14.2, "localized": "True", "wheel_only_m": "3.2"}
+            await asyncio.sleep(0.6)
+            gb = GridBroadcaster(fake, true_pts)
+            await gb.start()
+            nv0, ip0 = fake.vgl_count, initialposes()
+            try:
+                r = await agentic_recover(
+                    be, svc, policy, None, log,
+                    problem="reason=tilt, tilt=14.2°, wheel-odometry-only budget used up (3.2 m > 3.0 m)",
+                )
+            finally:
+                await gb.stop()
+            assert r.accepted and r.outcome == "recovered_verified", r
+            assert fake.vgl_count == nv0, f"strict wall fast-heal must skip cuVGL, got {fake.vgl_count - nv0}"
+            assert initialposes() > ip0
+            assert any(g.name == "pre_wall_fast_heal" and g.passed for g in r.gates), r.gates
+            print("  ✅ 15. reason=tilt 輪速 3.2m + 牆面高信心貼合 → strict wall fast-heal 直接重錨定、免打 cuVGL")
+
+            # 16. 嚴格門檻防呆：wheel_only=3.2m 若牆面吻合度低（~35%，僅能過寬鬆桌椅規則）→ 不可 fast-heal，照常交給 cuVGL
+            await reset(fake, be)
+            fake.health = {"reason": "tilt", "tilt": 14.2, "localized": "True", "wheel_only_m": "3.2"}
+            await asyncio.sleep(0.6)
+            fake.vgl_offsets, fake.vgl_count = [(0.0, 0.0, 0.0)], 0
+            # 混入 65% 偏移 0.65m 的雜點使 hit20 掉到 ~35%（低於 strict 50% 門檻）
+            noisy_pts = [p if i % 3 == 0 else (p[0] + 0.65, p[1] + 0.65) for i, p in enumerate(true_pts)]
+            gb = GridBroadcaster(fake, noisy_pts)
+            await gb.start()
+            nv0 = fake.vgl_count
+            try:
+                r = await agentic_recover(
+                    be, svc, policy, None, log,
+                    problem="reason=tilt, tilt=14.2°, wheel-odometry-only budget used up (3.2 m > 3.0 m)",
+                )
+            finally:
+                await gb.stop()
+            assert fake.vgl_count > nv0, "low-confidence wall_match at 3.2m must NOT fast-heal and must fall through to cuVGL"
+            assert not any(g.name == "pre_wall_fast_heal" for g in r.gates), r.gates
+            print("  ✅ 16. wheel_only=3.2m 但牆面分數低（~35%）→ 嚴格門檻擋下 fast-heal，改走 cuVGL 防假對準")
 
         print("全部通過")
     finally:

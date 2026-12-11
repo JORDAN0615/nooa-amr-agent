@@ -343,27 +343,55 @@ class RecoveryFSM:
                     True, "resolved_no_op",
                     f"pre-check confirms current pose {before} aligns with walls ({pre_chk.verdict}); nothing changed",
                 )
-            # jump / tilt 保護中但輪子剛走不到 fast_heal_max_wheel_m 且牆面明確貼合：
-            # 直接把驗證過的輪速位姿寫回 /initialpose 拉回 cuVSLAM，再做完整 verify + post-apply 驗收。
+            # jump / tilt 保護中但牆面明確貼合：
+            #   Tier 1: wheel_only <= fast_heal_max_wheel_m (1.0 m) 且 pre_wall_match == aligned
+            #   Tier 2: wheel_only <= fast_heal_strict_max_wheel_m (4.0 m) 且符合嚴格高信心門檻
+            #           (hit20 >= 50%, mean_dist <= 0.25 m, drift <= 0.25 m / 8°, n_pts >= 500)
+            # 直接把驗證過的輪速位姿寫回 /initialpose 拉回 cuVSLAM，再做完整 verify + post-apply 驗收，
+            # 避免在窗邊弱特徵區硬打 cuVGL 導致 cuVSLAM 卡死在 LocalizeInMap。
             fast_heal_max_m = float(self.acfg.get("fast_heal_max_wheel_m", 1.0))
-            if (
-                not operator_claims_wrong
-                and not guard_ok
-                and wheel_only is not None
-                and float(wheel_only.get("m", 999.0)) <= fast_heal_max_m
+            strict_max_m = float(self.acfg.get("fast_heal_strict_max_wheel_m", 4.0))
+            strict_min_hit20 = float(self.acfg.get("fast_heal_strict_min_hit20", 0.50))
+            strict_max_mean = float(self.acfg.get("fast_heal_strict_max_mean_m", 0.25))
+            strict_max_drift_m = float(self.acfg.get("fast_heal_strict_max_drift_m", 0.25))
+            strict_max_drift_deg = float(self.acfg.get("fast_heal_strict_max_drift_deg", 8.0))
+            strict_min_pts = int(self.acfg.get("fast_heal_strict_min_pts", 250))
+            reason_raw = str(health.get("reason") or "")
+            slam_reject = (health.get("localized") == "True" and reason_raw in ("jump", "tilt"))
+            w_m: float | None = None
+            if wheel_only is not None and "m" in wheel_only:
+                w_m = float(wheel_only["m"])
+            elif slam_reject and health.get("wheel_only_m") is not None:
+                try:
+                    w_m = float(health["wheel_only_m"])
+                except (TypeError, ValueError):
+                    w_m = None
+            fast_tier1 = (wheel_only is not None and w_m is not None and w_m <= fast_heal_max_m and pre_chk.verdict == "aligned")
+            fast_tier2 = (
+                slam_reject
+                and w_m is not None
+                and w_m <= strict_max_m
                 and pre_chk.verdict == "aligned"
-            ):
+                and pre_chk.reported.n_pts >= strict_min_pts
+                and pre_chk.reported.hit_20cm >= strict_min_hit20
+                and pre_chk.reported.mean_dist_m <= strict_max_mean
+                and pre_chk.drift_m <= strict_max_drift_m
+                and pre_chk.drift_deg <= strict_max_drift_deg
+            )
+            if not operator_claims_wrong and not guard_ok and (fast_tier1 or fast_tier2):
                 self._add_overlay(pre_chk.overlay_path)
+                tier_tag = "fast-heal" if fast_tier1 else "strict wall fast-heal"
                 detail = (
-                    f"guard in {wheel_only.get('reason')} with only {wheel_only.get('m', 0.0):.2f} m wheel travel "
+                    f"guard in {reason_raw or (wheel_only or {}).get('reason')} with {w_m:.2f} m wheel travel "
                     f"and pre_wall_match={pre_chk.verdict} (hit20={pre_chk.reported.hit_20cm*100:.1f}%, "
-                    f"mean={pre_chk.reported.mean_dist_m:.2f}m); re-anchoring cuVSLAM to verified pose"
+                    f"mean={pre_chk.reported.mean_dist_m:.2f}m, drift={pre_chk.drift_m:.2f}m/{pre_chk.drift_deg:.1f}°, "
+                    f"{pre_chk.reported.n_pts} pts); re-anchoring cuVSLAM to verified pose ({tier_tag})"
                 )
                 self.gates.append(Gate(name="pre_wall_fast_heal", passed=True, detail=detail))
-                self._note(event="pre_wall_fast_heal", wheel_only=wheel_only, pose=str(before))
+                self._note(event="pre_wall_fast_heal", tier=tier_tag, wheel_only_m=w_m, reason=reason_raw, pose=str(before))
                 return await self._apply_and_verify(
                     before,
-                    f"pre-check fast-heal: {detail}",
+                    f"pre-check {tier_tag}: {detail}",
                     run_post_wall=True,
                     success_label="re-anchored cuVSLAM to wall-verified pose",
                 )
