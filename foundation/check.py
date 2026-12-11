@@ -39,9 +39,15 @@ FAST_TESTS = [
 FULL_TESTS = sorted("robot.test." + p.stem for p in (ROOT / "robot" / "test").glob("test_*.py"))
 
 
-def run(label, command, timeout=600, report=True):
+# Tests write runs/... under the project root (robot/paths.py has no way to move it), so they run in a
+# throwaway copy: the check must never change the checkout it verifies (the harness rejects that).
+COPY_IGNORE = shutil.ignore_patterns(".git", "runs", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache",
+                                     "DEMO VIDEO", "node_modules")
+
+
+def run(label, command, timeout=600, report=True, cwd=ROOT):
     started = time.time()
-    process = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+    process = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     output = (process.stdout + process.stderr).strip()
     if report:
         print(f"[{'ok' if process.returncode == 0 else 'FAIL'}] {label} ({time.time() - started:.0f}s)")
@@ -88,8 +94,11 @@ def types():
 
 def tests(names):
     passed = True
-    for name in names:
-        passed = run(name, [sys.executable, "-m", name], timeout=400)[0] and passed
+    with tempfile.TemporaryDirectory(prefix="nooa-check-") as temp:
+        copy = Path(temp) / "project"
+        shutil.copytree(ROOT, copy, ignore=COPY_IGNORE, symlinks=True)
+        for name in names:
+            passed = run(name, [sys.executable, "-B", "-m", name], timeout=400, cwd=copy)[0] and passed
     return passed
 
 
