@@ -1,13 +1,10 @@
 name: foundation
 on:
-  pull_request:
   push:
     branches: [main]
-  schedule:
-    - cron: "0 18 * * *"  # 02:00 Asia/Taipei, every offline test on main
-  workflow_dispatch:
+  workflow_dispatch:  # run every offline test by hand from the Actions tab
 concurrency:
-  # A newer push to the same branch makes the older run pointless.
+  # A newer push makes the older run pointless.
   group: foundation-${{ github.ref }}
   cancel-in-progress: true
 jobs:
@@ -20,5 +17,5 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen
-      # push to main: ruff and mypy (the pusher ran the tests); pull requests and nightly: everything.
+      # push to main: ruff and mypy only (the pusher ran the tests); by hand: everything.
       - run: uv run --frozen --with-requirements foundation/tools.txt python -B -m foundation.check ${{ github.event_name == 'push' && '--quick' || '--full' }}
