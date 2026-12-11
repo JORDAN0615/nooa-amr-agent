@@ -3,7 +3,6 @@
 執行：uv run python -m robot.test.test_scan
 """
 import asyncio
-import math
 from pathlib import Path
 
 from robot.fake_rosbridge import serve

@@ -271,7 +271,7 @@ async def worker(out: Path, ids: list[str], qfile: Path, prefix: str = "") -> in
             status, answer, steps = r.status, r.message, [s.model_dump() for s in r.steps]
         except asyncio.TimeoutError:
             status, err = "timeout", f"沒在 {PER_QUESTION_S} s 內答完"
-        except Exception as e:
+        except Exception:
             status, err = "error", traceback.format_exc()
         finally:
             store = getattr(sk.skills.get("memory"), "_store", None) if hasattr(sk, "skills") else None
