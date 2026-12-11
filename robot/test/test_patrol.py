@@ -280,6 +280,28 @@ async def main():
     out = await sk.patrol()
     assert home_tries[0] == 2 and "return to home failed" not in out and "(run #1) done" in out, (home_tries, out)
     print("  ✅ 巡檢回 home 遇 ABORTED（定位正常）→ 等待後重試成功回家")
+
+    # 巡檢發現新東西：每張照片拍一組深度、描述完在背景找；巡檢不等它、摘要說有幾張在找
+    be, sk, visits, _ = setup()
+    objs = sk.skills["objects"]
+    depth_calls, found = [], []
+
+    async def capture_depth(camera):
+        depth_calls.append(camera)
+        return Path(f"/tmp/fake_{len(depth_calls)}_rgbd.json")
+
+    async def discover(described, meta):
+        obs = await described
+        await asyncio.sleep(0.2)                     # 審核很慢：巡檢已經結束了還在跑
+        found.append((obs.place, meta.name))
+        return {"found": [], "rejected": [], "skipped": []}
+    objs.capture_depth, objs.discover = capture_depth, discover
+    out = await sk.patrol()
+    assert len(depth_calls) == 12 and not found, (len(depth_calls), found)
+    assert "looking for new things in 12 photos in the background" in out, out
+    await asyncio.sleep(0.4)
+    assert len(found) == 12 and found[0] == ("meeting_204", "fake_1_rgbd.json"), found
+    print("  ✅ 巡檢每張照片拍深度、在背景找新東西，不拖巡檢")
     print("全部通過")
 
 

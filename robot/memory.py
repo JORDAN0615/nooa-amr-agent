@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS observations (
     changes TEXT NOT NULL DEFAULT '[]',         -- JSON list（跟 prev_id 那筆比）
     prev_id INTEGER,
     note TEXT NOT NULL DEFAULT '',
-    model TEXT NOT NULL DEFAULT ''
+    model TEXT NOT NULL DEFAULT '',
+    objects TEXT NOT NULL DEFAULT '[]'          -- JSON list：VLM 列的英文東西名稱（巡檢發現物件用，2026-12-11）
 );
 CREATE INDEX IF NOT EXISTS obs_t ON observations(t);
 CREATE INDEX IF NOT EXISTS obs_place ON observations(place, t);
@@ -105,6 +106,13 @@ class SceneReport(BaseModel):
                                            "objects moved / appeared / disappeared, door opened, lights). Ignore "
                                            "small differences in viewpoint, exposure and colour. Empty if there is "
                                            "no BEFORE photo or nothing changed.")
+    objects: list[str] = Field(default_factory=list, description=(
+        "Up to 3 distinct physical things in the NOW photo that a person might later ask the robot to find or be "
+        "taken to, each a short ENGLISH noun phrase with its colour, e.g. 'red fire extinguisher', 'black "
+        "wheeled cart', 'cardboard box', 'blue trash can', 'potted plant', 'wall screen'. Prefer distinctive or "
+        "useful things; ordinary chairs and tables only if nothing else stands out. Only things clearly visible "
+        "within about 5 m, not seen through glass. Never people, walls, wall panels, floor, ceiling, lights, "
+        "windows, doors, built-in planters, outlets, switches, reflections or sky. Empty if none."))
 
 
 class SceneDescriber(Agent):
@@ -145,6 +153,7 @@ class Obs:
     prev_id: int | None
     note: str
     model: str
+    objects: list[str] = None
 
     @property
     def when(self) -> str:
@@ -245,10 +254,12 @@ class MemoryStore:
                        "seen_yaw": "REAL", "misses": "INTEGER NOT NULL DEFAULT 0"}
 
     def _migrate(self) -> None:
-        have = {r["name"] for r in self.db.execute("PRAGMA table_info(objects)")}
-        for col, decl in self._OBJECT_COLUMNS.items():
-            if col not in have:
-                self.db.execute(f"ALTER TABLE objects ADD COLUMN {col} {decl}")
+        for table, cols in (("objects", self._OBJECT_COLUMNS),
+                            ("observations", {"objects": "TEXT NOT NULL DEFAULT '[]'"})):
+            have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            for col, decl in cols.items():
+                if col not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         self.db.commit()
 
     # ── 照片位置 ─────────────────────────────────────────────────
@@ -274,13 +285,14 @@ class MemoryStore:
         r = report
         cur = self.db.execute(
             "INSERT INTO observations (t, run_id, source, place, x, y, heading_deg, photo, ok, error, image_ok, "
-            "summary, people, notable, anomalies, changes, prev_id, note, model) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "summary, people, notable, anomalies, changes, prev_id, note, model, objects) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (t, run_id, source, place or "", x, y, heading_deg, rel, int(r is not None and not error), error,
              None if r is None else int(r.image_ok), r.summary if r else "", r.people_count if r else None,
              json.dumps(r.notable if r else [], ensure_ascii=False),
              json.dumps(r.anomalies if r else [], ensure_ascii=False),
-             json.dumps(r.changes if r else [], ensure_ascii=False), prev_id, note, model))
+             json.dumps(r.changes if r else [], ensure_ascii=False), prev_id, note, model,
+             json.dumps(r.objects if r else [], ensure_ascii=False)))
         self.db.commit()
         self.prune()
         return cur.lastrowid
@@ -382,8 +394,8 @@ class MemoryStore:
     @staticmethod
     def _obs(row: sqlite3.Row) -> Obs:
         d = dict(row)
-        for k in ("notable", "anomalies", "changes"):
-            d[k] = json.loads(d[k] or "[]")
+        for k in ("notable", "anomalies", "changes", "objects"):
+            d[k] = json.loads(d.get(k) or "[]")
         d["ok"] = bool(d["ok"])
         d["image_ok"] = None if d["image_ok"] is None else bool(d["image_ok"])
         return Obs(**d)

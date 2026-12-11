@@ -378,6 +378,11 @@ object_memory:
     range_m: 4.0            # 只確認 4 m 內的（15 m 外分數掉到 0.29）
     bearing_tol_deg: 15     # 2026-12-11 back_corner 8 張：預期 vs 框的方向平均差 5°、最大 11°
     miss_limit: 2           # 連續 2 次該看到卻沒看到才標 missing
+  discover:                 # 巡檢發現新東西：每張照片多拍一組深度，VLM 列的東西 → DINO → 一張照片一次審 → 記下
+    enabled: true
+    max_objects: 3
+    concurrency: 1          # 背景審核同時最多幾張（不搶操作員的規劃模型）
+    keep_depth: false       # 審完刪深度檔（一張約 9 MB）
 
 object_nav:
   standoff_m: 0.6           # 停在物體表面前多遠（車子內切半徑 0.33 m）

@@ -14,7 +14,7 @@ from pathlib import Path
 from robot.agent import PastTurn, RobotSkills
 from robot.backend import RobotError
 from robot.geometry import Pose2D
-from robot.memory import MemoryStore, object_trust
+from robot.memory import MemoryStore, SceneReport, object_trust
 from robot.object_nav import NotFound, ObjectFix
 from robot.skills import objects as objects_mod
 from robot.skills.base import Turn
@@ -251,8 +251,99 @@ async def main():
     assert line == "known objects rechecked: seen again [1]; not seen where expected [3]; now marked missing [3]; " \
                    "1 checks failed", line
     print("  ✅ 巡檢摘要寫出看到、沒看到、標 missing 的物件")
-    for s in (sk,):
-        s.close()
+    sk.close()
+
+    # 11. VLM 列的東西名稱跟描述一起存（Obs.objects），舊的紀錄讀出來是空的
+    s = MemoryStore(OUT / "objs", retention_days=1e6)
+    rep_ = SceneReport(image_ok=True, summary="x", people_count=0, notable=[], anomalies=[], changes=[],
+                       objects=["red fire extinguisher", "black wheeled cart"])
+    oid = s.add(t=time.time(), source="patrol", report=rep_)
+    assert s.get(oid).objects == ["red fire extinguisher", "black wheeled cart"]
+    old_rep = SceneReport(image_ok=True, summary="x", people_count=0, notable=[], anomalies=[], changes=[])
+    assert s.get(s.add(t=time.time(), source="patrol", report=old_rep)).objects == []
+    s.close()
+    print("  ✅ 描述時列的英文東西名稱跟紀錄一起存")
+
+    # 12. 巡檢發現新東西：通過審核的記下（source patrol）、沒通過的不記、附近已知的同種不重審；深度檔審完刪掉
+    be, sk, loc, objs = setup()
+    st = objs.store
+    known_ext = st.remember_object(name="red fire extinguisher", x=22.42, y=1.67, goal=(22.1, 1.1, 68), mobility="fixed")
+
+    class DiscLocator:
+        def __init__(self):
+            self.reviewed = []
+            self.verdicts = []
+
+        async def candidates(self, cap, target, backend, cfg, log=print, q=None):
+            assert q.noun == target and cap["camera"] == "zed_left", (q, cap.get("camera"))
+            at = {"black wheeled cart": (20.0, 2.0), "blue trash can": (21.0, 3.0),
+                  "fire extinguisher": (22.5, 1.6)}.get(target)
+            if at is None:
+                return {"query": {}, "kept": [], "rejected": []}
+            f = fix(target, at=at, stays_put=None)
+            return {"query": {}, "kept": [{"box": [10, 10, 50, 50], "score": 0.6, "label": target, "fix": f}],
+                    "rejected": []}
+
+        async def review_many(self, image_path, items, timeout):
+            self.reviewed.append([c["label"] for c in items])
+            return self.verdicts
+
+    dl = DiscLocator()
+    sk.locator = dl
+
+    def depth_set(stem):
+        d = OUT / "objimg"
+        d.mkdir(exist_ok=True)
+        (d / f"{stem}_color.jpg").write_bytes(b"jpg")
+        (d / f"{stem}_depth.bin").write_bytes(b"\0" * 16)
+        (d / f"{stem}_rgbd.json").write_text(
+            '{"color": "%s_color.jpg", "depth": "%s_depth.bin", "typecode": "f", "width": 2, "height": 2, '
+            '"scale": 1.0, "color_info": {}, "depth_info": {}, "robot": {"x": 21.4, "y": 0.4, "yaw": 16}, '
+            '"camera": "zed_left"}' % (stem, stem))
+        return d / f"{stem}_rgbd.json"
+
+    async def described(names, ok=True):
+        class O:
+            pass
+        o = O()
+        o.ok, o.objects = ok, names
+        return o
+
+    dl.verdicts = [{"ok": True, "seen_as": "black cart with wheels", "stays_put": False},
+                   {"ok": False, "seen_as": "a person, not a trash can", "stays_put": False}]
+    meta = depth_set("a_left")
+    r = await objs.discover(described(["fire extinguisher", "black wheeled cart", "blue trash can", "plant"]), meta)
+    assert dl.reviewed == [["black wheeled cart", "blue trash can"]], dl.reviewed     # 滅火器附近已知、plant 沒框、最多 3 個
+    assert r["skipped"] == ["fire extinguisher"] and r["rejected"] == [("blue trash can", "a person, not a trash can")]
+    (cid, cname), = r["found"]
+    o = st.get_object(cid)
+    assert (o.name, o.source, o.mobility, o.verified) == ("black wheeled cart", "patrol", "movable", True), o
+    assert st.get_object(known_ext).seen_count == 1, "附近已知的不重審、不動"
+    assert not meta.exists() and not meta.with_name("a_left_depth.bin").exists()
+    assert meta.with_name("a_left_color.jpg").exists(), "有記下東西：留彩色照片當證據"
+    dl.verdicts = [{"ok": False, "seen_as": "x", "stays_put": False}]
+    meta = depth_set("b_left")
+    r = await objs.discover(described(["blue trash can"]), meta)
+    assert r["found"] == [] and not meta.with_name("b_left_color.jpg").exists(), "沒記下東西：照片也刪"
+    n = len(dl.reviewed)
+    meta = depth_set("c_left")
+    await objs.discover(described(["black wheeled cart"], ok=False), meta)
+    await objs.discover(described([]), depth_set("d_left"))
+    await objs.discover(described(["black wheeled cart"]), None)
+    assert len(dl.reviewed) == n and not meta.exists(), "描述失敗、沒列東西、沒深度：不審，深度檔照樣刪"
+    print("  ✅ 巡檢發現：通過審核才記、附近已知的不重審、最多 3 個、深度檔審完刪掉（記下的留彩色照片）")
+
+    # 13. 給模型的清單：可信的、固定的在前；同一地點同一種只留最新的
+    for i in range(5):
+        st.remember_object(name="white chair", x=21.0 + i, y=3.0, goal=(21.0 + i, 2.5, 90), place="back_corner",
+                           t=time.time() - 3600 * (i + 1))
+    old_box = st.remember_object(name="cardboard box", x=5, y=5, goal=(5, 4.5, 90), place="room_205",
+                                 t=time.time() - 40 * 3600)
+    lst = objs.known_list()
+    names = [e["name"] for e in lst]
+    assert names.count("white chair") == 1 and lst[0]["mobility"] == "fixed" and lst[-1]["id"] == old_box, names
+    print("  ✅ known_objects：固定的在前、不信的在後、同地點同種只留一筆")
+    sk.close()
     shutil.rmtree(OUT, ignore_errors=True)
     print("全部通過")
 

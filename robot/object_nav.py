@@ -169,6 +169,37 @@ class CandidateChecker(Agent):
         ...
 
 
+class BoxCheck(BaseModel):
+    number: int
+    ok: bool = Field(description="True only if the box really shows the labelled thing: right kind AND right "
+                                 "colour, and the box is on that thing (not a neighbour, a sign about it, a "
+                                 "reflection, or something behind glass).")
+    seen_as: str = Field(description="Short English description of what the box really shows.")
+    stays_put: bool = Field(description="True if that kind of thing normally stays in the same spot for weeks "
+                                        "(wall-mounted fire extinguisher, vending machine, wall screen, big shelf, "
+                                        "sign); False if people often move it (chair, bag, box, bottle, cart, "
+                                        "trash can, plant pot).")
+
+
+class BatchVerdict(BaseModel):
+    boxes: list[BoxCheck] = Field(description="One entry for every numbered box.")
+
+
+class BatchChecker(Agent):
+    """You check boxes that an object detector drew on a robot camera photo, one box per thing. The detector
+    finds things well but is often wrong about colour and sometimes boxes a neighbouring thing, so check every
+    box yourself. Rejecting a box is a normal, correct answer."""
+
+    @strategy(PredictStrategy())
+    async def check(self, image: Image, labels: list[dict]) -> BatchVerdict:
+        """`image` has two parts. TOP: the photo with numbered yellow boxes. BOTTOM: an enlarged crop of each
+        numbered box (up to 4), cut before the boxes were drawn; judge colour and details from the crops. The
+        yellow boxes and numbers are not part of the scene.
+        `labels` gives, for each box number, the thing it is supposed to be. For every box decide whether it
+        really shows that thing."""
+        ...
+
+
 def _side(box, width: int) -> str:
     """框中心在照片的左右位置，例如 'right edge (x = 97% of width)'。"""
     f = (box[0] + box[2]) / 2 / width
@@ -288,6 +319,28 @@ class DetectorLocator:
         rec["verified"] = v.index is not None
         return None if v.index is None else v.index - 1
 
+    async def review_many(self, image_path: Path, items: list[dict], timeout: float) -> list[dict]:
+        """巡檢發現物件：一張照片裡每個東西一個框（items：{"box", "label"}，最多 MAX_CROPS 個），一次審完。
+        回傳每個框的 {"ok", "seen_as", "stays_put"}；沒有模型、模型掛掉或逾時就全部 ok=False（不記沒審過的）。
+        模型漏回或多回的編號：漏的當 ok=False，多的不理。"""
+        items = items[:MAX_CROPS]
+        out = [{"ok": False, "seen_as": "", "stays_put": None, "note": "not reviewed"} for _ in items]
+        if self.llm is None or not items:
+            return out
+        try:
+            img, _ = _review_image(Path(image_path), items)
+            v = await model_call(BatchChecker(llm=self.llm).check(
+                Image.from_file(str(img)), [{"number": i, "label": c["label"]} for i, c in enumerate(items, 1)]),
+                timeout)
+        except Exception as e:
+            for o in out:
+                o["note"] = f"review failed ({e!r})"
+            return out
+        for b in v.boxes:
+            if 1 <= b.number <= len(items):
+                out[b.number - 1] = {"ok": b.ok, "seen_as": b.seen_as, "stays_put": b.stays_put, "note": ""}
+        return out
+
     async def candidates(self, cap: dict, target: str, backend, cfg: dict, log=print, q=None) -> dict:
         """偵測 + 規則/深度篩選，不問 VLM、不碰 self.last（三顆相機同時跑）。
         回傳 {"query", "kept", "rejected"}；kept 每個帶 fix（存檔前用 _public 拿掉）。q：parse_query 的結果，None 就在這裡解析。"""
@@ -370,14 +423,15 @@ def _public(rec: dict) -> dict:
 
 
 def load_capture(meta_path: str | Path) -> dict:
-    """讀回 capture_rgbd 存的一組（*_rgbd.json），格式跟 capture_rgbd 的回傳值一樣，用來離線重跑。"""
+    """讀回 capture_rgbd 存的一組（*_rgbd.json），格式跟 capture_rgbd 的回傳值一樣，用來離線重跑、巡檢發現物件。
+    camera（相機 profile）也要帶回來：沒有它 locate_in_map 會用預設相機的安裝位置，左右相機的座標就錯了。"""
     import array
     m = Path(meta_path)
     meta = json.loads(m.read_text())
     arr = array.array(meta["typecode"])
     arr.frombytes((m.parent / meta["depth"]).read_bytes())
     return {"color_path": m.parent / meta["color"], "color_info": meta["color_info"],
-            "depth_info": meta["depth_info"], "robot": meta["robot"],
+            "depth_info": meta["depth_info"], "robot": meta["robot"], "camera": meta.get("camera"),
             "depth": {"data": arr, "width": meta["width"], "height": meta["height"], "scale": meta["scale"]}}
 
 

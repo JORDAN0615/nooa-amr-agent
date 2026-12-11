@@ -57,6 +57,7 @@ class Patrol(RobotSkill):
         pending: list[asyncio.Future] = []
         checks: list[asyncio.Future] = []                 # 物件記憶：每張照片順便確認附近已知的東西（只用偵測器）
         objs = self.ctx.skills.get("objects")
+        discovering = 0                                   # 幾張照片在背景找新東西（不等它們，巡檢照常結束）
         failed: list[str] = []
         notes: list[str] = []
         done: list[str] = []
@@ -83,9 +84,17 @@ class Patrol(RobotSkill):
                     await asyncio.sleep(settle)                      # 到站／轉完停穩再拍
                     for cam in cams:                                 # 一顆一顆拍（同時拍會卡住 rosbridge）
                         cap = await mem.capture("patrol", run_id=run_id, place=stop, camera=cam)
-                        pending.append(asyncio.ensure_future(mem.describe_and_store(cap, sem)))
+                        meta = None if objs is None or cap["error"] else await objs.capture_depth(cam)
+                        described = asyncio.ensure_future(mem.describe_and_store(cap, sem))
+                        pending.append(described)
                         if objs is not None:
                             checks.append(asyncio.ensure_future(objs.recheck(cap)))
+                            if meta is not None:
+                                # 發現新東西要等描述（VLM 列的東西）＋審核，很慢：放背景，不拖巡檢
+                                d = asyncio.ensure_future(objs.discover(asyncio.shield(described), meta))
+                                BACKGROUND.add(d)
+                                d.add_done_callback(BACKGROUND.discard)
+                                discovering += 1
                 done.append(stop)
                 abort = self._abort_reason()
                 if abort:
@@ -105,6 +114,9 @@ class Patrol(RobotSkill):
             line = _object_line(await asyncio.gather(*checks, return_exceptions=True))
             if line:
                 notes.append(line)
+            if discovering:
+                notes.append(f"looking for new things in {discovering} photos in the background "
+                             "(verified ones are added to known objects)")
         except (asyncio.CancelledError, Exception) as e:
             # 操作員說停（包括在等描述的時候）或程式出錯：這一趟一定要收尾，不能一直是 running（2026-12-07）
             why = "stopped by the operator" if isinstance(e, asyncio.CancelledError) else f"failed: {e!r}"

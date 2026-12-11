@@ -7,6 +7,9 @@
   - 開過去之前一定先問操作員（offer_known_object → ask_operator → 操作員同意 → go_to_known_object）。
   - 到了沒看到：直接回報、停，標 missing；不自己去別的地方找。
   - 巡檢每拍一張，就用偵測器看附近已知的東西還在不在（只比方向，不用深度）。
+  - 巡檢發現新東西（2026-12-11）：每張照片另外拍一組有深度的；VLM 描述照片時順便列最多 3 個英文東西名稱，
+    DINO 框 + 深度算座標，一張照片的框一次審完（BatchChecker），通過的記下來（source = patrol）。
+    在背景做，不拖巡檢；附近已經有同一種東西的不重審（巡檢確認已經更新它了）。
 """
 from __future__ import annotations
 
@@ -20,7 +23,8 @@ from pydantic import Field
 
 from robot.backend import RobotError
 from robot.memory import ObjRec, object_kind, object_trust
-from robot.object_nav import NotFound, go_to_object
+from robot import object_nav
+from robot.object_nav import NotFound, ParsedQuery, go_to_object, load_capture
 from robot.paths import project_path
 from robot.skills.base import RobotSkill, Turn, tool
 
@@ -30,7 +34,7 @@ OBJECT_ID = Field(description="offer_known_object / go_to_known_object: the id f
 DEFAULTS = {
     "movable_hours": 24,          # 會搬動的東西超過幾小時沒再看到就不信（Jordan：一天）
     "offer_valid_min": 10,        # 問過操作員之後幾分鐘內可以出發
-    "list_max": 20,               # 給模型看的已知物件最多幾筆（最近看到的在前）
+    "list_max": 30,               # 給模型看的已知物件最多幾筆（可信的、固定的在前；同一地點同一種只留最新的）
     "near_place_m": 3.0,          # 物件「在哪個地點附近」：停車點離有名字地點多近才算
     "recheck": {
         "enabled": True,
@@ -41,6 +45,14 @@ DEFAULTS = {
         "miss_limit": 2,          # 連續幾次該看到卻沒看到才標 missing
         "threshold": 0.25,
         "timeout_s": 10,
+    },
+    "discover": {
+        "enabled": True,
+        "max_objects": 3,         # 每張照片最多審幾個東西（VLM 列的前幾個）
+        "skip_known_m": 1.0,      # 候選離已知的同一種東西這麼近：當成同一個，不重審
+        "review_timeout_s": 120,  # 一次審一張照片的框（實測 4 個框中位數 36 s，三張同時審）
+        "concurrency": 1,         # 同時最多幾張在審（不要搶操作員的規劃模型）
+        "keep_depth": False,      # 審完刪掉深度檔（一張約 9 MB，每小時巡檢一天會累積好幾 GB）
     },
 }
 
@@ -90,14 +102,16 @@ class Objects(RobotSkill):
     def __init__(self, ctx):
         super().__init__(ctx)
         self._offers: dict[int, float] = {}       # object id → 問操作員的時間（offer_known_object）
+        self._disc_sem: asyncio.Semaphore | None = None
 
     # ── 設定、資料庫 ─────────────────────────────────────────────
     @property
     def cfg(self) -> dict:
         c = dict(DEFAULTS)
         user = self.be.cfg.get("object_memory") or {}
-        c.update({k: v for k, v in user.items() if k != "recheck"})
-        c["recheck"] = {**DEFAULTS["recheck"], **(user.get("recheck") or {})}
+        c.update({k: v for k, v in user.items() if k not in ("recheck", "discover")})
+        for k in ("recheck", "discover"):
+            c[k] = {**DEFAULTS[k], **(user.get(k) or {})}
         return c
 
     @property
@@ -139,10 +153,18 @@ class Objects(RobotSkill):
         return d
 
     def known_list(self) -> list[dict]:
-        """給模型看的已知物件（Observation.known_objects）。資料庫打不開就空的，不擋整句話。"""
+        """給模型看的已知物件（Observation.known_objects）：可信的在前（固定的最前），同一地點同一種東西只留最新的
+        一筆（巡檢會記下很多椅子），最多 list_max 筆。資料庫打不開就空的，不擋整句話。"""
         try:
             now = time.time()
-            return [self._entry(o, now) for o in self.store.objects(include_missing=True)[: self.cfg["list_max"]]]
+            seen, rows = set(), []
+            for o in self.store.objects(include_missing=True):           # 最近看到的在前
+                key = (object_kind(o.name), o.place or f"{o.goal_x:.0f},{o.goal_y:.0f}")
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(self._entry(o, now))
+            rows.sort(key=lambda e: (not e["trusted"], e["mobility"] != "fixed"))   # sort 是穩定的：同組照時間
+            return rows[: self.cfg["list_max"]]
         except Exception as e:
             self.ctx.log(f"[objects] 讀不到物件記憶：{e!r}")
             return []
@@ -300,3 +322,92 @@ class Objects(RobotSkill):
                 self.ctx.log(f"[objects] 巡檢在 {rel:+.0f}° 沒看到 #{o.id} {o.name}"
                              f"（框的方向 {[round(b) for b in bearings]}）" + ("，標 missing" if st == "missing" else ""))
         return out
+
+    # ── 巡檢發現新東西 ───────────────────────────────────────────
+    def _discover_on(self) -> bool:
+        return (self.cfg["discover"]["enabled"] and not self.ctx.dry_run
+                and hasattr(self.ctx.locator, "candidates") and hasattr(self.ctx.locator, "review_many"))
+
+    async def capture_depth(self, camera: str | None) -> Path | None:
+        """巡檢每張照片同時拍一組有深度的（算座標用），存在 object_images。回傳 *_rgbd.json；失敗或沒開就 None，
+        不影響巡檢本身。"""
+        if not self._discover_on():
+            return None
+        cfg = {**object_nav.DEFAULTS, **self.be.cfg.get("object_nav", {})}
+        try:
+            cap = await object_nav._capture(self.be, cfg, self.ctx.log, camera)
+        except Exception as e:
+            self.ctx.log(f"[objects] 巡檢拍深度失敗（{camera or 'default'} 相機），這張不找新東西：{e}")
+            return None
+        color = Path(cap["color_path"])
+        meta = color.with_name(color.name.replace("_color.jpg", "_rgbd.json"))
+        return meta if meta.exists() else None
+
+    async def discover(self, described, meta: Path | None) -> dict:
+        """described：這張巡檢照片的描述（Memory.describe_and_store 的 future，Obs.objects 是 VLM 列的東西）。
+        meta：capture_depth 拍的那組。每個東西：DINO 框 + 深度 → 最好的一個框；一張照片的框一次審完；通過的記下來。
+        回傳 {"found": [(id, name)…], "rejected": [(name, seen_as)…], "skipped": [name…]}；出錯只記 log。"""
+        out = {"found": [], "rejected": [], "skipped": []}
+        dc = self.cfg["discover"]
+        keep_color = False
+        try:
+            obs = await described
+            names = [n.strip() for n in (getattr(obs, "objects", None) or []) if n and n.strip()][: dc["max_objects"]]
+            if meta is None or not obs.ok or not names:
+                return out
+            if self._disc_sem is None:
+                self._disc_sem = asyncio.Semaphore(int(dc["concurrency"]))
+            async with self._disc_sem:
+                cfg = {**object_nav.DEFAULTS, **self.be.cfg.get("object_nav", {})}
+                cap = await asyncio.to_thread(load_capture, meta)
+                loc = self.ctx.locator
+                known = self.store.objects(include_missing=True)
+                tops = []
+                for name in names:
+                    try:
+                        rec = await loc.candidates(cap, name, self.be, cfg, self.ctx.log,
+                                                   q=ParsedQuery(noun=name, on_floor=False))
+                    except Exception as e:
+                        self.ctx.log(f"[objects] 巡檢找「{name}」失敗：{e}")
+                        continue
+                    if not rec["kept"]:
+                        continue
+                    c = max(rec["kept"], key=lambda k: k["score"])
+                    pos = c["fix"].object_map
+                    if any(object_kind(o.name) == object_kind(name) and math.dist(pos, (o.x, o.y)) <= dc["skip_known_m"]
+                           for o in known):
+                        out["skipped"].append(name)
+                        continue
+                    tops.append({**c, "label": name})
+                if not tops:
+                    return out
+                verdicts = await loc.review_many(cap["color_path"], tops, dc["review_timeout_s"])
+                for c, v in zip(tops, verdicts):
+                    if not v["ok"]:
+                        out["rejected"].append((c["label"], v.get("seen_as") or v.get("note", "")))
+                        continue
+                    fix = c["fix"]
+                    fix.target, fix.score, fix.verified, fix.stays_put = c["label"], c["score"], True, v["stays_put"]
+                    fix.reason = f"patrol: detector {c['label']} {c['score']}; reviewed: {v['seen_as']}"
+                    oid = self._remember(fix, "patrol")
+                    if oid:
+                        out["found"].append((oid, c["label"]))
+                        keep_color = True
+                for oid, name in out["found"]:
+                    self.ctx.log(f"[objects] 巡檢發現並記下 #{oid} {name}")
+                for name, why in out["rejected"]:
+                    self.ctx.log(f"[objects] 巡檢看到的「{name}」沒通過審核：{why}")
+            return out
+        except Exception as e:
+            self.ctx.log(f"[objects] 巡檢發現物件出錯：{e!r}")
+            return out
+        finally:
+            if meta is not None and not dc["keep_depth"]:
+                self._cleanup(meta, keep_color)
+
+    @staticmethod
+    def _cleanup(meta: Path, keep_color: bool) -> None:
+        """刪掉巡檢拍的深度組（深度檔很大）；有記下東西就留彩色照片當證據。"""
+        stem = meta.name[: -len("_rgbd.json")]
+        for suffix in ("_depth.bin", "_rgbd.json") + (() if keep_color else ("_color.jpg", "_color_review.jpg")):
+            (meta.parent / f"{stem}{suffix}").unlink(missing_ok=True)
