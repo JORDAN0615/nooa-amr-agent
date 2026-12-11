@@ -2,9 +2,9 @@
 
 Read CONTRIBUTING.md before changing anything. The short version:
 
-- Work only in your own working directory. Never edit, commit, stash or discard files
-  you did not change; if you find someone else's uncommitted changes, leave them and
-  tell Jordan.
+- Only one agent works in this directory at a time. Never commit, stash or discard
+  changes you did not make; if you find someone else's uncommitted changes, leave them
+  and tell Jordan. Commit your own work before you finish.
 - Commit only your own changes, with tests for what you changed. Before you push, run
   `uv run --with-requirements foundation/tools.txt python -B -m foundation.check`
   and rebase onto the latest `main`.

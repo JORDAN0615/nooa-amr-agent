@@ -6,27 +6,21 @@ them from overwriting each other. Jordan decided them on 2026-12-11.
 
 ## Two rules for everyone
 
-1. **Each engineer has its own working directory.** Never edit, commit or stash
-   files in another engineer's directory, and never commit changes you did not make.
-   If you find uncommitted changes that are not yours, leave them and tell Jordan.
+1. **One agent at a time in `/Users/jordan/Desktop/nooa-lab`, each on its own branch.**
+   Jordan does not run Claude Code and Antigravity at the same time, so they share this
+   directory. Before you finish, commit your work or leave the directory as you found it.
+   Never commit, stash or discard changes you did not make; if you find uncommitted
+   changes that are not yours, leave them and tell Jordan. (If two agents ever do run at
+   the same time, the second one needs its own `git worktree`, because one directory can
+   only have one branch checked out.)
 2. **The robot only runs committed code.** Sync MIC-732 from a checkout with no
    uncommitted changes to tracked files, and write the commit you synced to
    `~/nooa-lab/DEPLOYED_COMMIT` on MIC-732, so anyone can tell what the robot runs.
 
 | Engineer | Working directory | Branches |
 | --- | --- | --- |
-| Jordan and the Claude Code session "AMR 新應用規劃" | `/Users/jordan/Desktop/nooa-lab` (on `main`) | `main` |
-| Antigravity | `/Users/jordan/Desktop/nooa-antigravity` (a worktree) | `antigravity/<topic>` |
-| Another Claude Code session | `/Users/jordan/Desktop/nooa-claude-<name>` (a worktree) | `claude/<topic>` |
+| Jordan, Claude Code, Antigravity (one at a time) | `/Users/jordan/Desktop/nooa-lab` | `main`, or `claude/<topic>` / `antigravity/<topic>` for a pull request |
 | Agent harness | its own per-ticket workspace on MIC-743 | `agent-harness/<id>` |
-
-Create a worktree once, from the main checkout:
-
-```sh
-cd /Users/jordan/Desktop/nooa-lab
-git worktree add ../nooa-antigravity -b antigravity/work jordan0615/main
-cd ../nooa-antigravity && uv sync
-```
 
 ## Two lanes
 
@@ -40,8 +34,7 @@ For Jordan's quick iterations (many a day). Nobody waits for CI.
 2. Commit only your own changes, then put them on top of the latest `main`:
    `git fetch jordan0615 && git rebase jordan0615/main`
    Resolve any conflict, then rerun the check if the rebase touched your files.
-3. Push. From the main checkout: `git push jordan0615 main`. From a worktree branch:
-   `git push jordan0615 HEAD:main`. Git refuses the push if `main` moved meanwhile;
+3. Push: `git push jordan0615 main`. Git refuses the push if `main` moved meanwhile;
    go back to step 2.
 4. CI checks `main` after the push (ruff and mypy) and runs every test each night.
    If it turns red, the next commit fixes it.
