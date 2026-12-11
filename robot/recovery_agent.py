@@ -228,16 +228,16 @@ class RecoveryFSM:
         tol_vgl_m = float(self.acfg.get("fsm_repeat_tol_m", 0.55))
         tol_vgl_deg = float(self.acfg.get("fsm_repeat_tol_deg", 12.0))
         tol_slam_m = float(self.acfg.get("fsm_slam_converge_m", 0.25))
-        tol_vs_slam = float(self.acfg.get("fsm_vgl_vs_slam_m", 0.50))
+        tol_vs_slam = float(self.acfg.get("fsm_vgl_vs_slam_m", 0.65))
+        tol_latest_vs_slam = float(self.acfg.get("fsm_latest_vgl_vs_slam_m", 0.30))
         latest = got[-1]
         latest_vs_slam = math.hypot(latest.pose.x - latest.cuvslam_xy[0], latest.pose.y - latest.cuvslam_xy[1])
-        latest_ok = (max_vgl_deg <= 8.0) or (latest_vs_slam <= 0.30)
         ok = (
             max_vgl_m <= tol_vgl_m
             and max_vgl_deg <= tol_vgl_deg
             and max_slam_m <= tol_slam_m
             and max_vs_slam <= tol_vs_slam
-            and latest_ok
+            and (latest_vs_slam <= tol_latest_vs_slam or max_vs_slam <= 0.50)
         )
         if not ok:
             return None
@@ -519,9 +519,12 @@ class RecoveryFSM:
                 True, "resolved_no_op",
                 f"cuVGL and cuVSLAM confirm current pose {before}; nothing changed",
             )
-        base_m = float(self.cfg.get("plausible_base_m", 1.0))
-        base_deg = float(self.cfg.get("plausible_base_deg", 20.0))
-        small_move = (before is None) or (vgl_pose.dist(before) <= base_m and vgl_pose.dyaw(before) <= base_deg)
+        # 3c. 主線：cuVGL + cuVSLAM + 輪速合理性（plausible）四個主閘門全過、非大距離跳躍（<= 1.2 m、<= 45°）且未超 3 m 上限
+        #     → 直接放行套用（解決玻璃走廊 22° 角度飄移被 20° 門檻誤退回 2D wall_match 砍死）；
+        #     大距離跳幅（> 1.2 m）或 core / plausible 未過時，仍進 3d 由 wall_match 把關＋產疊圖。
+        primary_max_m = float(self.acfg.get("primary_max_dist_m", 1.2))
+        primary_max_deg = float(self.acfg.get("primary_max_yaw_deg", 45.0))
+        small_move = (before is None) or (vgl_pose.dist(before) <= primary_max_m and vgl_pose.dyaw(before) <= primary_max_deg)
         if core_ok and plausible_ok and small_move and not self.conflict:
             detail = (
                 f"primary cuVGL+cuVSLAM+wheel consensus passed "

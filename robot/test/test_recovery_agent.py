@@ -493,6 +493,80 @@ async def main():
             assert any(g.name == "confirm_current_consensus" and g.passed for g in r.gates), r.gates
             print("  ✅ 18. 11:39 實車情境：玻璃走道閉環修正使舊錨點差 24°，但 cuVGL+cuVSLAM 2/2 確認現位 → 放行不誤鎖")
 
+            # 19. 2026-12-11 12:00 實車情境：settling 觸發重定位，cuVGL #1 抖 0.52m，
+            #     但 cuVSLAM 2/2 收斂 5mm、最新 cuVGL #2 離 cuVSLAM 僅 0.21m、plausible 通過 → 收斂放行
+            await reset(fake, be)
+            fake.health = {"reason": "settling", "tilt": 0.4, "localized": "True"}
+            await asyncio.sleep(0.5)
+            gb = GridBroadcaster(fake, wrong_pts)
+            await gb.start()
+            orig_trigger = svc.trigger_vgl
+            t19_seq = iter([
+                VglResult(
+                    pose=Pose(x=TRUE_X + 0.36, y=TRUE_Y + 0.58, yaw_deg=TRUE_YAW + 2.0),
+                    cuvslam_xy=(TRUE_X + 0.21, TRUE_Y + 0.09),
+                    seconds=5.8,
+                ),
+                VglResult(
+                    pose=Pose(x=TRUE_X + 0.28, y=TRUE_Y + 0.28, yaw_deg=TRUE_YAW + 0.0),
+                    cuvslam_xy=(TRUE_X + 0.21, TRUE_Y + 0.085),
+                    seconds=18.0,
+                ),
+            ])
+
+            async def fake_t19_vgl(*args, **kwargs):
+                return next(t19_seq)
+
+            svc.trigger_vgl = fake_t19_vgl
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="reason=settling for 8.2 s (> 8.0 s)")
+            finally:
+                svc.trigger_vgl = orig_trigger
+                await gb.stop()
+            assert r.accepted and r.outcome == "recovered_verified", r
+            assert any(g.name == "cuvslam_converged" and g.passed for g in r.gates), r.gates
+            print("  ✅ 19. 12:00 實車情境：cuVGL #1 抖 0.52m 但 cuVSLAM 收斂 5mm + 最新 cuVGL 吻合 → 自動套用不誤鎖")
+
+            # 20. 2026-12-11 13:05 實車情境：玻璃走道真飄 0.72m/22°，cuVGL+cuVSLAM+plausible 四閘門全過
+            #     → 直接走主線套用並驗證，不被 before 角度差 22° (>20°) 退回玻璃牆 wall_match 誤殺
+            await reset(fake, be)
+            fake.set_reported(TRUE_X - 0.66, TRUE_Y + 0.30, math.radians(TRUE_YAW + 22.0))
+            await asyncio.sleep(0.5)
+            gb = GridBroadcaster(fake, wrong_pts)
+            await gb.start()
+            orig_trigger = svc.trigger_vgl
+            orig_dead = be.dead_reckoned_pose
+            be.dead_reckoned_pose = lambda: {
+                "pose": {"x": TRUE_X + 0.55, "y": TRUE_Y - 0.12, "yaw_deg": TRUE_YAW - 10.0},
+                "wheel_dist_m": 2.1, "anchor_age_s": 5.0,
+            }
+            t20_seq = iter([
+                VglResult(
+                    pose=Pose(x=TRUE_X + 0.06, y=TRUE_Y - 0.01, yaw_deg=TRUE_YAW),
+                    cuvslam_xy=(TRUE_X + 0.09, TRUE_Y),
+                    seconds=4.6,
+                ),
+                VglResult(
+                    pose=Pose(x=TRUE_X, y=TRUE_Y, yaw_deg=TRUE_YAW),
+                    cuvslam_xy=(TRUE_X + 0.09, TRUE_Y - 0.005),
+                    seconds=2.9,
+                ),
+            ])
+
+            async def fake_t20_vgl(*args, **kwargs):
+                return next(t20_seq)
+
+            svc.trigger_vgl = fake_t20_vgl
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="map->odom moved 1.24 m / 32° in 5 s")
+            finally:
+                svc.trigger_vgl = orig_trigger
+                be.dead_reckoned_pose = orig_dead
+                await gb.stop()
+            assert r.accepted and r.outcome == "recovered_verified", r
+            assert any(g.name == "primary_consensus" and g.passed for g in r.gates), r.gates
+            print("  ✅ 20. 13:05 實車情境：真飄 0.72m/22° 但四主閘門全過 → 走主線自動拉回，不被 20° 門檻誤殺")
+
         print("全部通過")
     finally:
         task.cancel()
