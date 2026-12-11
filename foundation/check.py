@@ -13,8 +13,10 @@ that agents repeat: see /pstack:correct.
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,8 +51,11 @@ def run(label, command, timeout=600, report=True):
 
 
 def lint():
-    return run("ruff", [sys.executable, "-m", "ruff", "check", "--no-cache",
-                        "--config", str(HERE / "ruff.toml"), *SOURCES])[0]
+    # `uv run --with-requirements` installs ruff in an overlay env that `python -m ruff` cannot see,
+    # but uv puts that env on PATH; prefer the interpreter's own bin directory, then PATH.
+    ruff = shutil.which("ruff", path=os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "")]))
+    command = [ruff] if ruff else [sys.executable, "-m", "ruff"]
+    return run("ruff", [*command, "check", "--no-cache", "--config", str(HERE / "ruff.toml"), *SOURCES])[0]
 
 
 def type_errors():
