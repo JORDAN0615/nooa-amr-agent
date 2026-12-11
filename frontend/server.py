@@ -108,6 +108,12 @@ class App:
         self._drain_task: asyncio.Task | None = None
         self.frames: dict[str, dict] = {}            # 相機 id → 最新一張（JPEG bytes、時間）
         self.sent_at: dict[str, float] = {}
+        self._mjpeg_frames: dict[str, tuple[int, bytes, float, int, int]] = {}  # cam → (seq, jpg, t, src_w, src_h)
+        self._mjpeg_events: dict[str, asyncio.Event] = {}
+        self._cam_fps_times: dict[str, list[float]] = {}
+        self._stream_clients = 0                     # 連著 /stream/{cam} 的瀏覽器影像連線數
+        self._stopping = False
+        self._ws_no_video: set[web.WebSocketResponse] = set()  # 改走 HTTP MJPEG 的 /ws 連線（不推 base64 frame）
         self.cam_watched_at = float("-inf")          # 最後一次有瀏覽器開著網頁（monotonic）；沒人看就不收相機
         self.history: list[dict] = []                # 新開的瀏覽器補看最近的事件
         self.yolo_last: dict | None = None
@@ -151,13 +157,14 @@ class App:
         self.frames[cam_id] = {"data": msg.get("data"), "t": time.time()}
 
     async def camera_loop(self) -> None:
-        """每顆相機最多 camera_fps 張／秒：縮圖、轉成 JPEG 送給瀏覽器。"""
+        """每顆相機最多 camera_fps 張／秒：縮圖後推送給 /stream/{cam}（原生 MJPEG）；
+        只有沒走 MJPEG 的舊 /ws 連線才轉 base64 推到 WebSocket，避免把文字／輸入主執行緒塞爆。"""
         from PIL import Image as PILImage
         period = 1.0 / max(1, self.cfg.get("camera_fps", 6))
         maxw, q = self.cfg.get("camera_max_width", 960), self.cfg.get("camera_jpeg_quality", 70)
         while True:
             await asyncio.sleep(period / 2)
-            if not self.hub.clients:
+            if not self.hub.clients and self._stream_clients <= 0:
                 continue
             for cam_id, f in list(self.frames.items()):
                 if f.get("sent") or not f.get("data"):
@@ -169,9 +176,77 @@ class App:
                 except Exception as e:
                     self.on_log(f"[ui] 相機 {cam_id} 影像轉換失敗：{e!r}")
                     continue
-                self.push({"type": "frame", "cam": cam_id, "t": f["t"], "w": out[1], "h": out[2],
+                prev = self._mjpeg_frames.get(cam_id)
+                seq = (prev[0] + 1) if prev else 1
+                self._mjpeg_frames[cam_id] = (seq, out[0], f["t"], out[3], out[4])
+                now_m = time.monotonic()
+                ts_list = self._cam_fps_times.setdefault(cam_id, [])
+                ts_list.append(now_m)
+                self._cam_fps_times[cam_id] = [t for t in ts_list if now_m - t < 2.0]
+                ev = self._mjpeg_events.pop(cam_id, None)
+                if ev is not None:
+                    ev.set()
+                ws_video_clients = [ws for ws in self.hub.clients if ws not in self._ws_no_video]
+                if ws_video_clients:
+                    msg = {"type": "frame", "cam": cam_id, "t": f["t"], "w": out[1], "h": out[2],
                            "src_w": out[3], "src_h": out[4],
-                           "jpeg": base64.b64encode(out[0]).decode()}, keep=False)
+                           "jpeg": base64.b64encode(out[0]).decode()}
+                    if not self._ws_no_video:
+                        self.push(msg, keep=False)
+                    else:
+                        for ws in ws_video_clients:
+                            asyncio.ensure_future(self.hub.send(ws, msg))
+
+    def _cam_meta(self) -> dict[str, dict]:
+        now_m = time.monotonic()
+        meta: dict[str, dict] = {}
+        for cam_id, (_seq, _jpg, ts, sw, sh) in list(self._mjpeg_frames.items()):
+            times = [t for t in self._cam_fps_times.get(cam_id, []) if now_m - t < 2.0]
+            self._cam_fps_times[cam_id] = times
+            meta[cam_id] = {"t": round(ts, 2), "src_w": sw, "src_h": sh, "fps": round(len(times) / 2.0, 1)}
+        return meta
+
+    async def handle_stream(self, request: web.Request) -> web.StreamResponse:
+        """原生 HTTP MJPEG 串流（/stream/{cam}）：瀏覽器背景解碼，不經 WebSocket base64 JSON。"""
+        cam_id = request.match_info["cam"]
+        enabled = {c["id"] for c in self.cfg["cameras"] if c.get("enabled")}
+        if cam_id not in enabled:
+            raise web.HTTPNotFound()
+        resp = web.StreamResponse(headers={
+            "Content-Type": "multipart/x-mixed-replace; boundary=frame",
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        })
+        await resp.prepare(request)
+        self._stream_clients += 1
+        self.cam_watched_at = time.monotonic()
+        last_seq = 0
+        try:
+            while not self._stopping:
+                cur = self._mjpeg_frames.get(cam_id)
+                if cur is not None and cur[0] != last_seq:
+                    seq, jpg = cur[0], cur[1]
+                    last_seq = seq
+                    header = (
+                        b"--frame\r\nContent-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(jpg)}\r\n\r\n".encode()
+                    )
+                    await resp.write(header + jpg + b"\r\n")
+                    continue
+                ev = self._mjpeg_events.get(cam_id)
+                if ev is None:
+                    ev = asyncio.Event()
+                    self._mjpeg_events[cam_id] = ev
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    if request.transport is None or request.transport.is_closing():
+                        break
+        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, Exception):
+            pass
+        finally:
+            self._stream_clients = max(0, self._stream_clients - 1)
+        return resp
 
     def on_yolo(self, msg: dict) -> None:
         try:
@@ -301,7 +376,8 @@ class App:
             except Exception as e:
                 st = {"error": repr(e)}
             self.push({"type": "robot", "t": time.time(), "busy": self.busy(), "online": self.online,
-                       "dry_run": self.args.dry_run, "estop": self.estopped, **st}, keep=False)
+                       "dry_run": self.args.dry_run, "estop": self.estopped,
+                       "cam_meta": self._cam_meta(), **st}, keep=False)
 
     def robot_tick(self) -> None:
         """連上了就等沒有指令在跑時換上；連線斷了、又沒在跑指令，就先換成離線模式。"""
@@ -544,7 +620,7 @@ class App:
                 cbs = {}                                       # rosbridge 模式：相機 id → callback；空的 = 沒在收
                 while ros.alive:
                     # 沒有瀏覽器開著網頁超過 idle_s 秒就不收相機：車上 ui_video_node 跟著取消 ZED 的壓縮影像（2026-12-08）
-                    if self.hub.clients:
+                    if self.hub.clients or self._stream_clients > 0:
                         self.cam_watched_at = time.monotonic()
                     want = time.monotonic() - self.cam_watched_at < idle_s
                     if use_http:
@@ -592,6 +668,10 @@ class App:
             await asyncio.sleep(3.0)
 
     async def stop(self, _app=None) -> None:
+        self._stopping = True
+        for ev in list(self._mjpeg_events.values()):
+            ev.set()
+        self._mjpeg_events.clear()
         self._cancel_drain()
         if self.turn and not self.turn.done():
             self.agent.request_stop()
@@ -715,6 +795,8 @@ class App:
             return web.Response(status=403, text="only the NOOA console page itself may connect")
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
         await ws.prepare(request)
+        if request.query.get("video") == "mjpeg":
+            self._ws_no_video.add(ws)
         self.hub.clients.add(ws)
         info = self._client_info(ws)
         try:
@@ -722,6 +804,7 @@ class App:
                 "cameras": [{k: c.get(k) for k in ("id", "name", "enabled", "yolo")} for c in self.cfg["cameras"]],
                 "yolo_tools": self.cfg["yolo_tools"], "dino_tools": self.cfg["dino_tools"],
                 "overlay_hold_s": self.cfg["overlay_hold_s"], "dry_run": self.args.dry_run,
+                "video_transport": "mjpeg",
                 "online": self.online if self.agent is not None else None},
                 "client": dict(info),
                 "queue": self.queue_state(),
@@ -738,6 +821,7 @@ class App:
                     continue
                 await self._on_ws_message(ws, d)
         finally:
+            self._ws_no_video.discard(ws)
             self._yolo_watchers.discard(ws)
             self._clients_info.pop(ws, None)
             self.hub.clients.discard(ws)
@@ -945,6 +1029,7 @@ def build_app(a: App) -> web.Application:
     app = web.Application(middlewares=[local_only, no_cache])
     app.router.add_get("/", index)
     app.router.add_get("/ws", a.handle_ws)
+    app.router.add_get("/stream/{cam}", a.handle_stream)
     app.router.add_static("/static", STATIC)
     app.router.add_get("/runs/{path:.+}", runs_file)              # look／DINO／巡檢的照片
     return app

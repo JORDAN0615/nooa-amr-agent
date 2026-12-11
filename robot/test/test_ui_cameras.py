@@ -159,11 +159,96 @@ async def test_rosbridge_fallback(fake):
         await asyncio.gather(loop, shower, return_exceptions=True)
 
 
+async def test_browser_mjpeg_endpoint(fake):
+    """瀏覽器改走 /stream/{cam} 原生 MJPEG，/ws?video=mjpeg 不再收到 base64 frame，避免打字 lag。"""
+    import aiohttp
+
+    from frontend.server import App, build_app
+
+    buf = io.BytesIO()
+    PImage.new("RGB", (960, 600), (40, 120, 80)).save(buf, "JPEG")
+    jpg = buf.getvalue()
+
+    async def handle_health(_req):
+        return web.json_response({"ok": True})
+
+    async def handle_stream(req):
+        resp = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame"})
+        await resp.prepare(req)
+        try:
+            header = (
+                b"--frame\r\nContent-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(jpg)}\r\n\r\n".encode()
+            )
+            while True:
+                await resp.write(header + jpg + b"\r\n")
+                await asyncio.sleep(0.15)
+        except (asyncio.CancelledError, ConnectionResetError, Exception):
+            pass
+        return resp
+
+    up_app = web.Application()
+    up_app.router.add_get("/health", handle_health)
+    up_app.router.add_get("/stream/{cam}", handle_stream)
+    up_runner = web.AppRunner(up_app)
+    await up_runner.setup()
+    up_site = web.TCPSite(up_runner, "127.0.0.1", 0)
+    await up_site.start()
+    up_port = up_site._server.sockets[0].getsockname()[1]
+
+    a = App(SimpleNamespace(dry_run=True, url=URL))
+    a.on_log = lambda *parts: None
+    a.cfg["camera_idle_s"] = 1.5
+    a.cfg["video_http_port"] = up_port
+    ui_runner = web.AppRunner(build_app(a))
+    await ui_runner.setup()
+    ui_site = web.TCPSite(ui_runner, "127.0.0.1", 0)
+    await ui_site.start()
+    ui_port = ui_site._server.sockets[0].getsockname()[1]
+    base = f"http://127.0.0.1:{ui_port}"
+
+    loop = asyncio.ensure_future(a.cam_link_loop())
+    shower = asyncio.ensure_future(a.camera_loop())
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"{base}/stream/nope") as r404:
+                assert r404.status == 404, r404.status
+            async with http.ws_connect(f"{base}/ws?video=mjpeg") as ws:
+                hello = await ws.receive_json(timeout=5)
+                assert hello["type"] == "hello" and hello["config"]["video_transport"] == "mjpeg", hello
+                # 經 /stream/front 讀取原生 MJPEG 畫面
+                async with http.get(f"{base}/stream/front") as r:
+                    assert r.status == 200 and "multipart/x-mixed-replace" in r.headers["Content-Type"], r.headers
+                    chunk = await asyncio.wait_for(r.content.read(8192), timeout=5)
+                    assert b"--frame\r\n" in chunk and b"\xff\xd8" in chunk, chunk[:120]
+                # 同時在 /ws?video=mjpeg 上不應收到任何 base64 frame
+                ws_frames = []
+                deadline = asyncio.get_event_loop().time() + 0.6
+                while asyncio.get_event_loop().time() < deadline:
+                    try:
+                        m = await ws.receive_json(timeout=0.15)
+                        if m.get("type") == "frame":
+                            ws_frames.append(m)
+                    except asyncio.TimeoutError:
+                        break
+                assert not ws_frames, f"/ws?video=mjpeg 不該收到 base64 frame：{len(ws_frames)}"
+                assert a._cam_meta().get("front", {}).get("src_w") == 960, a._cam_meta()
+        print("  ✅ /stream/{cam} 原生 MJPEG 正常吐 JPEG，且 /ws?video=mjpeg 零 base64 影像流量")
+    finally:
+        await a.stop()
+        loop.cancel()
+        shower.cancel()
+        await asyncio.gather(loop, shower, return_exceptions=True)
+        await ui_runner.cleanup()
+        await up_runner.cleanup()
+
+
 async def main():
     fake, server, task = await serve(PORT)
     try:
         await test_http_mjpeg(fake)
         await test_rosbridge_fallback(fake)
+        await test_browser_mjpeg_endpoint(fake)
     finally:
         task.cancel()
         server.close()

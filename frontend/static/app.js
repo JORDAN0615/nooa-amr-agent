@@ -38,7 +38,7 @@ function sendIdentify() {
   send({ type: "identify", client_id: S.clientId, name: S.userName });
 }
 function connect() {
-  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?video=mjpeg`);
   S.ws = ws;
   ws.onopen = () => {
     S.online = null; setStat("#conn", "已連線", "ok");
@@ -58,7 +58,7 @@ function handle(m) {
     case "queue": return onQueue(m);
     case "stop_confirm": return onStopConfirm(m);
     case "frame": return onFrame(m);
-    case "yolo": S.yolo = m; return;
+    case "yolo": S.yolo = m; scheduleDraw(); return;
     case "dino": return onDino(m);
     case "agent": return onAgent(m);
     case "user": return addUser(m.text, m.source, m.sender);
@@ -76,7 +76,9 @@ function onHello(m) {
   S.cfg = m.config;
   $("#dry").classList.toggle("hidden", !S.cfg.dry_run);
   if (S.cfg.online != null) setOnline(S.cfg.online);
-  const cams = S.cfg.cameras; S.cams = {};
+  const cams = S.cfg.cameras;
+  for (const old of Object.values(S.cams)) stopCamStream(old);
+  S.cams = {};
   const main = $("#cam-front");
   $(".cam-name", main).textContent = cams[0].name;
   S.cams[cams[0].id] = mkCam(main, cams[0]);
@@ -93,6 +95,9 @@ function onHello(m) {
     row.appendChild(box);
     S.cams[c.id] = mkCam(box, c);
   }
+  if (S.cfg.video_transport === "mjpeg") {
+    for (const cam of Object.values(S.cams)) startCamStream(cam);
+  }
   $("#messages").querySelectorAll(".msg").forEach(n => n.remove());
   $("#chat-empty").classList.remove("hidden");
   $("#timeline").innerHTML = `<div class="empty slim">agent 每一步選的工具、理由和結果會出現在這裡</div>`;
@@ -102,6 +107,7 @@ function onHello(m) {
   if (!S.active.size) { S.dinoHoldUntil = 0; S.yoloHoldUntil = 0; }
   if (m.client) onIdentified({ client: m.client });
   if (m.queue) onQueue(m.queue);
+  scheduleDraw();
 }
 function onIdentified(m) {
   if (!m.client) return;
@@ -178,14 +184,57 @@ function renderQueue() {
     bar.appendChild(list);
   }
 }
+const _camRO = typeof ResizeObserver !== "undefined" ? new ResizeObserver(entries => {
+  for (const ent of entries) {
+    const c = ent.target._cam;
+    if (!c) continue;
+    c.w = Math.round(ent.contentRect.width);
+    c.h = Math.round(ent.contentRect.height);
+  }
+  scheduleDraw();
+}) : null;
+
 function mkCam(root, c) {
-  return { root, conf: c, live: $("img.live", root), frozen: $("img.frozen", root), canvas: $("canvas.overlay", root),
-           pip: $(".pip", root), nosig: $(".nosignal", root), src_w: 1920, src_h: 1200, times: [] };
+  const cv = $("canvas.overlay", root);
+  const cam = {
+    root, conf: c, live: $("img.live", root), frozen: $("img.frozen", root), canvas: cv,
+    badges: $(".badges", root), pip: $(".pip", root), nosig: $(".nosignal", root),
+    src_w: 1920, src_h: 1200, times: [], w: cv ? cv.clientWidth : 0, h: cv ? cv.clientHeight : 0,
+    dirty: true, lastFrozen: null, lastPip: null, hasVideo: false, retryTimer: null,
+  };
+  if (cv && _camRO) { cv._cam = cam; _camRO.observe(cv); }
+  return cam;
+}
+function stopCamStream(cam) {
+  if (!cam) return;
+  if (cam.retryTimer) { clearTimeout(cam.retryTimer); cam.retryTimer = null; }
+  if (cam.canvas && _camRO) _camRO.unobserve(cam.canvas);
+  if (cam.live) { cam.live.onload = null; cam.live.onerror = null; cam.live.removeAttribute("src"); }
+}
+function startCamStream(cam) {
+  if (!cam || !cam.conf.enabled || !cam.live) return;
+  const open = () => {
+    if (S.cams[cam.conf.id] !== cam) return;
+    cam.live.src = `/stream/${encodeURIComponent(cam.conf.id)}?t=${Date.now()}`;
+  };
+  cam.live.onload = () => {
+    if (!cam.hasVideo) {
+      cam.hasVideo = true;
+      cam.nosig.classList.add("hidden");
+      scheduleDraw();
+    }
+  };
+  cam.live.onerror = () => {
+    if (S.cams[cam.conf.id] !== cam) return;
+    if (cam.retryTimer) clearTimeout(cam.retryTimer);
+    cam.retryTimer = setTimeout(open, 2000);
+  };
+  open();
 }
 function onFrame(m) {
   const c = S.cams[m.cam]; if (!c) return;
   c.live.src = "data:image/jpeg;base64," + m.jpeg; c.src_w = m.src_w; c.src_h = m.src_h;
-  c.nosig.classList.add("hidden");
+  if (!c.hasVideo) { c.hasVideo = true; c.nosig.classList.add("hidden"); scheduleDraw(); }
   const now = performance.now(); c.times.push(now); c.times = c.times.filter(t => now - t < 2000);
   const f = document.getElementById("fps-" + m.cam);
   if (f) f.textContent = `${(c.times.length / 2).toFixed(1)} FPS · ${Math.max(0, Date.now() / 1000 - m.t).toFixed(1)} s · ${m.src_w}×${m.src_h}`;
@@ -195,6 +244,7 @@ function onDino(m) {
   S.dino = { ...m, tool, shownAt: Date.now() / 1000 };
   S.dinoHoldUntil = Date.now() / 1000 + 600;             // tool_end 時改成真正的結束時間
   addDinoThumb(m);
+  scheduleDraw();
 }
 
 // ── 對話 ─────────────────────────────────────────────────────────
@@ -264,6 +314,7 @@ function onAgent(m) {
     c.appendChild(row); const a = argsLine(m.args); if (a) c.appendChild(a);
     if (m.reason) c.appendChild(el("div", "reason", m.reason));
     tl.appendChild(s); S.steps.set(m.step, s);
+    scheduleDraw();
   } else if (m.kind === "tool_end") {
     S.active.delete(m.step);
     const now = Date.now() / 1000, hold = S.cfg.overlay_hold_s;
@@ -280,6 +331,7 @@ function onAgent(m) {
       c.appendChild(th);
     }
     if (s.pendingDino) { c.appendChild(s.pendingDino); s.pendingDino = null; }
+    scheduleDraw();
   } else if (m.kind === "rejected") {
     clearThinking();
     const [s, c] = stepShell("rej err", icon("ban"));
@@ -295,6 +347,7 @@ function onAgent(m) {
     const end = Date.now() / 1000 + S.cfg.overlay_hold_s;
     S.dinoHoldUntil = Math.min(S.dinoHoldUntil, end); S.yoloHoldUntil = Math.min(S.yoloHoldUntil, end);
     for (const s of S.steps.values()) if (s.classList.contains("running")) { s.classList.remove("running"); s.classList.add("err"); $(".secs .spin", s)?.remove(); }
+    scheduleDraw();
   }
   scroll(tl);
 }
@@ -342,6 +395,16 @@ function onRobot(m) {
   else {
     if (m.x != null) setStat("#pose", `${m.x}, ${m.y} · ${m.yaw_deg}°${m.place ? " · " + m.place : ""}`);
     if (m.localization != null) setStat("#loc", "定位 " + m.localization, m.localization_ok ? "ok" : "bad");
+  }
+  if (m.cam_meta) {
+    for (const [id, info] of Object.entries(m.cam_meta)) {
+      const c = S.cams[id];
+      if (!c) continue;
+      if (info.src_w) c.src_w = info.src_w;
+      if (info.src_h) c.src_h = info.src_h;
+      const f = document.getElementById("fps-" + id);
+      if (f && info.t) f.textContent = `${Number(info.fps || 0).toFixed(1)} FPS · ${Math.max(0, Date.now() / 1000 - info.t).toFixed(1)} s · ${c.src_w}×${c.src_h}`;
+    }
   }
   if (m.busy !== S.busy) setBusy(!!m.busy);
 }
@@ -403,50 +466,78 @@ function drawYolo(g, r, sw, sh, d, lw) {
     drawBox(g, r, d.width || sw, d.height || sh, [b.x1, b.y1, b.x2, b.y2], person ? COLORS.yolo : COLORS.other, label, person ? lw * 1.2 : lw * .7);
   }
 }
-function frame() {
+let _drawRaf = 0, _drawTimer = 0;
+function scheduleDraw() {
+  if (_drawRaf) return;
+  _drawRaf = requestAnimationFrame(() => { _drawRaf = 0; drawOverlays(); });
+}
+function drawOverlays() {
+  if (_drawTimer) { clearTimeout(_drawTimer); _drawTimer = 0; }
   const now = Date.now() / 1000;
   const yoloOn = $("#yolo-always").checked || [...S.active.values()].some(t => S.cfg && S.cfg.yolo_tools.includes(t)) || now < S.yoloHoldUntil;
   const dinoOn = S.dino && now < S.dinoHoldUntil;
   const first = Object.values(S.cams)[0];
   const dinoCam = (S.dino && S.cams[S.dino.camera]) || first;   // DINO 在哪一顆找的，就畫在那一格（2026-12-08 三顆相機）
+  let nextWake = Infinity;
+  if (now < S.yoloHoldUntil) nextWake = Math.min(nextWake, S.yoloHoldUntil - now);
+  if (dinoOn) nextWake = Math.min(nextWake, S.dinoHoldUntil - now);
   for (const id in S.cams) {
     const c = S.cams[id], cv = c.canvas; if (!cv) continue;
-    const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
-    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
-    const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+    const dpr = window.devicePixelRatio || 1;
+    const W = c.w || cv.clientWidth, H = c.h || cv.clientHeight;
+    if (W && H) { c.w = W; c.h = H; }
     const want = []; let frozen = false, pip = false;
-    if (c === dinoCam && dinoOn) { const longRun = S.dino.tool === "go_to_object" && now - S.dino.shownAt > 5; frozen = !longRun; pip = longRun && !!c.pip; }
-    if (c.frozen) {
-      c.frozen.classList.toggle("hidden", !frozen); c.live.classList.toggle("hidden", frozen);
-      if (frozen && c.frozen.getAttribute("src") !== S.dino.image) c.frozen.setAttribute("src", S.dino.image);
+    if (c === dinoCam && dinoOn) {
+      const age = now - S.dino.shownAt;
+      const longRun = S.dino.tool === "go_to_object" && age > 5;
+      if (S.dino.tool === "go_to_object" && age <= 5) nextWake = Math.min(nextWake, 5.05 - age);
+      frozen = !longRun; pip = longRun && !!c.pip;
     }
-    if (c.pip) {
+    if (c.frozen && c.lastFrozen !== frozen) {
+      c.lastFrozen = frozen;
+      c.frozen.classList.toggle("hidden", !frozen); c.live.classList.toggle("hidden", frozen);
+    }
+    if (c.frozen && frozen && c.frozen.getAttribute("src") !== S.dino.image) c.frozen.setAttribute("src", S.dino.image);
+    if (c.pip && c.lastPip !== pip) {
+      c.lastPip = pip;
       c.pip.classList.toggle("hidden", !pip);
-      if (pip) {
-        const pi = $("img", c.pip), pc = $("canvas", c.pip);
-        if (pi.getAttribute("src") !== S.dino.image) pi.setAttribute("src", S.dino.image);
-        const pw = pc.clientWidth, ph = pc.clientHeight;
-        if (pc.width !== Math.round(pw * dpr)) { pc.width = Math.round(pw * dpr); pc.height = Math.round(ph * dpr); }
-        const pg = pc.getContext("2d"); pg.setTransform(dpr, 0, 0, dpr, 0, 0); pg.clearRect(0, 0, pw, ph);
-        const sw = S.dino.width || 1920, sh = S.dino.height || 1200; drawDino(pg, fitRect(pw, ph, sw, sh), S.dino, sw, sh, 1.2);
+    }
+    if (c.pip && pip) {
+      const pi = $("img", c.pip), pc = $("canvas", c.pip);
+      if (pi.getAttribute("src") !== S.dino.image) pi.setAttribute("src", S.dino.image);
+      const pw = pc.clientWidth, ph = pc.clientHeight;
+      if (pc.width !== Math.round(pw * dpr) || pc.height !== Math.round(ph * dpr)) { pc.width = Math.round(pw * dpr); pc.height = Math.round(ph * dpr); }
+      const pg = pc.getContext("2d"); pg.setTransform(dpr, 0, 0, dpr, 0, 0); pg.clearRect(0, 0, pw, ph);
+      const sw = S.dino.width || 1920, sh = S.dino.height || 1200; drawDino(pg, fitRect(pw, ph, sw, sh), S.dino, sw, sh, 1.2);
+    }
+    const yoloFresh = !frozen && c.conf.yolo && yoloOn && S.yolo && now - S.yolo.t < 1.5;
+    if (yoloFresh) nextWake = Math.min(nextWake, 1.55 - (now - S.yolo.t));
+    const needDraw = frozen || yoloFresh;
+    if (needDraw || c.dirty) {
+      if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+      const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+      if (frozen) {
+        const sw = S.dino.width || 1920, sh = S.dino.height || 1200;
+        drawDino(g, fitRect(W, H, sw, sh), S.dino, sw, sh, 2.2);
+      } else if (yoloFresh) {
+        drawYolo(g, fitRect(W, H, c.src_w, c.src_h), c.src_w, c.src_h, S.yolo, 2);
       }
+      c.dirty = needDraw;
     }
     if (frozen) {
-      const sw = S.dino.width || 1920, sh = S.dino.height || 1200;
-      drawDino(g, fitRect(W, H, sw, sh), S.dino, sw, sh, 2.2);
       const nm = S.dino.source === "vlm_person" ? "VLM 選人" : "DINO";
       want.push(["dino", S.dino.error ? nm + "・沒找到" : nm + "・" + S.dino.target]);
     } else {
-      if (c.conf.enabled && !c.nosig.classList.contains("hidden") === false) want.push(["live", "LIVE"]);
-      if (c.conf.yolo && yoloOn && S.yolo && now - S.yolo.t < 1.5) {
-        drawYolo(g, fitRect(W, H, c.src_w, c.src_h), c.src_w, c.src_h, S.yolo, 2); want.push(["yolo", "YOLO"]);
-      }
+      if (c.conf.enabled && c.hasVideo) want.push(["live", "LIVE"]);
+      if (yoloFresh) want.push(["yolo", "YOLO"]);
       if (pip) want.push(["dino", S.dino.source === "vlm_person" ? "VLM 選人" : "DINO"]);
     }
-    const badges = $(".badges", c.root), key = want.map(w => w.join(":")).join("|");
-    if (badges.dataset.key !== key) { badges.dataset.key = key; badges.innerHTML = ""; for (const [k, t] of want) badges.appendChild(el("span", "badge " + k, t)); }
+    const badges = c.badges, key = want.map(w => w.join(":")).join("|");
+    if (badges && badges.dataset.key !== key) { badges.dataset.key = key; badges.innerHTML = ""; for (const [k, t] of want) badges.appendChild(el("span", "badge " + k, t)); }
   }
-  requestAnimationFrame(frame);
+  if (Number.isFinite(nextWake)) {
+    _drawTimer = setTimeout(scheduleDraw, Math.max(80, Math.ceil(nextWake * 1000)));
+  }
 }
 function zoom(src) {
   const z = el("div", "zoom"); const i = el("img"); i.src = src; i.alt = "放大的照片"; z.appendChild(i);
@@ -472,7 +563,7 @@ if (userNameInput) {
   userNameInput.addEventListener("change", commitName);
   userNameInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); userNameInput.blur(); } });
 }
-$("#yolo-always").addEventListener("change", () => send({ type: "yolo_always", enabled: $("#yolo-always").checked }));
+$("#yolo-always").addEventListener("change", () => { send({ type: "yolo_always", enabled: $("#yolo-always").checked }); scheduleDraw(); });
 // E-STOP：任何時候都能按（不管 agent 有沒有在跑）；Esc 也可以
 $("#estop").addEventListener("click", () => send({ type: "estop" }));
 $("#estop-release").addEventListener("click", () => { if (confirm("確定車子周圍安全、要解除緊急停止？")) send({ type: "estop_release" }); });
@@ -493,4 +584,4 @@ let saved = null; try { saved = localStorage.getItem("nooa-theme"); } catch (e) 
 setTheme(["graphite", "ivory"].includes(saved) ? saved : "graphite");
 
 connect();
-requestAnimationFrame(frame);
+scheduleDraw();
