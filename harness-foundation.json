@@ -1,9 +1,20 @@
 {
   "profile": "nooa-agent",
-  "check": {"command": ["{python}", "-B", "-m", "foundation.check"], "timeout_seconds": 300},
+  "check": {
+    "command": [
+      "{python}",
+      "-B",
+      "-m",
+      "foundation.check"
+    ],
+    "timeout_seconds": 300
+  },
   "protected_paths": [
     "foundation/",
     ".github/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
     ".gitignore",
     ".env",
     ".python-version",

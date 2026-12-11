@@ -3,6 +3,13 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "0 18 * * *"  # 02:00 Asia/Taipei, every offline test on main
+  workflow_dispatch:
+concurrency:
+  # A newer push to the same branch makes the older run pointless.
+  group: foundation-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -10,5 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
       - run: uv sync --frozen
-      - run: uv run --frozen --with-requirements foundation/tools.txt python -B -m foundation.check --full
+      # push to main: ruff and mypy (the pusher ran the tests); pull requests and nightly: everything.
+      - run: uv run --frozen --with-requirements foundation/tools.txt python -B -m foundation.check ${{ github.event_name == 'push' && '--quick' || '--full' }}

@@ -1,11 +1,12 @@
 """NOOA foundation check: the rules every change must pass before review.
 
-    python -m foundation.check          # fast: lint, type ratchet, quick tests
-    python -m foundation.check --full   # also every offline test (CI)
+    python -m foundation.check          # lint, type ratchet, quick tests
+    python -m foundation.check --quick  # lint and type ratchet only (CI on push to main)
+    python -m foundation.check --full   # also every offline test (CI on PRs, nightly)
     python -m foundation.check --update-baseline   # after fixing type errors
 
-The agent harness runs the fast check on every candidate before acceptance;
-GitHub CI runs --full on every pull request. Only Jordan changes these rules
+The agent harness runs the default check on every candidate before acceptance.
+See CONTRIBUTING.md for who runs what. Only Jordan changes these rules
 (harness-foundation.json protects foundation/). New rules come from mistakes
 that agents repeat: see /pstack:correct.
 """
@@ -90,6 +91,7 @@ def tests(names):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--full", action="store_true", help="run every offline test")
+    parser.add_argument("--quick", action="store_true", help="lint and type ratchet only, no tests")
     parser.add_argument("--update-baseline", action="store_true", help="record current type errors (Jordan only)")
     args = parser.parse_args(argv)
     if args.update_baseline:
@@ -97,7 +99,9 @@ def main(argv=None):
         BASELINE.write_text(json.dumps(dict(sorted(counts.items())), indent=2) + "\n")
         print(f"baseline: {sum(counts.values())} errors in {len(counts)} files")
         return 0
-    results = [lint(), types(), tests(FULL_TESTS if args.full else FAST_TESTS)]
+    results = [lint(), types()]
+    if not args.quick:
+        results.append(tests(FULL_TESTS if args.full else FAST_TESTS))
     return 0 if all(results) else 1
 
 
