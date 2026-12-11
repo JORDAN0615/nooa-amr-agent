@@ -226,14 +226,18 @@ class RecoveryFSM:
             for v in got
         )
         tol_vgl_m = float(self.acfg.get("fsm_repeat_tol_m", 0.55))
-        tol_vgl_deg = float(self.acfg.get("fsm_repeat_tol_deg", 8.0))
+        tol_vgl_deg = float(self.acfg.get("fsm_repeat_tol_deg", 12.0))
         tol_slam_m = float(self.acfg.get("fsm_slam_converge_m", 0.25))
         tol_vs_slam = float(self.acfg.get("fsm_vgl_vs_slam_m", 0.50))
+        latest = got[-1]
+        latest_vs_slam = math.hypot(latest.pose.x - latest.cuvslam_xy[0], latest.pose.y - latest.cuvslam_xy[1])
+        latest_ok = (max_vgl_deg <= 8.0) or (latest_vs_slam <= 0.30)
         ok = (
             max_vgl_m <= tol_vgl_m
             and max_vgl_deg <= tol_vgl_deg
             and max_slam_m <= tol_slam_m
             and max_vs_slam <= tol_vs_slam
+            and latest_ok
         )
         if not ok:
             return None
@@ -490,6 +494,31 @@ class RecoveryFSM:
         agree_m = float(self.acfg.get("judge_agree_m", 0.50))
         agree_deg = float(self.acfg.get("judge_agree_deg", 10.0))
         poses_agree = bool(before and vgl_pose.dist(before) <= agree_m and vgl_pose.dyaw(before) <= agree_deg)
+        slam_xys = [v.cuvslam_xy for v in vgls if v.pose and v.cuvslam_xy is not None]
+        slam_agrees_before = (
+            before is not None
+            and bool(slam_xys)
+            and max(math.hypot(sx - before.x, sy - before.y) for sx, sy in slam_xys) <= agree_m
+        )
+        # 3b-confirm. 閉環修正誤報保護：guard=ok 且 cuVGL + cuVSLAM 雙獨立來源都收斂並吻合目前位姿
+        #             （即使 5 秒前閉環修正前的舊 dead_reckoned 錨點角度差了 23-24° 導致 plausible 未過），
+        #             直接確認現位、清掉短暫 drift 警報，不再拖去玻璃走廊跑 2D wall_match 誤鎖。
+        if guard_ok and core_ok and poses_agree and slam_agrees_before and before is not None and not self.conflict:
+            detail = (
+                f"guard=ok with cuVGL+cuVSLAM 2/2 consensus agreeing with current pose {before} "
+                f"(vgl diff {vgl_pose.dist(before):.2f}m/{vgl_pose.dyaw(before):.1f}°)"
+            )
+            self.gates.append(Gate(name="confirm_current_consensus", passed=True, detail=detail))
+            self._note(event="confirm_current_consensus", pose=str(before), vgl=str(vgl_pose), plausible_ok=plausible_ok)
+            self.be.reset_drift_history()
+            self.applied = before
+            if pre_chk is not None:
+                self._add_overlay(pre_chk.overlay_path)
+            self._step("geometric_judge", "cuVGL+cuVSLAM confirm current pose", f"PASS (confirmed): {before}")
+            return self._finish(
+                True, "resolved_no_op",
+                f"cuVGL and cuVSLAM confirm current pose {before}; nothing changed",
+            )
         base_m = float(self.cfg.get("plausible_base_m", 1.0))
         base_deg = float(self.cfg.get("plausible_base_deg", 20.0))
         small_move = (before is None) or (vgl_pose.dist(before) <= base_m and vgl_pose.dyaw(before) <= base_deg)

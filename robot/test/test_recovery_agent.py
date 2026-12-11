@@ -413,6 +413,86 @@ async def main():
             assert not any(g.name == "pre_wall_fast_heal" for g in r.gates), r.gates
             print("  ✅ 16. wheel_only=3.2m 但牆面分數低（~35%）→ 嚴格門檻擋下 fast-heal，改走 cuVGL 防假對準")
 
+            # 17. 2026-12-11 11:31 實車情境：閉環修正觸發 drift（guard=ok），cuVGL #1 抖 0.45m/8.6°
+            #     但兩次 cuVSLAM 收斂在 3mm 且最新 cuVGL 與現位只差 2cm/0.2°（即使舊錨點差 23°）→ 確認現位放行
+            await reset(fake, be)
+            gb = GridBroadcaster(fake, wrong_pts)  # 模擬玻璃走道使 pre_check=misaligned
+            await gb.start()
+            orig_trigger = svc.trigger_vgl
+            orig_dead = be.dead_reckoned_pose
+            be.dead_reckoned_pose = lambda: {
+                "pose": {"x": TRUE_X + 0.26, "y": TRUE_Y - 0.18, "yaw_deg": TRUE_YAW - 23.0},
+                "wheel_dist_m": 0.9, "anchor_age_s": 5.0,
+            }
+            t17_seq = iter([
+                VglResult(
+                    pose=Pose(x=TRUE_X + 0.32, y=TRUE_Y + 0.32, yaw_deg=TRUE_YAW + 8.8),
+                    cuvslam_xy=(TRUE_X - 0.02, TRUE_Y - 0.01),
+                    seconds=3.2,
+                ),
+                VglResult(
+                    pose=Pose(x=TRUE_X - 0.01, y=TRUE_Y + 0.01, yaw_deg=TRUE_YAW + 0.2),
+                    cuvslam_xy=(TRUE_X - 0.018, TRUE_Y - 0.008),
+                    seconds=3.1,
+                ),
+            ])
+
+            async def fake_t17_vgl(*args, **kwargs):
+                return next(t17_seq)
+
+            svc.trigger_vgl = fake_t17_vgl
+            n0 = initialposes()
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="map->odom moved 0.26 m / 22° in 5 s")
+            finally:
+                svc.trigger_vgl = orig_trigger
+                be.dead_reckoned_pose = orig_dead
+                await gb.stop()
+            assert r.accepted and r.outcome == "resolved_no_op", r
+            assert initialposes() == n0
+            assert any(g.name == "cuvslam_converged" and g.passed for g in r.gates), r.gates
+            print("  ✅ 17. 11:31 實車情境：cuVGL #1 角度抖 8.6° 但 cuVSLAM 2/2 收斂 3mm 且吻合現位 → 放行不誤鎖")
+
+            # 18. 2026-12-11 11:39 實車情境：玻璃走道閉環修正 17° 觸發 drift（guard=ok），
+            #     cuVGL 2/2 差 3cm/0.9°、cuVSLAM 2/2 吻合現位 2cm，僅舊錨點差 24° 致 plausible 未過 → 確認現位放行
+            await reset(fake, be)
+            gb = GridBroadcaster(fake, wrong_pts)  # 模擬玻璃走道 hit20~30%
+            await gb.start()
+            orig_trigger = svc.trigger_vgl
+            orig_dead = be.dead_reckoned_pose
+            be.dead_reckoned_pose = lambda: {
+                "pose": {"x": TRUE_X + 0.60, "y": TRUE_Y - 0.05, "yaw_deg": TRUE_YAW - 17.5},
+                "wheel_dist_m": 0.9, "anchor_age_s": 5.0,
+            }
+            t18_seq = iter([
+                VglResult(
+                    pose=Pose(x=TRUE_X + 0.08, y=TRUE_Y + 0.27, yaw_deg=TRUE_YAW + 7.5),
+                    cuvslam_xy=(TRUE_X - 0.01, TRUE_Y + 0.02),
+                    seconds=6.9,
+                ),
+                VglResult(
+                    pose=Pose(x=TRUE_X + 0.06, y=TRUE_Y + 0.24, yaw_deg=TRUE_YAW + 6.5),
+                    cuvslam_xy=(TRUE_X - 0.01, TRUE_Y + 0.03),
+                    seconds=3.6,
+                ),
+            ])
+
+            async def fake_t18_vgl(*args, **kwargs):
+                return next(t18_seq)
+
+            svc.trigger_vgl = fake_t18_vgl
+            n0 = initialposes()
+            try:
+                r = await agentic_recover(be, svc, policy, None, log, problem="map->odom moved 0.61 m / 17° in 5 s")
+            finally:
+                svc.trigger_vgl = orig_trigger
+                be.dead_reckoned_pose = orig_dead
+                await gb.stop()
+            assert r.accepted and r.outcome == "resolved_no_op", r
+            assert initialposes() == n0
+            assert any(g.name == "confirm_current_consensus" and g.passed for g in r.gates), r.gates
+            print("  ✅ 18. 11:39 實車情境：玻璃走道閉環修正使舊錨點差 24°，但 cuVGL+cuVSLAM 2/2 確認現位 → 放行不誤鎖")
+
         print("全部通過")
     finally:
         task.cancel()
