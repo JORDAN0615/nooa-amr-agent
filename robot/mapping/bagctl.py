@@ -48,6 +48,16 @@ def read_json(p: Path) -> dict | None:
         return None
 
 
+def recording_identity(cur: dict | None) -> tuple[str, float, str, str] | None:
+    """Stable identity of the recording represented by current.json."""
+    if not isinstance(cur, dict):
+        return None
+    keys = ("name", "started", "out_host", "out_ctr")
+    if not all(k in cur for k in keys):
+        return None
+    return cur["name"], cur["started"], cur["out_host"], cur["out_ctr"]
+
+
 def write_json(p: Path, d: dict) -> None:
     tmp = p.with_suffix(p.suffix + ".tmp")
     tmp.write_text(json.dumps(d, ensure_ascii=False))
@@ -240,9 +250,15 @@ class Ctl:
     # ── 背景：watchdog ──
     def _watch(self) -> None:
         cur = read_json(self.cur_p)
+        identity = recording_identity(cur)
+        if identity is None:
+            return
         out_host = Path(cur["out_host"])
         samples: list = []
         while not self.end_p.exists():
+            current = read_json(self.cur_p)
+            if recording_identity(current) != identity:
+                return
             now = time.time()
             size = dir_size(out_host) if out_host.exists() else 0
             samples = [s for s in samples if now - s[0] <= 6.0] + [[now, size]]
@@ -262,13 +278,18 @@ class Ctl:
             elif now - cur["started"] > cur["max_s"] + 45:
                 why = "time cap passed but the recorder is still running"
             if why:
-                self.stop("watchdog: " + why, quiet=True)
+                self.stop("watchdog: " + why, quiet=True, expected=cur)
                 return
             time.sleep(self.a.watch_period_s)
 
     # ── stop ──
-    def stop(self, reason: str = "requested", quiet: bool = False) -> dict:
+    def stop(self, reason: str = "requested", quiet: bool = False, expected: dict | None = None) -> dict:
         cur = read_json(self.cur_p)
+        if expected is not None and recording_identity(cur) != recording_identity(expected):
+            st = self.status()
+            if quiet:
+                return st
+            out({"ok": True, "status": st})
         if cur is None or self.end_p.exists():
             st = self.status()
             if quiet:

@@ -113,7 +113,8 @@ async def test_bagctl():
     await rec.stop()
     print("  ✅ 已經在錄時不能再開一個")
 
-    # 大小上限：假車 2 MB/s，上限 0.006 GB → 約 3 s 後 watchdog 自己停
+    # 慢機大小上限：假車 1.5 MB/s，上限 0.006 GB → 約 4 s 後 watchdog 自己停
+    car.set_rate(1.5e6)
     r = await car.ctl().call("start", "b6", *TOPICS, "--max-s", "60", "--max-gb", "0.006", "--reserve-gb", "0",
                              "--hb-timeout-s", "60")
     assert r["ok"], r
@@ -124,6 +125,7 @@ async def test_bagctl():
             break
     assert st["state"] == "stopped" and "size cap" in st["stop_reason"] and st["metadata_ok"], st
     print(f"  ✅ 車上 watchdog：到大小上限自己停（{st['stop_reason']}）")
+    car.set_rate(2e6)
 
     # 心跳：Mac 當掉（不再送心跳）→ 3 s 後自己停
     r = await car.ctl().call("start", "b7", *TOPICS, "--max-s", "60", "--max-gb", "1", "--reserve-gb", "0",
