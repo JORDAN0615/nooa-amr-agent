@@ -5,6 +5,7 @@ const $ = (s, root = document) => root.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const icon = (id, cls) => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); if (cls) s.setAttribute("class", cls);
   const u = document.createElementNS("http://www.w3.org/2000/svg", "use"); u.setAttribute("href", "#i-" + id); s.appendChild(u); return s; };
+const colorToken = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
 const TOOL_GROUP = { go_to_place: "navigation", go_to_pose: "navigation", turn: "navigation",
   look_for: "objects", go_to_object: "objects", look: "vision", list_people: "people", find_person: "people", follow_person: "people",
@@ -12,7 +13,13 @@ const TOOL_GROUP = { go_to_place: "navigation", go_to_pose: "navigation", turn: 
   pause_schedule: "schedule", resume_schedule: "schedule", delete_schedule: "schedule",
   where_am_i: "localization", relocalize: "localization" };
 const GROUP_ICON = { navigation: "nav", objects: "box", vision: "eye", people: "users", localization: "loc", memory: "list", patrol: "shield", schedule: "list" };
-const COLORS = { yolo: "#5ed3dc", other: "rgba(214,211,209,.5)", cand: "rgba(224,168,79,.85)", chosen: "#e9c96b" };
+const COLORS = {
+  yolo: colorToken("--accent"),
+  other: colorToken("--text-tertiary"),
+  cand: colorToken("--warning"),
+  chosen: colorToken("--success"),
+  labelText: colorToken("--on-accent"),
+};
 
 function loadClientId() {
   try {
@@ -28,7 +35,7 @@ function loadUserName() {
 const S = {
   ws: null, cfg: null, cams: {}, active: new Map(),
   yolo: null, yoloHoldUntil: 0, dino: null, dinoHoldUntil: 0,
-  steps: new Map(), thinking: null, busy: false, online: null,
+  steps: new Map(), thinking: null, currentStep: "", busy: false, online: null,
   clientId: loadClientId(), userName: loadUserName(),
   queue: { current: null, items: [], paused: false, pause_reason: "", online_users: 1 },
 };
@@ -84,7 +91,7 @@ function onHello(m) {
   for (const c of cams.slice(1)) {
     const box = el("article", "cam");
     box.innerHTML = `<div class="video"><img class="live" alt=""><img class="frozen hidden" alt="DINO 分析的照片"><canvas class="overlay"></canvas>
-      <div class="hud top"><span class="cam-name"></span><span class="badges"></span></div><div class="nosignal"><span></span></div></div>`;
+      <div class="video-label cam-label top-left"><span class="cam-name"></span><span class="badges"></span></div><div class="nosignal"><span></span></div></div>`;
     $(".cam-name", box).textContent = c.name;
     $("img.live", box).alt = c.name + " 即時影像";
     const ns = $(".nosignal", box);
@@ -151,16 +158,18 @@ function renderQueue() {
       btnResume.onclick = () => send({ type: "queue_resume" });
       acts.appendChild(btnResume);
     }
-    const btnClear = el("button", "q-btn", "清空排隊");
-    btnClear.type = "button";
-    btnClear.onclick = () => { if (confirm(`確定要清空排隊中的 ${items.length} 筆任務？`)) send({ type: "queue_clear" }); };
-    acts.appendChild(btnClear);
     p.append(info, acts);
     bar.appendChild(p);
   }
   if (items.length) {
+    const actions = el("div", "queue-actions");
+    actions.appendChild(el("span", "q-label", `排隊中 (${items.length})`));
+    const btnClear = el("button", "q-btn", "清空排隊");
+    btnClear.type = "button";
+    btnClear.onclick = () => { if (confirm(`確定要清空排隊中的 ${items.length} 筆任務？`)) send({ type: "queue_clear" }); };
+    actions.appendChild(btnClear);
+    bar.appendChild(actions);
     const list = el("div", "queue-items");
-    list.appendChild(el("span", "q-label", `排隊中 (${items.length})`));
     items.forEach((it, idx) => {
       const mine = it.client_id && it.client_id === S.clientId;
       const chip = el("span", "queue-item" + (mine ? " mine" : ""));
@@ -168,8 +177,9 @@ function renderQueue() {
       chip.appendChild(el("span", "q-who", it.name || "操作員"));
       chip.appendChild(el("span", "q-txt", it.text));
       if (mine) {
-        const x = el("button", "q-cancel", "✕");
+        const x = el("button", "q-cancel");
         x.type = "button"; x.title = "取消這筆排隊"; x.setAttribute("aria-label", "取消排隊");
+        x.appendChild(icon("x"));
         x.onclick = () => send({ type: "queue_cancel", id: it.id });
         chip.appendChild(x);
       }
@@ -212,7 +222,7 @@ function addUser(text, source, sender) {
 }
 function addSys(text) { const box = chatBox(); box.appendChild(el("div", "msg sys", text)); scroll(box); }
 function onResult(m) {
-  clearThinking(); S.active.clear();
+  clearThinking(); S.active.clear(); S.currentStep = "";
   const box = chatBox(), msg = el("div", "msg agent " + m.status), av = el("span", "avatar"), b = el("div", "bubble");
   av.appendChild(icon("bot"));
   const head = el("div", "head"); head.appendChild(icon({ done: "check", asked: "help", stopped: "ban" }[m.status] || "check"));
@@ -240,6 +250,10 @@ function argsLine(a) {
   k.forEach((x, i) => { if (i) d.appendChild(document.createTextNode("   ")); d.appendChild(el("b", null, x + " = ")); d.appendChild(document.createTextNode(JSON.stringify(a[x]))); });
   return d;
 }
+function stepDetails(label, content) {
+  const d = el("details", "step-details"), s = el("summary", null, label);
+  d.append(s, content); return d;
+}
 function stepShell(cls, nodeContent) {
   const s = el("div", "step " + cls), n = el("span", "node"), c = el("div", "card");
   if (typeof nodeContent === "string") n.textContent = nodeContent; else n.appendChild(nodeContent);
@@ -249,21 +263,26 @@ function onAgent(m) {
   const tl = timeline();
   if (m.kind === "turn_start") {
     const h = el("div", "turn-head"); h.appendChild(icon("chat")); h.appendChild(document.createTextNode(m.request)); tl.appendChild(h);
+    S.currentStep = "正在規劃…";
     setBusy(true);
   } else if (m.kind === "thinking") {
     clearThinking();
     const [s, c] = stepShell("think", String(m.step));
     c.append(el("span", "spin"), document.createTextNode(`第 ${m.step} 步・模型思考中…`));
     tl.appendChild(s); S.thinking = s;
+    S.currentStep = `正在規劃第 ${m.step} 步…`;
+    renderBusyLabel();
   } else if (m.kind === "tool_start") {
     clearThinking(); S.active.set(m.step, m.tool);
     const [s, c] = stepShell("running", String(m.step));
     const row = el("div", "row"); row.appendChild(toolChip(m.tool));
     if (m.moving) row.appendChild(el("span", "moving", "會動車"));
     const secs = el("span", "secs"); secs.append(document.createTextNode(`思考 ${m.decide_s} s`), el("span", "spin")); row.appendChild(secs);
-    c.appendChild(row); const a = argsLine(m.args); if (a) c.appendChild(a);
+    c.appendChild(row); const a = argsLine(m.args); if (a) c.appendChild(stepDetails("參數", a));
     if (m.reason) c.appendChild(el("div", "reason", m.reason));
     tl.appendChild(s); S.steps.set(m.step, s);
+    S.currentStep = `正在執行 ${m.tool}・${m.decide_s} s`;
+    renderBusyLabel();
   } else if (m.kind === "tool_end") {
     S.active.delete(m.step);
     const now = Date.now() / 1000, hold = S.cfg.overlay_hold_s;
@@ -273,7 +292,7 @@ function onAgent(m) {
     s.classList.remove("running"); s.classList.add(m.ok ? "ok" : "err");
     $(".node", s).textContent = ""; $(".node", s).appendChild(icon(m.ok ? "check" : "alert"));
     const c = $(".card", s); $(".secs", c).textContent = `執行 ${m.seconds} s`;
-    c.appendChild(el("div", "result " + (m.ok ? "ok" : "err"), m.result));
+    c.appendChild(stepDetails(m.ok ? "執行結果" : "錯誤結果", el("div", "result " + (m.ok ? "ok" : "err"), m.result)));
     if (m.images && m.images.length) {
       const th = el("div", "thumbs");
       for (const u of m.images) { const i = el("img"); i.src = u; i.alt = "look 拍的照片"; i.onclick = () => zoom(u); th.appendChild(i); }
@@ -284,13 +303,13 @@ function onAgent(m) {
     clearThinking();
     const [s, c] = stepShell("rej err", icon("ban"));
     const row = el("div", "row"); row.append(toolChip(m.tool), el("span", "moving", "程式擋下")); c.appendChild(row);
-    const a = argsLine(m.args); if (a) c.appendChild(a);
+    const a = argsLine(m.args); if (a) c.appendChild(stepDetails("參數", a));
     if (m.reason) c.appendChild(el("div", "reason", m.reason));
     c.appendChild(el("div", "result err", m.why)); tl.appendChild(s);
   } else if (m.kind === "error") {
     clearThinking(); const [s, c] = stepShell("err", icon("alert")); c.textContent = m.message; tl.appendChild(s);
   } else if (m.kind === "turn_end") {
-    clearThinking(); S.active.clear(); setBusy(false);
+    clearThinking(); S.active.clear(); S.currentStep = ""; setBusy(false);
     // 這句話結束了：框最多再留 overlay_hold_s（tool_end 沒來時，例如舊版 agent 按停，不會卡著 10 分鐘）
     const end = Date.now() / 1000 + S.cfg.overlay_hold_s;
     S.dinoHoldUntil = Math.min(S.dinoHoldUntil, end); S.yoloHoldUntil = Math.min(S.yoloHoldUntil, end);
@@ -304,7 +323,7 @@ function renderBusyLabel() {
   l.innerHTML = "";
   if (S.busy) {
     const who = S.queue.current && S.queue.current.name ? ` · ${S.queue.current.name}` : "";
-    l.append(el("span", "spin"), document.createTextNode(`執行中${who}`));
+    l.append(el("span", "spin"), document.createTextNode(`${S.currentStep || "執行中"}${who}`));
   } else if (S.queue.paused && S.queue.items.length) {
     l.appendChild(document.createTextNode(`排隊暫停 (${S.queue.items.length})`));
   }
@@ -326,6 +345,7 @@ function addDinoThumb(m) {
   const running = [...S.steps.values()].reverse().find(s => s.classList.contains("running"));
   if (running) running.pendingDino = th; else timeline().appendChild(th);
 }
+// The "show-log" toggle controls raw log rendering with its "checked" state.
 function onLog(m) { if (!$("#show-log").checked) return; const tl = timeline(); tl.appendChild(el("div", "logline", m.text)); scroll(tl); }
 function onEstop(m) {
   $("#estop-banner").classList.toggle("hidden", !m.on);
@@ -373,19 +393,15 @@ function fitRect(cw, ch, iw, ih) { const s = Math.min(cw / iw, ch / ih), w = iw 
 function drawBox(g, r, sw, sh, b, color, label, lw) {
   const sx = r.w / sw, sy = r.h / sh;
   const x = r.x + b[0] * sx, y = r.y + b[1] * sy, w = (b[2] - b[0]) * sx, h = (b[3] - b[1]) * sy;
-  g.lineWidth = lw; g.strokeStyle = color; g.shadowColor = "rgba(0,0,0,.6)"; g.shadowBlur = 4;
-  const k = Math.min(18, w / 3, h / 3);                     // 角框加粗
-  g.strokeRect(x, y, w, h); g.lineWidth = lw * 1.8; g.beginPath();
-  for (const [px, py, dx, dy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]) {
-    g.moveTo(px + dx * k, py); g.lineTo(px, py); g.lineTo(px, py + dy * k);
-  }
-  g.stroke(); g.shadowBlur = 0;
+  g.lineWidth = lw; g.strokeStyle = color;
+  roundRect(g, x, y, w, h, Math.min(6, Math.max(2, Math.min(w, h) * 0.08)));
+  g.stroke();
   if (label) {
     const fs = Math.max(11, Math.min(14, 6 + lw * 3.2));
-    g.font = `600 ${fs}px "Fira Sans", -apple-system, "PingFang TC", sans-serif`;
+    g.font = `600 ${fs}px ${colorToken("--font-text")}`;
     const tw = g.measureText(label).width + 12, th = fs + 8, ty = y - th - 2 < r.y ? y + 2 : y - th - 2;
-    g.fillStyle = color; roundRect(g, x, ty, tw, th, 5); g.fill();
-    g.fillStyle = "#020617"; g.fillText(label, x + 6, ty + th - 6);
+    g.fillStyle = color; roundRect(g, x, ty, tw, th, 6); g.fill();
+    g.fillStyle = COLORS.labelText; g.fillText(label, x + 6, ty + th - 6);
   }
 }
 function roundRect(g, x, y, w, h, r) { g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
@@ -422,6 +438,7 @@ function frame() {
     }
     if (c.pip) {
       c.pip.classList.toggle("hidden", !pip);
+      c.pip.hidden = !pip;
       if (pip) {
         const pi = $("img", c.pip), pc = $("canvas", c.pip);
         if (pi.getAttribute("src") !== S.dino.image) pi.setAttribute("src", S.dino.image);
@@ -437,7 +454,7 @@ function frame() {
       const nm = S.dino.source === "vlm_person" ? "VLM 選人" : "DINO";
       want.push(["dino", S.dino.error ? nm + "・沒找到" : nm + "・" + S.dino.target]);
     } else {
-      if (c.conf.enabled && !c.nosig.classList.contains("hidden") === false) want.push(["live", "LIVE"]);
+      if (c.conf.enabled && c.nosig.classList.contains("hidden")) want.push(["live", "即時"]);
       if (c.conf.yolo && yoloOn && S.yolo && now - S.yolo.t < 1.5) {
         drawYolo(g, fitRect(W, H, c.src_w, c.src_h), c.src_w, c.src_h, S.yolo, 2); want.push(["yolo", "YOLO"]);
       }
@@ -472,6 +489,7 @@ if (userNameInput) {
   userNameInput.addEventListener("change", commitName);
   userNameInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); userNameInput.blur(); } });
 }
+// The wire field remains "enabled".
 $("#yolo-always").addEventListener("change", () => send({ type: "yolo_always", enabled: $("#yolo-always").checked }));
 // E-STOP：任何時候都能按（不管 agent 有沒有在跑）；Esc 也可以
 $("#estop").addEventListener("click", () => send({ type: "estop" }));
@@ -482,15 +500,5 @@ document.addEventListener("keydown", e => {
 for (const t of ["前面有什麼？不要動", "前面看到幾個人？不要動", "紙箱離你多遠？不要動", "你現在在哪裡？", "走到紙箱前面", "跟著我 1 分鐘"]) {
   const c = el("button", "chip", t); c.type = "button"; c.onclick = () => { $("#prompt").value = t; $("#prompt").focus(); }; $("#chips").appendChild(c);
 }
-// 配色（記在這台瀏覽器；讀不到 localStorage 就用預設）
-function setTheme(t) {
-  document.documentElement.dataset.theme = t;
-  document.querySelectorAll(".theme-switch button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.theme === t)));
-  try { localStorage.setItem("nooa-theme", t); } catch (e) { /* 私密模式等：不記 */ }
-}
-document.querySelectorAll(".theme-switch button").forEach(b => b.addEventListener("click", () => setTheme(b.dataset.theme)));
-let saved = null; try { saved = localStorage.getItem("nooa-theme"); } catch (e) { /* ignore */ }
-setTheme(["graphite", "ivory"].includes(saved) ? saved : "graphite");
-
 connect();
 requestAnimationFrame(frame);
