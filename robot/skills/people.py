@@ -2,7 +2,6 @@
 （car/nooa_follow 的 person_follower + yolo_ros），這裡只送指令、收狀態（Ros2Backend.people / follow_person）。"""
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from typing import Annotated
 
@@ -100,7 +99,6 @@ class People(RobotSkill):
             "empty string if they did not describe anyone (跟著我 / 跟著他)."))] = "") -> str:
         """Check the person detections against the camera photo (drops things mistaken for people) and pick the
         person who matches `description` (or the only real person). Returns their tracker numbers. Does not move."""
-        cfg = self.be.cfg["follow"]
         d = project_path(self.be.cfg.get("agent_image_dir", "runs/agent_images"))
         boxes = await self.be.yolo_boxes()       # 先拿框（小訊息），再拍照：不然框會卡在大張照片後面
         photo = await self.be.snapshot(d / f"{stamp()}_people.jpg")

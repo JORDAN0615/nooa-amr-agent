@@ -151,7 +151,7 @@ async def main():
                 break
         else:
             raise RuntimeError(f"UI server did not connect to the fake robot; see {LOG}")
-        reader = asyncio.create_task(ui.run())
+        _reader = asyncio.create_task(ui.run())
         await asyncio.sleep(2)
 
         # 1. 設排程：兩三分鐘後

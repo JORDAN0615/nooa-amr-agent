@@ -231,7 +231,6 @@ class WallMatcher:
         gy, gx = np.meshgrid(dys, dxs, indexing="ij")
         tx = (x0 + gx.ravel())[:, None]  # (G, 1)
         ty = (y0 + gy.ravel())[:, None]  # (G, 1)
-        n_sub = sub.shape[0]
 
         best_cost = float("inf")
         best_pose = (x0, y0, yaw0_deg)

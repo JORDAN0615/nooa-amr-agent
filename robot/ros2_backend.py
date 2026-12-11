@@ -123,7 +123,7 @@ class RosbridgeClient:
                 for fn in self._callbacks.get(topic, []):
                     try:
                         fn(msg["msg"])
-                    except Exception as e:          # 一個 callback 出錯不能讓整條連線停掉
+                    except Exception:          # 一個 callback 出錯不能讓整條連線停掉
                         import traceback
                         traceback.print_exc()
                         self.callback_errors = getattr(self, "callback_errors", 0) + 1

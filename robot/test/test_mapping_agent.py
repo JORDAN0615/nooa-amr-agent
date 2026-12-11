@@ -7,7 +7,6 @@ import asyncio
 import json
 import math
 import shutil
-import time
 from pathlib import Path
 
 from robot.fake_rosbridge import FakePerceptor, serve

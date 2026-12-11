@@ -8,7 +8,7 @@ import asyncio
 from robot.backend import RobotError
 from robot.fake_rosbridge import serve
 from robot.localization import LocalizationService, RelocalizationPolicy, recover_localization
-from robot.recovery_agent import RecoveryAction, agentic_recover
+from robot.recovery_agent import agentic_recover
 from robot.ros2_backend import Ros2Backend
 
 PORT = 9195

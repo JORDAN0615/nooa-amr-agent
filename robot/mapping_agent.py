@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field
 from robot.backend import RobotError
 from robot.paths import project_path
 from robot.model_call import model_call
-from robot.mapping.bag import BagCtlError, BagRecorder, DryBagCtl, SshBagCtl
+from robot.mapping.bag import BagRecorder, DryBagCtl, SshBagCtl
 from robot.mapping.loop_planner import LoopCandidate, plan_loops, render
 
 DEFAULT_CFG = Path(__file__).with_name("mapping.yaml")
