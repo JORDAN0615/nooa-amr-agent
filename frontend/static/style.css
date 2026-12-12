@@ -65,9 +65,11 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; }
 body {
-  min-height: 100vh;
+  height: 100dvh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: var(--page);
   color: var(--text-primary);
   font: 400 17px/25px var(--font-text);
@@ -106,7 +108,6 @@ svg {
   top: 0;
   z-index: 10;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
@@ -116,12 +117,26 @@ svg {
   border-bottom: 1px solid var(--separator);
   backdrop-filter: saturate(180%) blur(20px);
 }
+.topbar-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
 .brand {
   display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
 }
 .brand-name {
   font: 600 17px/20px var(--font-display);
@@ -154,6 +169,7 @@ svg {
   min-width: 0;
   margin-left: auto;
 }
+.status > * { flex: none; }
 .status-item {
   display: inline-flex;
   align-items: center;
@@ -290,12 +306,14 @@ body.estopped .estop {
   gap: 16px;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   padding: 20px 24px 24px;
 }
 .cameras {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  flex: 1;
   min-height: 0;
 }
 .cam {
@@ -306,17 +324,24 @@ body.estopped .estop {
   border-radius: var(--radius-card);
   box-shadow: var(--shadow-card);
 }
-.cam.main { flex: 1; min-height: 0; }
+.cam.main { flex: none; min-height: 0; align-items: center; }
 .video {
   position: relative;
   flex: none;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 16 / 10;
   overflow: hidden;
   background: var(--media);
   border-radius: var(--radius-card);
 }
-.cam.main .video { flex: 1; min-height: 260px; border-radius: 0; }
+.cam.main .video {
+  flex: none;
+  width: min(100%, 672px);
+  max-height: 420px;
+  margin-inline: auto;
+  border-radius: 0;
+}
 .side-row .video { aspect-ratio: 16 / 9; border-radius: 0; }
+.video img:not([src]), .video img[src=""] { display: none; }
 .video img.live, .video img.frozen {
   position: absolute;
   inset: 0;
@@ -459,6 +484,23 @@ body.estopped .estop {
   grid-template-columns: 1fr 1fr;
   gap: 16px;
 }
+.cam.side-disabled {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 56px;
+  padding: 14px 16px;
+}
+.side-disabled-name {
+  color: var(--text-primary);
+  font: 600 14px/20px var(--font-text);
+}
+.side-disabled-state {
+  color: var(--text-secondary);
+  font: 400 12px/16px var(--font-text);
+  white-space: nowrap;
+}
 .side-row .cam-name { font-size: 12px; }
 
 .switch {
@@ -570,8 +612,8 @@ body.estopped .estop {
   align-items: flex-start;
   gap: 10px;
   max-width: 94%;
-  animation: rise var(--motion-move) var(--ease-move);
 }
+.msg.enter { animation: rise var(--motion-move) var(--ease-move); }
 .msg .avatar {
   width: 28px;
   height: 28px;
@@ -847,8 +889,8 @@ body.estopped .estop {
 .step {
   position: relative;
   padding: 0 0 12px 32px;
-  animation: rise var(--motion-move) var(--ease-move);
 }
+.step.enter { animation: rise var(--motion-move) var(--ease-move); }
 .step::before {
   content: "";
   position: absolute;
@@ -1048,30 +1090,125 @@ body.estopped .estop {
 }
 
 @media (min-width: 768px) and (max-width: 1279px) {
-  body { height: auto; min-height: 100vh; }
-  .layout { min-height: 0; }
-  .conversation { min-height: 520px; }
-  .trace { min-height: 420px; }
+  body { height: 100dvh; min-height: 100dvh; overflow: hidden; }
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: minmax(280px, 42%) minmax(0, 1fr);
+    grid-template-areas:
+      "cameras cameras"
+      "conversation trace";
+    gap: 12px;
+    overflow: hidden;
+  }
+  .cameras {
+    grid-area: cameras;
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    gap: 12px;
+    overflow: hidden;
+  }
+  .cam.main { grid-column: 1; }
+  .cam.main .video {
+    width: min(100%, 352px);
+    max-height: 220px;
+  }
+  .side-row {
+    grid-column: 2;
+    grid-template-columns: 1fr;
+    gap: 12px;
+    overflow: auto;
+  }
+  .side-row .video {
+    width: min(100%, 192px);
+    max-height: 120px;
+    margin-inline: auto;
+  }
+  .conversation { grid-area: conversation; min-height: 0; }
+  .trace { grid-area: trace; min-height: 0; }
   .brand-subtitle { display: none; }
   .legend { display: none; }
-  .side-row .video { aspect-ratio: 16 / 9; }
 }
 
 @media (max-width: 767px) {
-  body { height: auto; min-height: 100vh; }
-  .layout { min-height: 0; }
-  .topbar { align-items: flex-start; padding: 12px 16px; }
-  .status { width: 100%; justify-content: flex-start; }
+  body { height: auto; min-height: 100dvh; overflow-y: auto; }
+  .topbar {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 12px 16px;
+  }
+  .topbar-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    flex-wrap: nowrap;
+  }
+  .brand {
+    flex: 1 1 auto;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: nowrap;
+  }
+  .topbar-actions { gap: 8px; }
+  .status {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-start;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    padding-bottom: 2px;
+  }
   .brand-subtitle { display: none; }
   .status-item .v { max-width: 120px; }
   .banner-stack { padding: 0 16px; }
-  .layout { padding: 16px; }
-  .side-row { grid-template-columns: 1fr; }
+  .layout {
+    padding: 16px;
+    gap: 12px;
+    min-height: 0;
+    overflow: visible;
+  }
+  .cameras { display: contents; }
+  #cam-front { order: 1; width: 100%; }
+  .conversation { order: 2; width: 100%; min-height: 480px; }
+  .trace { order: 3; width: 100%; min-height: 360px; }
+  .side-row {
+    order: 4;
+    width: 100%;
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .cam.main .video {
+    width: min(100%, 416px);
+    max-height: 260px;
+  }
   .panel-head { padding: 14px 16px; font-size: 21px; }
-  .messages, .timeline { padding: 16px; }
-  .chips, .composer, .queue-bar { padding-left: 16px; padding-right: 16px; }
-  .conversation { min-height: 480px; }
-  .trace { min-height: 360px; }
+  .messages, .timeline {
+    padding: 16px;
+    max-width: 100%;
+    overflow-y: auto;
+  }
+  .queue-bar {
+    max-width: 100%;
+    overflow: hidden;
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .queue-items, .row { flex-wrap: wrap; max-width: 100%; }
+  .chips {
+    max-width: 100%;
+    overflow-x: auto;
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .composer {
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+  }
+  .composer input { font-size: 16px; }
   .banner-detail { min-width: 0; }
 }
 

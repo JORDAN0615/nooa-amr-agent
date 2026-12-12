@@ -6,6 +6,10 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const icon = (id, cls) => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); if (cls) s.setAttribute("class", cls);
   const u = document.createElementNS("http://www.w3.org/2000/svg", "use"); u.setAttribute("href", "#i-" + id); s.appendChild(u); return s; };
 const colorToken = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+function markEnter(node, live) {
+  if (live) node.classList.add("enter");
+  return node;
+}
 
 const TOOL_GROUP = { go_to_place: "navigation", go_to_pose: "navigation", turn: "navigation",
   look_for: "objects", go_to_object: "objects", look: "vision", list_people: "people", find_person: "people", follow_person: "people",
@@ -58,7 +62,7 @@ function connect() {
 function send(obj) { if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(obj)); }
 function setStat(sel, text, cls) { const p = $(sel); $(".v", p).textContent = text; p.classList.remove("ok", "bad"); if (cls) p.classList.add(cls); }
 
-function handle(m) {
+function handle(m, live = true) {
   switch (m.type) {
     case "hello": return onHello(m);
     case "identified": return onIdentified(m);
@@ -67,14 +71,14 @@ function handle(m) {
     case "frame": return onFrame(m);
     case "yolo": S.yolo = m; return;
     case "dino": return onDino(m);
-    case "agent": return onAgent(m);
-    case "user": return addUser(m.text, m.source, m.sender);
-    case "result": return onResult(m);
-    case "busy": return addSys(m.text);
-    case "sys": return addSys(m.text);
+    case "agent": return onAgent(m, live);
+    case "user": return addUser(m.text, m.source, m.sender, live);
+    case "result": return onResult(m, live);
+    case "busy": return addSys(m.text, live);
+    case "sys": return addSys(m.text, live);
     case "log": return onLog(m);
     case "robot": return onRobot(m);
-    case "estop": return onEstop(m);
+    case "estop": return onEstop(m, live);
   }
 }
 
@@ -89,6 +93,12 @@ function onHello(m) {
   S.cams[cams[0].id] = mkCam(main, cams[0]);
   const row = $("#side-row"); row.innerHTML = "";
   for (const c of cams.slice(1)) {
+    if (!c.enabled) {
+      const box = el("article", "cam side-disabled");
+      box.append(el("span", "side-disabled-name", c.name), el("span", "side-disabled-state", "未啟用"));
+      row.appendChild(box);
+      continue;
+    }
     const box = el("article", "cam");
     box.innerHTML = `<div class="video"><img class="live" alt=""><img class="frozen hidden" alt="DINO 分析的照片"><canvas class="overlay"></canvas>
       <div class="video-label cam-label top-left"><span class="cam-name"></span><span class="badges"></span></div><div class="nosignal"><span></span></div></div>`;
@@ -104,7 +114,7 @@ function onHello(m) {
   $("#chat-empty").classList.remove("hidden");
   $("#timeline").innerHTML = `<div class="empty slim">agent 每一步選的工具、理由和結果會出現在這裡</div>`;
   S.steps.clear(); S.active.clear();
-  for (const h of m.history || []) handle(h);
+  for (const h of m.history || []) handle(h, false);
   // 重播的是過去的事：沒有還在跑的 tool 就不要再把舊的 DINO／YOLO 畫面蓋上來（2026-12-10 重新整理就又出現 10 分鐘）
   if (!S.active.size) { S.dinoHoldUntil = 0; S.yoloHoldUntil = 0; }
   if (m.client) onIdentified({ client: m.client });
@@ -210,7 +220,7 @@ function onDino(m) {
 // ── 對話 ─────────────────────────────────────────────────────────
 function chatBox() { $("#chat-empty").classList.add("hidden"); return $("#messages"); }
 function scroll(box) { box.scrollTop = box.scrollHeight; }
-function addUser(text, source, sender) {
+function addUser(text, source, sender, live) {
   // source：排程觸發的指令（排程名稱）；sender：操作員暱稱
   const box = chatBox(), m = el("div", "msg user" + (source ? " sched" : "")), av = el("span", "avatar");
   av.appendChild(icon(source ? "list" : "user"));
@@ -218,10 +228,14 @@ function addUser(text, source, sender) {
   if (source) b.appendChild(el("span", "tag", "排程：" + source));
   else if (sender) b.appendChild(el("span", "tag", sender));
   b.appendChild(document.createTextNode(text));
-  m.append(av, b); box.appendChild(m); scroll(box);
+  m.append(av, b); box.appendChild(markEnter(m, live)); scroll(box);
 }
-function addSys(text) { const box = chatBox(); box.appendChild(el("div", "msg sys", text)); scroll(box); }
-function onResult(m) {
+function addSys(text, live) {
+  const box = chatBox();
+  box.appendChild(markEnter(el("div", "msg sys", text), live));
+  scroll(box);
+}
+function onResult(m, live) {
   clearThinking(); S.active.clear(); S.currentStep = "";
   const box = chatBox(), msg = el("div", "msg agent " + m.status), av = el("span", "avatar"), b = el("div", "bubble");
   av.appendChild(icon("bot"));
@@ -236,7 +250,7 @@ function onResult(m) {
     meta.append(el("span", null, `${m.steps} 步 · ${m.seconds} s`));
     b.appendChild(meta);
   }
-  msg.append(av, b); box.appendChild(msg); scroll(box);
+  msg.append(av, b); box.appendChild(markEnter(msg, live)); scroll(box);
 }
 
 // ── 執行過程 ─────────────────────────────────────────────────────
@@ -254,12 +268,12 @@ function stepDetails(label, content) {
   const d = el("details", "step-details"), s = el("summary", null, label);
   d.append(s, content); return d;
 }
-function stepShell(cls, nodeContent) {
+function stepShell(cls, nodeContent, live) {
   const s = el("div", "step " + cls), n = el("span", "node"), c = el("div", "card");
   if (typeof nodeContent === "string") n.textContent = nodeContent; else n.appendChild(nodeContent);
-  s.append(n, c); return [s, c];
+  s.append(n, c); return [markEnter(s, live), c];
 }
-function onAgent(m) {
+function onAgent(m, live) {
   const tl = timeline();
   if (m.kind === "turn_start") {
     const h = el("div", "turn-head"); h.appendChild(icon("chat")); h.appendChild(document.createTextNode(m.request)); tl.appendChild(h);
@@ -267,14 +281,14 @@ function onAgent(m) {
     setBusy(true);
   } else if (m.kind === "thinking") {
     clearThinking();
-    const [s, c] = stepShell("think", String(m.step));
+    const [s, c] = stepShell("think", String(m.step), live);
     c.append(el("span", "spin"), document.createTextNode(`第 ${m.step} 步・模型思考中…`));
     tl.appendChild(s); S.thinking = s;
     S.currentStep = `正在規劃第 ${m.step} 步…`;
     renderBusyLabel();
   } else if (m.kind === "tool_start") {
     clearThinking(); S.active.set(m.step, m.tool);
-    const [s, c] = stepShell("running", String(m.step));
+    const [s, c] = stepShell("running", String(m.step), live);
     const row = el("div", "row"); row.appendChild(toolChip(m.tool));
     if (m.moving) row.appendChild(el("span", "moving", "會動車"));
     const secs = el("span", "secs"); secs.append(document.createTextNode(`思考 ${m.decide_s} s`), el("span", "spin")); row.appendChild(secs);
@@ -301,13 +315,13 @@ function onAgent(m) {
     if (s.pendingDino) { c.appendChild(s.pendingDino); s.pendingDino = null; }
   } else if (m.kind === "rejected") {
     clearThinking();
-    const [s, c] = stepShell("rej err", icon("ban"));
+    const [s, c] = stepShell("rej err", icon("ban"), live);
     const row = el("div", "row"); row.append(toolChip(m.tool), el("span", "moving", "程式擋下")); c.appendChild(row);
     const a = argsLine(m.args); if (a) c.appendChild(stepDetails("參數", a));
     if (m.reason) c.appendChild(el("div", "reason", m.reason));
     c.appendChild(el("div", "result err", m.why)); tl.appendChild(s);
   } else if (m.kind === "error") {
-    clearThinking(); const [s, c] = stepShell("err", icon("alert")); c.textContent = m.message; tl.appendChild(s);
+    clearThinking(); const [s, c] = stepShell("err", icon("alert"), live); c.textContent = m.message; tl.appendChild(s);
   } else if (m.kind === "turn_end") {
     clearThinking(); S.active.clear(); S.currentStep = ""; setBusy(false);
     // 這句話結束了：框最多再留 overlay_hold_s（tool_end 沒來時，例如舊版 agent 按停，不會卡著 10 分鐘）
@@ -347,11 +361,11 @@ function addDinoThumb(m) {
 }
 // The "show-log" toggle controls raw log rendering with its "checked" state.
 function onLog(m) { if (!$("#show-log").checked) return; const tl = timeline(); tl.appendChild(el("div", "logline", m.text)); scroll(tl); }
-function onEstop(m) {
+function onEstop(m, live) {
   $("#estop-banner").classList.toggle("hidden", !m.on);
   document.body.classList.toggle("estopped", !!m.on);
   $("#estop-detail").textContent = m.on ? (m.text || "") : "";
-  addSys(m.text);
+  addSys(m.text, live);
 }
 function onRobot(m) {
   if (m.estop != null && m.estop !== document.body.classList.contains("estopped")) {
