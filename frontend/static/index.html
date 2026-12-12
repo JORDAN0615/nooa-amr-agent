@@ -2,9 +2,9 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>NOOA 操作台</title>
-  <link rel="stylesheet" href="/static/style.css?v=17">
+  <link rel="stylesheet" href="/static/style.css?v=18">
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -35,10 +35,17 @@
   </svg>
 
   <header class="topbar">
-    <div class="brand">
-      <span class="brand-name">NOOA</span>
-      <span class="brand-subtitle">MIC-732 · Isaac Perceptor · ZED X</span>
-      <span class="dry-badge hidden" id="dry"><svg><use href="#i-shield"/></svg>模擬 · 不動車</span>
+    <div class="topbar-main">
+      <div class="brand">
+        <span class="brand-name">NOOA</span>
+        <span class="brand-subtitle">MIC-732 · Isaac Perceptor · ZED X</span>
+      </div>
+      <div class="topbar-actions">
+        <span class="dry-badge hidden" id="dry"><svg><use href="#i-shield"/></svg>模擬 · 不動車</span>
+        <button type="button" class="estop" id="estop" title="緊急停止（快捷鍵 Esc）" aria-label="緊急停止">
+          <svg><use href="#i-stop"/></svg><span>E-STOP</span>
+        </button>
+      </div>
     </div>
     <div class="status" aria-label="連線與安全狀態">
       <label class="operator-field" title="你的暱稱（多人操作時顯示）">
@@ -50,9 +57,6 @@
       <span class="status-item" id="conn"><i class="status-dot"></i><span class="v">連線中</span></span>
       <span class="status-item" id="loc"><i class="status-dot"></i><span class="v">定位 —</span></span>
       <span class="status-item pose" id="pose"><svg><use href="#i-pin"/></svg><span class="v mono">—</span></span>
-      <button type="button" class="estop" id="estop" title="緊急停止（快捷鍵 Esc）" aria-label="緊急停止">
-        <svg><use href="#i-stop"/></svg><span>E-STOP</span>
-      </button>
     </div>
   </header>
 
@@ -127,6 +131,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>
