@@ -119,7 +119,6 @@ docs/             architecture diagram, demo videos, handoff notes
 
 ## Further reading (in Chinese)
 
-- [`docs/HANDOFF_nooa_agent.md`](docs/HANDOFF_nooa_agent.md): field-test log and known issues
 - [`frontend/README.md`](frontend/README.md): web console guide
 - [`car/nooa_follow/README.md`](car/nooa_follow/README.md): deploying and rolling back the follow node
 - [`robot/AGENT.md`](robot/AGENT.md): the agent's behavior rules

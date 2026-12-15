@@ -1,6 +1,6 @@
 """自動重新定位：偵測定位跑掉 → 停車 → 觸發 cuVGL → 五道檢查 → 套用或還原。
 
-參考 ~/.claude/skills/amr-relocalize（手動流程）與 2026-11-26 的實際事件，但全部走 rosbridge，
+參考手動重新定位流程與 2026-11-26 的實際事件，但全部走 rosbridge，
 跟 Ros2Backend 共用同一條連線，不經 SSH。
 
 為什麼要「檢查之後還可能還原」：cuVGL 的結果會自動送進 cuVSLAM（launch 裡 remap 到 initial_pose），
