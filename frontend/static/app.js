@@ -367,6 +367,7 @@ function renderBusyLabel() {
 }
 function setBusy(b) {
   S.busy = b; $("#stop").classList.toggle("active", b);
+  if (typeof bmDraw === "function") bmDraw();
   renderBusyLabel();
   updatePromptHint();
 }
@@ -639,7 +640,7 @@ function mmFrame(t) {
     mm.shown.x += (mm.pose.x - mm.shown.x) * k; mm.shown.y += (mm.pose.y - mm.shown.y) * k; mm.shown.yaw += dyaw * k;
     moving = Math.hypot(mm.pose.x - mm.shown.x, mm.pose.y - mm.shown.y) > .002 || Math.abs(dyaw) > .05;
   }
-  mmDraw();
+  mmDraw(); bmDraw();
   if (moving) mmKick(); else mm.lastT = 0;
 }
 function mmDraw() {
@@ -664,6 +665,133 @@ function mmDraw() {
     g.beginPath(); g.arc(mm.goal[0], mm.goal[1], 5.5 * mm.dpr / s, 0, Math.PI * 2);
     g.fillStyle = "#248eff"; g.fill(); g.lineWidth = 2 * mm.dpr / s; g.strokeStyle = "#fff"; g.stroke();
   }
+}
+
+// ── 展開的整張地圖（點小地圖打開）────────────────────────────────────
+// 上 = map +y（跟 Foxglove 一樣，不跟車頭轉）。點一個點 → 橘色目標＋確認列 → 送出 = {type:"map_goal", x, y}；
+// 車頭朝行進方向（車子現在的位置 → 目標）由 server 算（robot/minimap.py map_goal），這裡畫的箭頭用同一個算法。
+// 滾輪縮放、拖曳移動；拖曳超過 5 px 不算點選。Esc：先取消目標，再按一次收起。
+const BM = { minGoalM: .3, dragPx: 5 };
+const bm = { root: $("#bigmap"), cv: $("#bigmap canvas"), bar: $("#bm-confirm"), open: false,
+  view: null, pick: null, ptr: null, dpr: 1 };
+function bmOpen(on) {
+  bm.open = on; bm.root.classList.toggle("hidden", !on);
+  bm.pick = null; bm.view = null;
+  if (on) bmResize(); else mm.root.focus({ preventScroll: true });
+}
+mm.root.addEventListener("click", () => bmOpen(true));
+mm.root.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); bmOpen(true); } });
+$("#bm-close").addEventListener("click", () => bmOpen(false));
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape" || !bm.open) return;
+  if (bm.pick) { bm.pick = null; bmDraw(); } else bmOpen(false);
+});
+function bmResize() {
+  const r = bm.cv.getBoundingClientRect(); bm.dpr = window.devicePixelRatio || 1;
+  bm.cv.width = Math.max(1, Math.round(r.width * bm.dpr)); bm.cv.height = Math.max(1, Math.round(r.height * bm.dpr));
+  bmDraw();
+}
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => { if (bm.open) bmResize(); }).observe(bm.root);
+function bmSize() { return [bm.cv.width / bm.dpr, bm.cv.height / bm.dpr]; }
+function bmFit() {                                    // 整張地圖放進畫面（換圖也重新放）
+  const { resolution: r, origin: [ox, oy], width, height } = mm.map, [W, H] = bmSize(), mw = width * r, mh = height * r;
+  bm.view = { s: Math.min(W / mw, H / mh) * .94, cx: ox + mw / 2, cy: oy + mh / 2, v: mm.mapV };
+}
+function bmToScreen(x, y) { const [W, H] = bmSize(), v = bm.view; return [W / 2 + (x - v.cx) * v.s, H / 2 - (y - v.cy) * v.s]; }
+function bmToMap(px, py) { const [W, H] = bmSize(), v = bm.view; return [v.cx + (px - W / 2) / v.s, v.cy - (py - H / 2) / v.s]; }
+function bmLocal(e) { const r = bm.cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+bm.cv.addEventListener("pointerdown", e => {
+  if (!bm.view) return;
+  bm.ptr = { id: e.pointerId, start: bmLocal(e), last: bmLocal(e), moved: false };
+  bm.cv.setPointerCapture(e.pointerId);
+});
+bm.cv.addEventListener("pointermove", e => {
+  const p = bm.ptr; if (!p || p.id !== e.pointerId) return;
+  const [x, y] = bmLocal(e);
+  if (!p.moved && Math.hypot(x - p.start[0], y - p.start[1]) > BM.dragPx) { p.moved = true; bm.cv.classList.add("panning"); }
+  if (p.moved) { bm.view.cx -= (x - p.last[0]) / bm.view.s; bm.view.cy += (y - p.last[1]) / bm.view.s; bmDraw(); }
+  p.last = [x, y];
+});
+function bmPointerEnd(e) {
+  const p = bm.ptr; if (!p || p.id !== e.pointerId) return;
+  bm.ptr = null; bm.cv.classList.remove("panning");
+  if (!p.moved && e.type === "pointerup") { const [x, y] = bmToMap(...p.start); bm.pick = { x, y }; bmDraw(); }
+}
+bm.cv.addEventListener("pointerup", bmPointerEnd);
+bm.cv.addEventListener("pointercancel", bmPointerEnd);
+bm.cv.addEventListener("wheel", e => {               // 以游標為中心縮放
+  if (!bm.view) return;
+  e.preventDefault();
+  const [px, py] = bmLocal(e), [mx, my] = bmToMap(px, py);
+  bm.view.s = Math.max(2, Math.min(400, bm.view.s * Math.exp(-e.deltaY * .0015)));
+  const [nx, ny] = bmToMap(px, py); bm.view.cx += mx - nx; bm.view.cy += my - ny;
+  bmDraw();
+}, { passive: false });
+$("#bm-confirm .bm-cancel").addEventListener("click", () => { bm.pick = null; bmDraw(); });
+$("#bm-confirm .bm-send").addEventListener("click", () => {
+  if (!bm.pick || bmWhyNot()) return;
+  send({ type: "map_goal", x: +bm.pick.x.toFixed(3), y: +bm.pick.y.toFixed(3) });
+  bm.pick = null; bmDraw();                           // 之後畫面上看 Nav2 的路線（藍線）和終點
+});
+function bmPose() { return mm.shown || mm.pose; }
+function bmHeading(p, g) { return Math.atan2(g.y - p.y, g.x - p.x) * 180 / Math.PI; }   // 跟 server 的 map_goal 一樣
+function bmWhyNot() {                                 // 現在不能送的原因（server 也會再擋一次）
+  const p = bmPose();
+  if (document.body.classList.contains("estopped")) return "緊急停止中";
+  if (S.online === false) return "車子沒連上";
+  if (S.busy) return "車子執行中，先按停或等它做完";
+  if (!p) return "還不知道車子位置";
+  if (Math.hypot(bm.pick.x - p.x, bm.pick.y - p.y) < BM.minGoalM) return "離車子太近";
+  return "";
+}
+function bmArrow(g, x, y, deg, size, fill) {          // 尖端朝 deg（map 角度，逆時針）；畫布 y 朝下所以取負
+  g.save(); g.translate(x, y); g.rotate(-deg * Math.PI / 180); g.scale(size / 20, size / 20);
+  g.beginPath(); g.moveTo(10, 0); g.lineTo(-10, 8); g.lineTo(-4.5, 0); g.lineTo(-10, -8); g.closePath();
+  g.fillStyle = fill; g.shadowColor = "rgba(0,0,0,.6)"; g.shadowBlur = 3; g.fill();
+  g.shadowBlur = 0; g.lineWidth = 1.6; g.strokeStyle = "#fff"; g.stroke(); g.restore();
+}
+function bmDraw() {
+  if (!bm.open) return;
+  const g = bm.cv.getContext("2d");
+  g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = "#14181e"; g.fillRect(0, 0, bm.cv.width, bm.cv.height);
+  bmBar();
+  if (!mm.map) return;
+  if (!bm.view || bm.view.v !== mm.mapV) bmFit();
+  g.setTransform(bm.dpr, 0, 0, bm.dpr, 0, 0);
+  const v = bm.view, p = bmPose();
+  if (mm.img) {
+    const { resolution: r, origin: [ox, oy], width, height } = mm.map, [l, t] = bmToScreen(ox, oy + height * r);
+    g.imageSmoothingEnabled = v.s * r < 3;            // 放很大時一格一格看清楚
+    g.drawImage(mm.img, l, t, width * r * v.s, height * r * v.s);
+  }
+  if (mm.path && mm.path.length > 1) {
+    g.beginPath(); mm.path.forEach(([x, y], i) => { const [sx, sy] = bmToScreen(x, y); i ? g.lineTo(sx, sy) : g.moveTo(sx, sy); });
+    g.strokeStyle = "#248eff"; g.lineWidth = 3; g.lineJoin = g.lineCap = "round"; g.stroke();
+  }
+  if (mm.goal) {
+    const [sx, sy] = bmToScreen(...mm.goal);
+    g.beginPath(); g.arc(sx, sy, 6, 0, Math.PI * 2); g.fillStyle = "#248eff"; g.fill(); g.lineWidth = 2; g.strokeStyle = "#fff"; g.stroke();
+  }
+  if (bm.pick) {
+    const [gx, gy] = bmToScreen(bm.pick.x, bm.pick.y);
+    if (p) {                                          // 虛線：車子 → 目標（大概的方向，實際路線由 Nav2 規劃）
+      const [rx, ry] = bmToScreen(p.x, p.y);
+      g.setLineDash([6, 6]); g.beginPath(); g.moveTo(rx, ry); g.lineTo(gx, gy);
+      g.strokeStyle = "rgba(251,191,36,.85)"; g.lineWidth = 2; g.stroke(); g.setLineDash([]);
+      bmArrow(g, gx, gy, bmHeading(p, bm.pick), 22, "#f59e0b");
+    } else {
+      g.beginPath(); g.arc(gx, gy, 7, 0, Math.PI * 2); g.fillStyle = "#f59e0b"; g.fill(); g.lineWidth = 2; g.strokeStyle = "#fff"; g.stroke();
+    }
+  }
+  if (p) { const [rx, ry] = bmToScreen(p.x, p.y); bmArrow(g, rx, ry, p.yaw, 24, "#eb2828"); }
+}
+function bmBar() {                                    // 確認列：目標座標、到了之後車頭朝向、不能送的原因
+  bm.bar.classList.toggle("hidden", !bm.pick);
+  if (!bm.pick) return;
+  const p = bmPose(), why = bmWhyNot(), t = bm.bar.querySelector(".bm-goal");
+  t.textContent = `目標 (${bm.pick.x.toFixed(2)}, ${bm.pick.y.toFixed(2)})` + (p ? `・車頭朝 ${bmHeading(p, bm.pick).toFixed(0)}°` : "");
+  if (why) t.appendChild(el("span", "why", why));
+  bm.bar.querySelector(".bm-send").disabled = !!why;
 }
 
 connect();

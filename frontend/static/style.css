@@ -322,7 +322,7 @@ body.estopped .estop { animation: estop-pulse 1.2s infinite; }
    紅色箭頭 = 車子（固定在畫面上不轉，地圖跟著車頭轉）；藍線 = Nav2 規劃的路線（只在導航中） */
 .minimap { --mm: 200px; position: absolute; top: 14px; right: 14px; z-index: 4; width: var(--mm); height: var(--mm);
   border-radius: 50%; overflow: hidden; background: #14181e; perspective: calc(var(--mm) * 1.7);
-  box-shadow: 0 0 0 3px rgba(12, 14, 18, .92), 0 8px 24px rgba(0, 0, 0, .55); pointer-events: none; isolation: isolate; }
+  box-shadow: 0 0 0 3px rgba(12, 14, 18, .92), 0 8px 24px rgba(0, 0, 0, .55); cursor: pointer; isolation: isolate; }
 .minimap::before { content: ""; position: absolute; inset: 0; z-index: 2; border-radius: 50%;     /* 遠處漸暗 */
   background: linear-gradient(to bottom, rgba(20, 24, 30, .9) 0%, rgba(20, 24, 30, .35) 26%, rgba(20, 24, 30, 0) 48%); }
 .minimap::after { content: ""; position: absolute; inset: 2px; z-index: 3; border-radius: 50%; border: 1.5px solid rgba(235, 235, 235, .85); }
@@ -332,3 +332,24 @@ body.estopped .estop { animation: estop-pulse 1.2s infinite; }
 .minimap.hidden { display: none; }
 .video.has-minimap .hud.top { right: calc(var(--mm, 200px) + 30px); }
 .video.has-minimap .corner.tr { display: none; }
+.minimap:hover, .minimap:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(12, 14, 18, .92), 0 0 0 5px var(--accent), 0 8px 24px rgba(0, 0, 0, .55); }
+
+/* 展開的整張地圖（點小地圖打開，2026-12-15）：上 = map +y，紅箭頭 = 車子，點一個點 → 橘色目標（箭頭 = 到了之後車頭朝向）→ 送出 */
+.bigmap { position: absolute; inset: 0; z-index: 6; background: #14181e; overflow: hidden; }
+.bigmap.hidden { display: none; }
+.bigmap canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+.bigmap canvas.panning { cursor: grabbing; }
+.bm-hint { position: absolute; top: 12px; left: 14px; padding: 5px 10px; border-radius: 8px; font-size: 12px; color: #cbd5e1;
+  background: rgba(12, 14, 18, .78); pointer-events: none; }
+.bm-close { position: absolute; top: 10px; right: 10px; height: 36px; padding: 0 12px; display: inline-flex; align-items: center; gap: 6px;
+  border-radius: 10px; border: 1px solid rgba(235, 235, 235, .25); background: rgba(12, 14, 18, .85); color: #e5e7eb; font: inherit; font-size: 13px; }
+.bm-close:hover { border-color: var(--accent); }
+.bm-close svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.bm-confirm { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px;
+  padding: 8px 8px 8px 14px; border-radius: 12px; background: rgba(12, 14, 18, .92); border: 1px solid rgba(235, 235, 235, .18);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .5); white-space: nowrap; }
+.bm-confirm.hidden { display: none; }
+.bm-confirm .bm-goal { font-size: 13px; color: #e5e7eb; margin-right: 4px; }
+.bm-confirm .bm-goal .why { color: #fca5a5; margin-left: 8px; }
+.bm-confirm .btn { height: 36px; }
+.bm-confirm .btn:not(.primary) { background: rgba(255, 255, 255, .06); color: #e5e7eb; border-color: rgba(235, 235, 235, .2); }

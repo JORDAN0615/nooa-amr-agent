@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=14">
+  <link rel="stylesheet" href="/static/style.css?v=15">
 </head>
 <body>
   <!-- 圖示（Lucide 風格，24×24、stroke） -->
@@ -85,9 +85,21 @@
           <div class="hud top"><span class="cam-name">前方相機</span><span class="badges"></span></div>
           <div class="hud bottom"><span class="fps mono" id="fps-front"></span></div>
           <div class="pip hidden"><img alt="DINO 分析的照片"><canvas></canvas><span>DINO 分析</span></div>
-          <div class="minimap hidden" id="minimap" role="img" aria-label="小地圖：車子位置和導航路線">
+          <div class="minimap hidden" id="minimap" role="button" tabindex="0" title="點一下展開整張地圖"
+               aria-label="小地圖：車子位置和導航路線；點一下展開整張地圖">
             <canvas></canvas>
             <svg class="mm-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 20 22 12 16.5 4 22z"/></svg>
+          </div>
+          <div class="bigmap hidden" id="bigmap" aria-label="整張地圖：點一個點選導航目標">
+            <canvas></canvas>
+            <div class="bm-hint">點地圖選目標・滾輪縮放・拖曳移動</div>
+            <button type="button" class="bm-close" id="bm-close" title="收起地圖（Esc）">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>收起</button>
+            <div class="bm-confirm hidden" id="bm-confirm">
+              <span class="bm-goal mono"></span>
+              <button type="button" class="btn primary bm-send">送出</button>
+              <button type="button" class="btn bm-cancel">取消</button>
+            </div>
           </div>
           <div class="nosignal"><svg><use href="#i-cam"/></svg><span>等待影像…</span></div>
         </div>
@@ -127,6 +139,6 @@
       </article>
     </section>
   </main>
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

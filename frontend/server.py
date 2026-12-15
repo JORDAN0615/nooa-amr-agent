@@ -40,10 +40,10 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 os.environ.setdefault("DEEPSEEK_KEY", "not-needed")
 
 from robot import object_nav                                       # noqa: E402
-from robot.agent import LlmPlanner, RobotAgent, is_stop               # noqa: E402
+from robot.agent import LlmPlanner, OperatorAction, RobotAgent, is_stop   # noqa: E402
 from robot.backend import RobotError                                  # noqa: E402
 from robot.localization import LocalizationService, RelocalizationPolicy   # noqa: E402
-from robot.minimap import MinimapFeed                                 # noqa: E402
+from robot.minimap import MinimapFeed, map_goal                       # noqa: E402
 from robot.scheduler import ScheduleRunner, ScheduleStore                # noqa: E402
 from robot.skills import RobotSkills                                  # noqa: E402
 
@@ -310,7 +310,8 @@ class App:
         if forced:
             self.push({"type": "sys", "t": time.time(), "text": f"{by_name} 已強制中斷 {who} 的任務"})
 
-    def _start_user_turn(self, text: str, client_id: str | None = None, name: str = "操作員") -> None:
+    def _start_user_turn(self, text: str, client_id: str | None = None, name: str = "操作員",
+                         action=None) -> None:
         self._cancel_drain()
         self._manual_stop_by = None
         self.turn_label = f"{name} 的指令"
@@ -322,7 +323,7 @@ class App:
             "t": time.time(),
         }
         self.broadcast_queue()
-        self.turn = asyncio.ensure_future(self.run_turn(text, sender=name, client_id=client_id))
+        self.turn = asyncio.ensure_future(self.run_turn(text, sender=name, client_id=client_id, action=action))
 
     def _schedule_drain(self) -> None:
         self._cancel_drain()
@@ -785,14 +786,16 @@ class App:
 
     # ── 對話 ──
     async def run_turn(self, text: str, source: str | None = None,
-                       sender: str | None = None, client_id: str | None = None) -> tuple[str, str, int]:
-        """跑一句話（操作員打的，或排程 source 觸發的）。回傳 (status, message, 做了幾步) 給排程記錄。"""
+                       sender: str | None = None, client_id: str | None = None,
+                       action=None) -> tuple[str, str, int]:
+        """跑一句話（操作員打的，或排程 source 觸發的）。回傳 (status, message, 做了幾步) 給排程記錄。
+        action：不問模型、直接跑這個 tool（網頁地圖點選目標）。"""
         self.push({"type": "user", "t": time.time(), "text": text, "source": source,
                    "sender": sender, "client_id": client_id})
         status = "failed"
         final: dict | None = None
         try:
-            r = await self.agent.handle(text)
+            r = await (self.agent.run_tool(text, action) if action is not None else self.agent.handle(text))
             status = r.status
             final = r.final if isinstance(r.final, dict) else None
             self.push({"type": "result", "t": time.time(), "status": r.status, "message": r.message,
@@ -951,6 +954,8 @@ class App:
             if n:
                 self.push({"type": "sys", "t": time.time(), "text": f"{info['name']} 已清空排隊（取消 {n} 筆）"})
             self.broadcast_queue()
+        elif msg_type == "map_goal":
+            await self._map_goal(ws, info, d)
         elif msg_type == "prompt" and text.strip():
             clean = text.strip()
             if busy and is_stop(clean):
@@ -993,6 +998,32 @@ class App:
                     self.broadcast_queue()
             else:
                 self._start_user_turn(clean, client_id=info["client_id"], name=info["name"])
+
+    async def _map_goal(self, ws, info: dict, d: dict) -> None:
+        """網頁展開的地圖上點了一個點、按了送出：不問模型，直接 go_to_pose，車頭朝行進方向。
+        跟打字下指令一樣會被「停」和 E-STOP 中斷；車子忙、有排隊、急停、沒連上就不送（不排隊：點的目標過一陣子就不準了）。"""
+        if self.estopped:
+            why = "緊急停止中；要先按「解除急停」才能送目標"
+        elif self.agent is None or not self.online or self.be is None:
+            why = "車子沒連上，不能送地圖目標"
+        elif self.busy() or self.queue:
+            why = "車子正在執行任務（或還有排隊），地圖目標沒有送出；先按停或等它做完"
+        else:
+            why = None
+        if why is None:
+            try:
+                x, y, yaw = map_goal(self.be._pose(), d.get("x"), d.get("y"),
+                                     float((self.cfg.get("minimap") or {}).get("goal_min_dist_m", 0.3)))
+            except ValueError as e:
+                why = str(e)
+        if why is not None:
+            await self.hub.send(ws, {"type": "busy", "text": why})
+            return
+        text = f"地圖點選目標 ({x:.2f}, {y:.2f})，車頭朝 {yaw:.0f}°"
+        self.on_log(f"[ui] {info['name']} {text}")
+        self._start_user_turn(text, client_id=info["client_id"], name=info["name"],
+                              action=OperatorAction(skill="go_to_pose", reason="operator picked this point on the "
+                                                    "map in the UI", x=x, y=y, yaw_deg=yaw))
 
 
 async def _close(be) -> None:

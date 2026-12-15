@@ -157,3 +157,21 @@ class MinimapFeed:
                 "pose": None if pose is None else
                 {"x": round(pose["x"], 3), "y": round(pose["y"], 3), "yaw": round(pose["yaw"], 2)},
                 "path": path, "goal": list(path[-1]) if path else None}
+
+
+def map_goal(pose: dict | None, x, y, min_dist_m: float = 0.3) -> tuple[float, float, float]:
+    """網頁展開的地圖上點了 (x, y)：回傳要送給 go_to_pose 的 (x, y, yaw 度)。
+    車頭朝行進方向＝從車子現在的位置看向目標（2026-12-15 Jordan：方向統一，朝行進方向）。
+    不能送就丟 ValueError（原因給操作員看）。"""
+    try:
+        x, y = float(x), float(y)
+    except (TypeError, ValueError):
+        raise ValueError("地圖目標的座標不是數字") from None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise ValueError("地圖目標的座標不是數字")
+    if pose is None:
+        raise ValueError("現在不知道車子在地圖上的位置，不能送目標")
+    dx, dy = x - pose["x"], y - pose["y"]
+    if math.hypot(dx, dy) < min_dist_m:
+        raise ValueError(f"目標離車子不到 {min_dist_m:g} m，太近了；原地轉向請用打字下指令")
+    return round(x, 2), round(y, 2), round(math.degrees(math.atan2(dy, dx)), 1)

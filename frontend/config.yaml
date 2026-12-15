@@ -43,3 +43,4 @@ minimap:
   map_topic: /map          # map_server（latched）；換圖（例如換樓層）網頁會自動重新下載
   plan_topic: /plan        # planner_server 的全域路線，導航中約每秒重算一次
   max_path_points: 150     # 路線點太多就均勻抽樣（終點一定保留）
+  goal_min_dist_m: 0.3     # 展開的地圖上點目標：離車子比這近就不送（原地轉向用打字）

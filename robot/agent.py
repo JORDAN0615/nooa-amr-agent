@@ -185,9 +185,12 @@ def validate(a, skills: RobotSkills, history: list[StepRecord], max_retries_same
     return None
 
 
+Status = Literal["done", "asked", "stopped"]
+
+
 class TurnResult(BaseModel):
     request: str
-    status: Literal["done", "asked", "stopped"]  # done = finish；asked = 問操作員；stopped = 上限或模型失敗
+    status: Status  # done = finish；asked = 問操作員；stopped = 上限或模型失敗
     message: str                                 # 給人看的話（模型寫的 finish / 問題，或程式寫的停止原因）
     steps: list[StepRecord]
     final: dict                                  # 後端實際狀態（不是模型說的）
@@ -316,40 +319,75 @@ class RobotAgent:
                                         result=a.message, decide_s=dsec))
                 status, message = ("done" if a.skill == "finish" else "asked"), a.message
                 break
-            self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)}（想了 {dsec} s）：{a.reason}")
-            spec = CATALOG.get(a.skill)
-            self._emit("tool_start", step=i, tool=a.skill, args=_args(a), reason=a.reason, decide_s=dsec,
-                       moving=bool(spec and spec.moving))
-            tt = time.monotonic()
-            try:
-                out, ok = await self._run_stoppable(a), True
-            except RobotError as e:
-                out, ok = f"ERROR: {e}", False
-            except Exception as e:                       # 程式自己的錯（bug），不是車子拒絕：記下來、這句話停下來
-                self.log(f"[agent] {a.skill} 程式出錯：{traceback.format_exc()}")
-                steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
-                                        result=f"INTERNAL ERROR (a bug in the robot code): {e!r}", decide_s=dsec))
-                # 每個 tool_start 都要有 tool_end：網頁靠它收掉這一步的轉圈和 DINO 畫面（2026-12-10 按停後 DINO 留 10 分鐘）
-                self._emit("tool_end", step=i, tool=a.skill, ok=False, result=steps[-1].result,
-                           seconds=round(time.monotonic() - tt, 1), images=[])
-                status, message = "stopped", (f"執行 {a.skill} 時程式出錯（{e!r}），這句話先停下來；"
-                                              "請把這段訊息給開發的人看。")
-                self._emit("error", step=i, message=message)
+            ended, images = await self._run_step(i, a, dsec, steps)
+            if ended is not None:
+                status, message = ended
                 break
-            if out is None:
-                steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
-                                        result="STOPPED by the operator", decide_s=dsec))
-                self._emit("tool_end", step=i, tool=a.skill, ok=False, result="STOPPED by the operator",
-                           seconds=round(time.monotonic() - tt, 1), images=[])
-                status, message = "stopped", f"已依照指示停止（{a.skill} 已中斷）。"
-                self.log(f"[agent]   → 操作員要求停止，{a.skill} 已中斷")
-                break
-            steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=ok, result=out,
-                                    decide_s=dsec))
-            images = self.s.take_images()                # look() 拍的照片：下一步給模型看
-            self.log(f"[agent]   → {out}")
-            self._emit("tool_end", step=i, tool=a.skill, ok=ok, result=out, seconds=round(time.monotonic() - tt, 1),
-                       images=[str(p) for p in images])
+        return self._end_turn(request, status, message, steps, t0)
+
+    async def run_tool(self, request: str, a) -> TurnResult:
+        """不問規劃模型，直接跑一個 tool 當成一句話（網頁地圖點選目標 → go_to_pose）。a：OperatorAction。
+        跟 handle() 一樣：目標上限、修定位次數重算、執行前檢查、操作員說停會中斷、記進 earlier_turns 和紀錄檔。"""
+        t0 = time.monotonic()
+        self.s.be.new_mission()
+        self.s.recoveries, self.s.max_recoveries = 0, self.cfg["max_recoveries_per_request"]
+        self._stop.clear()
+        self.s.take_images()
+        st = self.s.state()
+        self._emit("turn_start", request=request, robot={k: st[k] for k in ("x", "y", "yaw_deg", "place")})
+        steps: list[StepRecord] = []
+        why = self.s.check(a.skill, _args(a), Turn(request=request))
+        if why:
+            steps.append(StepRecord(step=1, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
+                                    result=f"REJECTED before running: {why}"))
+            self._emit("rejected", step=1, tool=a.skill, args=_args(a), reason=a.reason, why=why, decide_s=0.0)
+            return self._end_turn(request, "stopped", f"沒有執行：{why}", steps, t0)
+        ended, _ = await self._run_step(1, a, 0.0, steps)
+        if ended is not None:
+            return self._end_turn(request, ended[0], ended[1], steps, t0)
+        last = steps[-1]
+        return self._end_turn(request, "done" if last.ok else "stopped", last.result, steps, t0)
+
+    async def _run_step(self, i: int, a, dsec: float,
+                        steps: list[StepRecord]) -> tuple[tuple[Status, str] | None, list]:
+        """跑第 i 步的 tool（已經通過檢查）。回傳 (這句話要不要結束：(status, message) 或 None, look() 拍的照片)。"""
+        self.log(f"[agent] 第 {i} 步 {a.skill} {_args(a)}（想了 {dsec} s）：{a.reason}")
+        spec = CATALOG.get(a.skill)
+        self._emit("tool_start", step=i, tool=a.skill, args=_args(a), reason=a.reason, decide_s=dsec,
+                   moving=bool(spec and spec.moving))
+        tt = time.monotonic()
+        try:
+            out, ok = await self._run_stoppable(a), True
+        except RobotError as e:
+            out, ok = f"ERROR: {e}", False
+        except Exception as e:                       # 程式自己的錯（bug），不是車子拒絕：記下來、這句話停下來
+            self.log(f"[agent] {a.skill} 程式出錯：{traceback.format_exc()}")
+            steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
+                                    result=f"INTERNAL ERROR (a bug in the robot code): {e!r}", decide_s=dsec))
+            # 每個 tool_start 都要有 tool_end：網頁靠它收掉這一步的轉圈和 DINO 畫面（2026-12-10 按停後 DINO 留 10 分鐘）
+            self._emit("tool_end", step=i, tool=a.skill, ok=False, result=steps[-1].result,
+                       seconds=round(time.monotonic() - tt, 1), images=[])
+            message = (f"執行 {a.skill} 時程式出錯（{e!r}），這句話先停下來；"
+                       "請把這段訊息給開發的人看。")
+            self._emit("error", step=i, message=message)
+            return ("stopped", message), []
+        if out is None:
+            steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=False,
+                                    result="STOPPED by the operator", decide_s=dsec))
+            self._emit("tool_end", step=i, tool=a.skill, ok=False, result="STOPPED by the operator",
+                       seconds=round(time.monotonic() - tt, 1), images=[])
+            self.log(f"[agent]   → 操作員要求停止，{a.skill} 已中斷")
+            return ("stopped", f"已依照指示停止（{a.skill} 已中斷）。"), []
+        steps.append(StepRecord(step=i, skill=a.skill, args=_args(a), reason=a.reason, ok=ok, result=out,
+                                decide_s=dsec))
+        images = self.s.take_images()                # look() 拍的照片：下一步給模型看
+        self.log(f"[agent]   → {out}")
+        self._emit("tool_end", step=i, tool=a.skill, ok=ok, result=out, seconds=round(time.monotonic() - tt, 1),
+                   images=[str(p) for p in images])
+        return None, images
+
+    def _end_turn(self, request: str, status: Status, message: str, steps: list[StepRecord], t0: float) -> TurnResult:
+        c = self.cfg
         final = self.s.state()
         self.turns.append(PastTurn(request=request, outcome=f"{status}: {message}",
                                    ended_at={k: final[k] for k in ("x", "y", "yaw_deg", "place")}))
