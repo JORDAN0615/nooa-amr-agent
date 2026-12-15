@@ -242,9 +242,11 @@ function onFrame(m) {
 }
 function onDino(m) {
   const tool = [...S.active.values()].find(t => S.cfg.dino_tools.includes(t)) || "look_for";
-  S.dino = { ...m, tool, shownAt: Date.now() / 1000 };
+  // 同一張照片先來「審核中」的候選框、之後才來選定結果：沿用第一次顯示的時間，不重新定格
+  const same = S.dino && S.dino.pending && S.dino.image === m.image;
+  S.dino = { ...m, tool, shownAt: same ? S.dino.shownAt : Date.now() / 1000 };
   S.dinoHoldUntil = Date.now() / 1000 + 600;             // tool_end 時改成真正的結束時間
-  addDinoThumb(m);
+  if (!m.pending) addDinoThumb(m);                       // 縮圖只放選定後的結果
   scheduleDraw();
 }
 
@@ -527,11 +529,11 @@ function drawOverlays() {
     }
     if (frozen) {
       const nm = S.dino.source === "vlm_person" ? "VLM 選人" : "DINO";
-      want.push(["dino", S.dino.error ? nm + "・沒找到" : nm + "・" + S.dino.target]);
+      want.push(["dino", S.dino.error ? nm + "・沒找到" : nm + "・" + S.dino.target + (S.dino.pending ? "・審核中" : "")]);
     } else {
       if (c.conf.enabled && c.hasVideo) want.push(["live", "LIVE"]);
       if (yoloFresh) want.push(["yolo", "YOLO"]);
-      if (pip) want.push(["dino", S.dino.source === "vlm_person" ? "VLM 選人" : "DINO"]);
+      if (pip) want.push(["dino", (S.dino.source === "vlm_person" ? "VLM 選人" : "DINO") + (S.dino.pending ? "・審核中" : "")]);
     }
     const badges = c.badges, key = want.map(w => w.join(":")).join("|");
     if (badges && badges.dataset.key !== key) { badges.dataset.key = key; badges.innerHTML = ""; for (const [k, t] of want) badges.appendChild(el("span", "badge " + k, t)); }

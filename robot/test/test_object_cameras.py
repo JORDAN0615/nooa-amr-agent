@@ -10,6 +10,8 @@
 5. go=True：開到左邊那個水壺前面
 6. 預設相機不是三顆之一（Orbbec）→ 只看那一顆，不找左右
 7. 左右相機的 /tf_static 收得到時，算出的位置跟備用安裝位置一樣
+8. 網頁不用等 VLM 審核：審核開始前就先收到 DINO 的候選框（pending，還沒選），選定後再收到正式結果；
+   審核最多等 20 s（2026-12-15 Jordan 從 40 降到 20）
 
 執行：uv run python -m robot.test.test_object_cameras
 """
@@ -184,6 +186,27 @@ async def main():
             assert fix.camera == "left" and math.dist(fix.object_base, side_fix.object_base) < 0.005, \
                 (fix.object_base, side_fix.object_base)
             print("  ✅ 收得到左右相機的 /tf_static 時用 TF，位置跟 perceptor.yaml 備用值算的一樣")
+
+            # 8. 審核很慢時網頁先看到候選框
+            class SlowReview(DetectorLocator):
+                seen_at_review: list = []
+
+                async def review(self, image_path, request, cands, timeout):
+                    self.seen_at_review.append((dict(events[-1]), timeout))   # 審核開始時網頁已經收到什麼
+                    await asyncio.sleep(0.3)
+                    self.last["review"] = {"verified": None, "note": "slow reviewer (test)"}
+                    return 0
+            slow = SlowReview(f"http://127.0.0.1:{DPORT}", llm=None)
+            Det.boxes = {FRONT: bottle(0.6)}
+            n = len(events)
+            fix = await go_to_object(be, slow, "water bottle", go=False, log=log)
+            (early, timeout), = slow.seen_at_review
+            assert early["pending"] is True and early["chosen"] is None and early["error"] is None, early
+            assert [c["score"] for c in early["candidates"]] == [0.6] and early["image"] == str(fix.image), early
+            assert timeout == 20 and object_nav.DEFAULTS["detector"]["pick_timeout_s"] == 20, timeout
+            final = events[-1]
+            assert len(events) == n + 2 and final["pending"] is False and final["chosen"] == list(fix.bbox), final
+            print("  ✅ 審核開始前網頁就收到 DINO 候選框（審核中），選定後再收到正式結果；審核最多等 20 s")
     finally:
         object_nav.OBSERVERS.remove(events.append)
         task.cancel()

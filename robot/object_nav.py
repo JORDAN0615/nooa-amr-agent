@@ -62,7 +62,7 @@ DEFAULTS = {"standoff_m": 0.6, "min_range_m": 0.4, "max_range_m": 5.0, "min_heig
             "max_height_m": 2.5, "min_box_px": 8, "locate_timeout_s": 60, "capture_timeout_s": 8,
             "image_dir": "runs/object_images",
             "detector": {"enabled": False, "url": "", "threshold": 0.25, "timeout_s": 10, "max_area_frac": 0.4,
-                         "floor_max_height_m": 0.5, "pick_timeout_s": 40}}
+                         "floor_max_height_m": 0.5, "pick_timeout_s": 20}}
 
 
 # ── System 2：在畫面上找東西 ─────────────────────────────────────
@@ -386,6 +386,10 @@ class DetectorLocator:
         self.last = _public(rec)
         if not kept:
             raise NotFound(_nothing_kept(target, q.noun, cam, rejected))
+        # 先把 DINO 的候選框推到網頁（還沒選、標成審核中）：VLM 審核可能要等到 pick_timeout_s，
+        # 以前網頁要等審核和停車點都做完才看得到框（2026-12-15 等了 40 s）。選定後 _save 會再送一次正式結果
+        _notify({"target": target, "image": str(cap["color_path"]), "bbox": None, "error": None,
+                 "pending": True, "detector": self.last}, cap)
         i = await self.review(cap["color_path"], target, kept, dc["pick_timeout_s"])
         rv = self.last["review"]
         if i is None:
@@ -575,7 +579,7 @@ def _notify(rec: dict, cap: dict) -> None:
     ev = {"source": "dino", "camera": cap.get("camera_name", "front"), "image": rec.get("image"),
           "width": c.get("width"), "height": c.get("height"),
           "target": rec.get("target"), "chosen": rec.get("bbox"), "error": rec.get("error"),
-          "depth_m": rec.get("depth_m"),
+          "depth_m": rec.get("depth_m"), "pending": bool(rec.get("pending")),
           "candidates": [{"box": k.get("box"), "score": k.get("score"), "label": k.get("label"),
                           "distance_m": k.get("distance_m")}
                          for k in ((rec.get("detector") or {}).get("kept") or [])]}

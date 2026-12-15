@@ -402,7 +402,8 @@ object_nav:
     timeout_s: 10
     max_area_frac: 0.4               # 框超過畫面 40% 就不是我們要找的東西（例如「floor」）
     floor_max_height_m: 0.5          # 說「地上的」時，物體表面中心離地最多多高
-    pick_timeout_s: 40               # VLM 審核候選（每次都審）最多等多久（逾時用分數最高的、標成沒審核）
+    pick_timeout_s: 20               # VLM 審核候選（每次都審）最多等多久（逾時用分數最高的、標成沒審核）；
+                                     # 2026-12-15 Jordan 從 40 降到 20：模型慢時多等的那段只是讓人乾等（12/15 等滿 40 s 仍逾時）
   # 停車點（robot/parking.py）：物體周圍 standoff_m～max_standoff_m 一圈一圈找，車身外框在 global costmap
   # 上不能碰到障礙物或未知區，再請 Nav2 規劃器確認開得到。物體在桌上、架上時，正前方常常停不了。
   parking:
