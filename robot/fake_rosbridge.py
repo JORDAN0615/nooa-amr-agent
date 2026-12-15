@@ -12,6 +12,8 @@
     /rosout「Successfully localized」，並像 guard 一樣直接把 map 位置改成 VGL 的結果
   - /initialpose：把 map 位置設成收到的值（guard 的 Pose estimate）
   - /odom：輪子里程（含速度，給「是否靜止」用）
+  - /map：靜態地圖（像 map_server 一樣 latched：一訂閱就送一則），四面牆 + self.obstacles
+  - /plan：導航中每 0.3 s 發一條從車子到目標的直線路線；跟真的 Nav2 一樣，結束時不會發空路線清掉
   - 跟隨人（車上 person_follower 節點的替身，用同一份 robot/follow_core.py）：
     self.people = {編號: (map x, y)} 就是「追蹤器看到的人」；/follow_person/cmd 收指令，
     車子往 follow_core 算出的目標開，發 /follow_person/status、/follow_person/people
@@ -47,6 +49,8 @@ class FakePerceptor:
         self.obstacles: list[tuple[float, float, float, float]] = []
         self.costmap_origin, self.costmap_res, self.costmap_size = (-6.0, -11.0), 0.1, (280, 220)
         self.costmap_alive = True
+        self.map_origin, self.map_res, self.map_size = (-8.0, -8.0), 0.1, (240, 180)   # /map：24 m x 18 m
+        self.plans: list[list[tuple[float, float]]] = []   # 發出去的 /plan
         self.path_checks: list[tuple[float, float]] = []   # /compute_path_to_pose 問過的點
         self.unreachable: list[tuple[float, float, float, float]] = []   # 空的但規劃不到（例如被圍住）
         self.stamps: dict[tuple, int] = {}  # uuid -> 接受時間（秒，遞增）
@@ -285,6 +289,30 @@ class FakePerceptor:
             "origin": {"position": {"x": ox, "y": oy, "z": 0.0}, "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}}},
                 "data": data}
 
+    def map_msg(self) -> dict:
+        (ox, oy), r, (w, h) = self.map_origin, self.map_res, self.map_size
+        data = []
+        for j in range(h):
+            y = oy + (j + 0.5) * r
+            for i in range(w):
+                x = ox + (i + 0.5) * r
+                edge = i < 3 or j < 3 or i >= w - 3 or j >= h - 3
+                data.append(-1 if (i < 2 or j < 2 or i >= w - 2 or j >= h - 2) else
+                            100 if edge or self.blocked(x, y) else 0)
+        return {"header": {"frame_id": "map"}, "info": {
+            "resolution": r, "width": w, "height": h,
+            "origin": {"position": {"x": ox, "y": oy, "z": 0.0}, "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}}},
+                "data": data}
+
+    async def publish_plan(self, gx: float, gy: float) -> None:
+        n = max(2, int(math.dist((self.x, self.y), (gx, gy)) / 0.2) + 1)
+        pts = [(self.x + (gx - self.x) * k / (n - 1), self.y + (gy - self.y) * k / (n - 1)) for k in range(n)]
+        self.plans.append(pts)
+        await self.broadcast("/plan", {"header": {"frame_id": "map", "stamp": _now_stamp()}, "poses": [
+            {"header": {"frame_id": "map"}, "pose": {"position": {"x": x, "y": y, "z": 0.0},
+                                                     "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}}}
+            for x, y in pts]})
+
     def plannable(self, x: float, y: float) -> bool:
         return not self.blocked(x, y, 0.3) and not any(
             x1 <= x <= x2 and y1 <= y <= y2 for x1, y1, x2, y2 in self.unreachable)
@@ -412,7 +440,11 @@ class FakePerceptor:
             self.goals[key] = 6
             await self.publish_status()
             return
+        ticks = 0
         while self.goals[key] == 2:
+            if ticks % 3 == 0:                  # planner_server 導航中一直重算
+                await self.publish_plan(p["x"], p["y"])
+            ticks += 1
             d = math.dist((self.x, self.y), (p["x"], p["y"]))
             if d < 0.05:
                 self.yaw = math.degrees(2 * math.atan2(q["z"], q["w"]))
@@ -495,6 +527,8 @@ class FakePerceptor:
                 op = m["op"]
                 if op == "subscribe":
                     self.clients[ws].add(m["topic"])
+                    if m["topic"] == "/map":    # latched：新的訂閱馬上收到
+                        await ws.send(json.dumps({"op": "publish", "topic": "/map", "msg": self.map_msg()}))
                     self.max_depth_subs = max(self.max_depth_subs, sum(
                         "depth_registered" in t and not t.endswith("camera_info") for t in self.clients[ws]))
                 elif op == "publish":

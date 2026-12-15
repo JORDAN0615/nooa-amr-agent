@@ -68,6 +68,7 @@ function handle(m) {
     case "log": return onLog(m);
     case "robot": return onRobot(m);
     case "estop": return onEstop(m);
+    case "minimap": return onMinimap(m);
   }
 }
 
@@ -582,6 +583,86 @@ function setTheme(t) {
 document.querySelectorAll(".theme-switch button").forEach(b => b.addEventListener("click", () => setTheme(b.dataset.theme)));
 let saved = null; try { saved = localStorage.getItem("nooa-theme"); } catch (e) { /* ignore */ }
 setTheme(["graphite", "ivory"].includes(saved) ? saved : "graphite");
+
+// ── 小地圖（前方相機右上角）─────────────────────────────────────────
+// server 每秒推 5 次 {map, pose, path, goal}（frontend/server.py minimap_loop）；這裡在中間補動畫。
+// 畫布 = 地面（車子在畫布的 MM.pivot 點，車頭朝上），CSS rotateX 斜放成跟在車子後面的視角。
+// 路線只有導航目標在跑時才有（到站就是 null）：每一站各自出現、到站消失。
+const MM = { pxPerM: 15, tilt: 50, pivotY: .64, planeW: 2.2, planeH: 2.8, planePivot: .78, staleMs: 3000 };
+const mm = {
+  root: $("#minimap"), cv: $("#minimap canvas"), video: $("#cam-front .video"),
+  img: null, map: null, mapV: -1, pose: null, shown: null, path: null, goal: null,
+  lastMsg: 0, raf: 0, lastT: 0, d: 0, dpr: 1, staleTimer: null,
+};
+function mmSize() {
+  const h = mm.video.clientHeight, w = mm.video.clientWidth;
+  const d = Math.round(Math.max(130, Math.min(230, Math.min(h * .36, w * .24))));
+  if (d === mm.d && mm.dpr === (window.devicePixelRatio || 1)) return;
+  mm.d = d; mm.dpr = window.devicePixelRatio || 1;
+  mm.root.style.setProperty("--mm", d + "px"); mm.video.style.setProperty("--mm", d + "px");
+  const cw = Math.round(d * MM.planeW), ch = Math.round(d * MM.planeH), px = cw / 2, py = ch * MM.planePivot;
+  mm.cv.width = Math.round(cw * mm.dpr); mm.cv.height = Math.round(ch * mm.dpr);
+  Object.assign(mm.cv.style, { width: cw + "px", height: ch + "px", left: (d / 2 - px) + "px", top: (d * MM.pivotY - py) + "px",
+    transformOrigin: `${px}px ${py}px`, transform: `rotateX(${MM.tilt}deg)` });
+  mmKick();
+}
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(mmSize).observe(mm.video);
+function mmShow(on) {
+  mm.root.classList.toggle("hidden", !on); mm.video.classList.toggle("has-minimap", on);
+  if (on) mmSize();
+}
+function onMinimap(m) {
+  mm.lastMsg = performance.now();
+  if (m.map && m.map.v !== mm.mapV) {
+    mm.mapV = m.map.v; mm.map = m.map;
+    const img = new Image();
+    img.onload = () => { if (mm.mapV === m.map.v) { mm.img = img; mmKick(); } };
+    img.src = `/minimap/map.png?v=${m.map.v}`;
+  }
+  mm.pose = m.pose; mm.path = m.path; mm.goal = m.goal;
+  if (mm.pose && !mm.shown) mm.shown = { ...mm.pose };
+  mmShow(!!(mm.map && mm.pose));
+  clearTimeout(mm.staleTimer);                        // 斷線、離線：沒有新資料就收起來
+  mm.staleTimer = setTimeout(() => mmShow(false), MM.staleMs);
+  mmKick();
+}
+function mmKick() { if (!mm.raf) mm.raf = requestAnimationFrame(mmFrame); }
+function mmFrame(t) {
+  mm.raf = 0;
+  const dt = mm.lastT ? Math.min(.1, (t - mm.lastT) / 1000) : .016; mm.lastT = t;
+  let moving = false;
+  if (mm.pose && mm.shown) {                          // 往最新位置平滑靠過去（5 Hz → 60 fps）
+    const k = Math.min(1, dt * 9);
+    const dyaw = ((mm.pose.yaw - mm.shown.yaw + 540) % 360) - 180;
+    mm.shown.x += (mm.pose.x - mm.shown.x) * k; mm.shown.y += (mm.pose.y - mm.shown.y) * k; mm.shown.yaw += dyaw * k;
+    moving = Math.hypot(mm.pose.x - mm.shown.x, mm.pose.y - mm.shown.y) > .002 || Math.abs(dyaw) > .05;
+  }
+  mmDraw();
+  if (moving) mmKick(); else mm.lastT = 0;
+}
+function mmDraw() {
+  const g = mm.cv.getContext("2d"), W = mm.cv.width, H = mm.cv.height, p = mm.shown;
+  g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = "#14181e"; g.fillRect(0, 0, W, H);
+  if (!p || !mm.map) return;
+  const s = MM.pxPerM * (mm.d / 200) * mm.dpr;      // 每公尺幾個畫布像素（小地圖大一點就看得一樣遠）
+  // 畫布座標 = 車子在 pivot、車頭朝上；之後全部用 map 座標（公尺）畫
+  g.translate(W / 2, H * MM.planePivot); g.scale(s, -s); g.rotate(Math.PI / 2 - p.yaw * Math.PI / 180); g.translate(-p.x, -p.y);
+  if (mm.img) {
+    const { resolution: r, origin: [ox, oy], height } = mm.map, k = r * height / mm.img.height;
+    g.save(); g.translate(ox, oy + r * height); g.scale(k, -k); g.imageSmoothingEnabled = true; g.drawImage(mm.img, 0, 0); g.restore();
+  }
+  if (mm.path && mm.path.length > 1) {                // 跟 Foxglove 一樣：一條藍線，沒有特效
+    g.beginPath(); g.moveTo(p.x, p.y);
+    let start = 0, best = Infinity;                   // 從路線上離車子最近的點畫起（走過的不畫）
+    mm.path.forEach(([x, y], i) => { const d = (x - p.x) ** 2 + (y - p.y) ** 2; if (d < best) { best = d; start = i; } });
+    for (let i = start; i < mm.path.length; i++) g.lineTo(mm.path[i][0], mm.path[i][1]);
+    g.strokeStyle = "#248eff"; g.lineWidth = 3.2 * mm.dpr / s; g.lineJoin = g.lineCap = "round"; g.stroke();
+  }
+  if (mm.goal) {
+    g.beginPath(); g.arc(mm.goal[0], mm.goal[1], 5.5 * mm.dpr / s, 0, Math.PI * 2);
+    g.fillStyle = "#248eff"; g.fill(); g.lineWidth = 2 * mm.dpr / s; g.strokeStyle = "#fff"; g.stroke();
+  }
+}
 
 connect();
 scheduleDraw();

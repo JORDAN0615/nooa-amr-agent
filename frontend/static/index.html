@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=13">
+  <link rel="stylesheet" href="/static/style.css?v=14">
 </head>
 <body>
   <!-- 圖示（Lucide 風格，24×24、stroke） -->
@@ -85,6 +85,10 @@
           <div class="hud top"><span class="cam-name">前方相機</span><span class="badges"></span></div>
           <div class="hud bottom"><span class="fps mono" id="fps-front"></span></div>
           <div class="pip hidden"><img alt="DINO 分析的照片"><canvas></canvas><span>DINO 分析</span></div>
+          <div class="minimap hidden" id="minimap" role="img" aria-label="小地圖：車子位置和導航路線">
+            <canvas></canvas>
+            <svg class="mm-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 20 22 12 16.5 4 22z"/></svg>
+          </div>
           <div class="nosignal"><svg><use href="#i-cam"/></svg><span>等待影像…</span></div>
         </div>
         <div class="cam-bar">
@@ -123,6 +127,6 @@
       </article>
     </section>
   </main>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

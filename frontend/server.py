@@ -10,6 +10,7 @@
   - YOLO 框：車上 person_follower 發的 /follow_person/boxes（JSON）
   - DINO 框：robot.object_nav.OBSERVERS（look_for / go_to_object 每次偵測都通知：照片、候選框、選中的框）
   - agent 過程：RobotAgent.on_event（每一步選的 tool、參數、理由、結果）＋ log 文字
+  - 小地圖：/map、車子位置（TF）、Nav2 的 /plan（只在有導航目標在跑時），有瀏覽器開著才訂閱（robot/minimap.py）
 同時只跑一句話；執行中可以按「停」（跟終端機說「停」一樣）。
 
 車子沒連上（車子關機、重開後 rosbridge 還沒起來）時 agent 用離線模式（robot/offline_backend.py）：可以查記憶、
@@ -42,6 +43,7 @@ from robot import object_nav                                       # noqa: E402
 from robot.agent import LlmPlanner, RobotAgent, is_stop               # noqa: E402
 from robot.backend import RobotError                                  # noqa: E402
 from robot.localization import LocalizationService, RelocalizationPolicy   # noqa: E402
+from robot.minimap import MinimapFeed                                 # noqa: E402
 from robot.scheduler import ScheduleRunner, ScheduleStore                # noqa: E402
 from robot.skills import RobotSkills                                  # noqa: E402
 
@@ -119,6 +121,7 @@ class App:
         self.yolo_last: dict | None = None
         self._yolo_watchers: set = set()             # 勾選「一直顯示 YOLO 框」的瀏覽器連線（自動喚醒車上 lazy YOLO）
         self._last_yolo_wake = 0.0
+        self.minimap: MinimapFeed | None = None      # 掛在目前 agent 的連線（self.be.ros）上；換連線就重建
 
     # ── 事件 ──
     def push(self, msg: dict, keep: bool = True) -> None:
@@ -466,6 +469,7 @@ class App:
         asyncio.ensure_future(self.camera_loop())
         asyncio.ensure_future(self.cam_link_loop())
         asyncio.ensure_future(self.schedule_loop())
+        asyncio.ensure_future(self.minimap_loop())
         await self.try_connect()                                   # 車子還沒好：先用離線模式，robot_loop 會一直重試
         asyncio.ensure_future(self.robot_loop())
 
@@ -666,6 +670,46 @@ class App:
             except Exception:
                 pass
             await asyncio.sleep(3.0)
+
+    # ── 小地圖 ──
+    async def minimap_loop(self) -> None:
+        """有瀏覽器開著、車子連上時，每秒 rate_hz 次推「位置＋路線」；地圖本身走 /minimap/map.png（換圖才重新下載）。"""
+        mcfg = self.cfg.get("minimap") or {}
+        if not mcfg.get("enabled", True):
+            return
+        period = 1.0 / max(1.0, float(mcfg.get("rate_hz", 5)))
+        while True:
+            await asyncio.sleep(period)
+            try:
+                await self.minimap_tick(mcfg)
+            except Exception as e:                                # 小地圖壞掉不能影響其他功能
+                self.on_log(f"[ui] 小地圖更新失敗：{e!r}")
+                await asyncio.sleep(3.0)
+
+    async def minimap_tick(self, mcfg: dict) -> None:
+        be = self.be if self.online else None
+        ros = be.ros if be is not None and be.ros.alive else None
+        feed = self.minimap
+        if feed is not None and feed.ros is not ros:              # 換了連線（重連、離線）：舊的丟掉，新的連線重新訂閱
+            self.minimap = feed = None
+        if be is None or ros is None:
+            return
+        if not self.hub.clients:
+            if feed is not None:
+                await feed.detach()
+            return
+        if feed is None:
+            self.minimap = feed = MinimapFeed(ros, be.t["nav_status"], mcfg.get("map_topic", "/map"),
+                                              mcfg.get("plan_topic", "/plan"), int(mcfg.get("max_path_points", 150)))
+        await feed.attach()
+        self.push(feed.snapshot(be._pose()), keep=False)
+
+    async def handle_minimap_png(self, _request: web.Request) -> web.Response:
+        feed = self.minimap
+        png = await asyncio.to_thread(feed.png) if feed is not None else None
+        if png is None:
+            raise web.HTTPNotFound()
+        return web.Response(body=png, content_type="image/png")
 
     async def stop(self, _app=None) -> None:
         self._stopping = True
@@ -1030,6 +1074,7 @@ def build_app(a: App) -> web.Application:
     app.router.add_get("/", index)
     app.router.add_get("/ws", a.handle_ws)
     app.router.add_get("/stream/{cam}", a.handle_stream)
+    app.router.add_get("/minimap/map.png", a.handle_minimap_png)
     app.router.add_static("/static", STATIC)
     app.router.add_get("/runs/{path:.+}", runs_file)              # look／DINO／巡檢的照片
     return app

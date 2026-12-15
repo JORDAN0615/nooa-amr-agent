@@ -34,3 +34,12 @@ yolo_topic: /follow_person/boxes    # 車上 person_follower 發的 YOLO 2D 框�
 yolo_tools: [list_people, follow_person]     # 用到這些 tool 時畫 YOLO 框
 dino_tools: [look_for, go_to_object, find_person]         # 用到這些 tool 時顯示 DINO 分析的畫面和框
 overlay_hold_s: 3        # tool 結束後框再留幾秒才回到一般畫面
+
+# 相機畫面右上角的圓形小地圖（2026-12-15 Jordan）：跟在車子後面的視角、紅色箭頭是車子、藍線是 Nav2 規劃的路線。
+# 路線只在有導航目標在跑時顯示：每到一站就消失，下一站出發再出現新的（Nav2 結束時不會清掉 /plan，所以看導航狀態）。
+minimap:
+  enabled: true
+  rate_hz: 5               # 位置＋路線推給瀏覽器的頻率（網頁在中間補動畫）
+  map_topic: /map          # map_server（latched）；換圖（例如換樓層）網頁會自動重新下載
+  plan_topic: /plan        # planner_server 的全域路線，導航中約每秒重算一次
+  max_path_points: 150     # 路線點太多就均勻抽樣（終點一定保留）

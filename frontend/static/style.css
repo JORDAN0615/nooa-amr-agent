@@ -317,3 +317,18 @@ body.estopped .estop { animation: estop-pulse 1.2s infinite; }
   .side-row { order: 3; }
   .cam.main .video { flex: none; aspect-ratio: 16 / 10; } }
 @media (max-width: 640px) { .layout { padding: 12px; } .side-row { grid-template-columns: 1fr !important; } }
+
+/* 小地圖（前方相機右上角，2026-12-15）：圓形、跟在車子後面斜看的視角。畫布是地面，CSS 3D 斜放；
+   紅色箭頭 = 車子（固定在畫面上不轉，地圖跟著車頭轉）；藍線 = Nav2 規劃的路線（只在導航中） */
+.minimap { --mm: 200px; position: absolute; top: 14px; right: 14px; z-index: 4; width: var(--mm); height: var(--mm);
+  border-radius: 50%; overflow: hidden; background: #14181e; perspective: calc(var(--mm) * 1.7);
+  box-shadow: 0 0 0 3px rgba(12, 14, 18, .92), 0 8px 24px rgba(0, 0, 0, .55); pointer-events: none; isolation: isolate; }
+.minimap::before { content: ""; position: absolute; inset: 0; z-index: 2; border-radius: 50%;     /* 遠處漸暗 */
+  background: linear-gradient(to bottom, rgba(20, 24, 30, .9) 0%, rgba(20, 24, 30, .35) 26%, rgba(20, 24, 30, 0) 48%); }
+.minimap::after { content: ""; position: absolute; inset: 2px; z-index: 3; border-radius: 50%; border: 1.5px solid rgba(235, 235, 235, .85); }
+.minimap canvas { position: absolute; left: 0; top: 0; transform-style: preserve-3d; }
+.minimap .mm-arrow { position: absolute; z-index: 2; width: calc(var(--mm) * .16); height: calc(var(--mm) * .16);
+  left: 50%; top: 64%; transform: translate(-50%, -50%) scaleY(.88); fill: #eb2828; filter: drop-shadow(1px 2px 1.5px rgba(0, 0, 0, .6)); }
+.minimap.hidden { display: none; }
+.video.has-minimap .hud.top { right: calc(var(--mm, 200px) + 30px); }
+.video.has-minimap .corner.tr { display: none; }
