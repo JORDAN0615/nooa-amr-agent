@@ -16,3 +16,11 @@ runs/
 
 # Demo videos live in GitHub Releases (media-*), not in the repository.
 DEMO VIDEO/
+
+# 只留在本機、不進 repo（2026-12-15 Jordan）：agent 規則、交接文件、自動化系統設定、本機環境變數
+AGENTS.md
+CLAUDE.md
+CONTRIBUTING.md
+docs/HANDOFF_*.md
+harness-foundation.json
+.env
