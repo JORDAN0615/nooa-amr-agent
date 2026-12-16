@@ -14,6 +14,12 @@ Built on the [NOOA](https://pypi.org/project/nooa/) agent framework, running on 
 
 *Sped up 8×.* Full video: [Minimap and click-to-goal](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-15/demo_minimap.mp4) (5:09)
 
+**Natural-language control from the chat.** The operator types *"go next to the table where the two men are sitting"* (in Chinese). The planner calls `go_to_object`. Grounding DINO finds the table on the cameras (the detection appears in the corner of the live view), and the robot drives toward it while the execution panel shows each step. Close to the people, the operator presses E-STOP: the console sends zero velocity, cancels the Nav2 goal, and the agent reports that the request was stopped.
+
+![Chat control demo](docs/media/demo_chat.gif)
+
+*Sped up 2×.* Full video: [Chat control with object navigation](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-15/demo_chat.mp4) (0:32)
+
 More videos: [Inspection patrol](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_patrol.mp4) (3:24) · [Multi-step navigation: to room 205 and back](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_2f.mp4) (1:42) · [Object detection and ranging](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_yolo.mp4) (0:10) · All media: [2026-12-15](https://github.com/JORDAN0615/nooa-amr-agent/releases/tag/media-2026-12-15), [2026-12-11](https://github.com/JORDAN0615/nooa-amr-agent/releases/tag/media-2026-12-11)
 
 ## Features
