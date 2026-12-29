@@ -6,21 +6,31 @@ Built on the [NOOA](https://pypi.org/project/nooa/) agent framework, running on 
 
 **Design principle: the model decides, the code verifies.** The language model can only choose actions from the skill catalog. Targets, arguments and safety conditions are checked by deterministic code; the model cannot invent coordinates, bypass checks, or drive the motors directly.
 
+[Demo](#demo) · [Features](#features) · [Quick start](#quick-start) · [Architecture](#architecture) · [Skills](#skills) · [Requirements](#requirements) · [Tests](#tests) · [Project layout](#project-layout)
+
 ## Demo
 
-**Click-to-goal on the live map.** The operator expands the minimap to the full map, clicks a destination and confirms it. The web console sends a `go_to_pose` goal with the robot facing its direction of travel, and the chase-cam minimap follows the robot to the goal. The goal skips the language model and goes straight to the harness. It passes the same checks as a typed request, such as map bounds and localization health, and the stop button works the same way.
+### Click-to-goal on the live map
+
+The operator expands the minimap, clicks a destination and confirms it. The robot drives there while the chase-cam minimap follows it. A map click skips the language model but passes the same checks as a typed request, such as map bounds and localization health, and the stop button works the same way.
 
 ![Click-to-goal demo](docs/media/demo_minimap.gif)
 
-*Sped up 8×.* Full video: [Minimap and click-to-goal](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-15/demo_minimap.mp4) (5:09)
+*Sped up 8×.* [Full video](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-15/demo_minimap.mp4) (5:09)
 
-**Natural-language control from the chat.** The operator types *"go next to the table where the two men are sitting"* (in Chinese). The planner calls `go_to_object`. Grounding DINO finds the table on the cameras (the detection appears in the corner of the live view), and the robot drives toward it while the execution panel shows each step. Close to the people, the operator presses E-STOP: the console sends zero velocity, cancels the Nav2 goal, and the agent reports that the request was stopped.
+### Inspection patrol with three cameras
 
-![Chat control demo](docs/media/demo_chat.gif)
+One request, *"run the inspection patrol"* (typed in Chinese), starts a fixed route. At each stop the robot takes a photo with every camera, and a vision-language model describes the photos and compares them with the previous visit. The run ends with a written report in the chat. In this recording the robot reached 4 of 7 stops. Nav2 could not reach the other three, so the patrol skipped them, carried on and listed them in the report.
 
-*Sped up 2×.* Full video: [Chat control with object navigation](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-15/demo_chat.mp4) (0:32)
+![Three-camera inspection patrol demo](docs/media/demo_patrol.webp)
 
-More videos: [Inspection patrol](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_patrol.mp4) (3:24) · [Multi-step navigation: to room 205 and back](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_2f.mp4) (1:42) · [Object detection and ranging](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_yolo.mp4) (0:10) · All media: [2026-12-15](https://github.com/JORDAN0615/nooa-amr-agent/releases/tag/media-2026-12-15), [2026-12-11](https://github.com/JORDAN0615/nooa-amr-agent/releases/tag/media-2026-12-11)
+*Drive sped up 8×, then the final report.* [Full video](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-15/demo_patrol_3cam.mp4) (2:20, starts partway through the route)
+
+### More videos
+
+- [Multi-step navigation: to room 205 and back](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_2f.mp4) (1:42)
+- [Object detection and ranging](https://github.com/JORDAN0615/nooa-amr-agent/releases/download/media-2026-12-11/demo_yolo.mp4) (0:10)
+- [All recordings](https://github.com/JORDAN0615/nooa-amr-agent/releases)
 
 ## Features
 
@@ -30,10 +40,33 @@ More videos: [Inspection patrol](https://github.com/JORDAN0615/nooa-amr-agent/re
 | Navigation | Drives to a named place, to map coordinates or to a clicked map point. Before leaving, checks that the robot's footprint fits at the goal and that Nav2 can plan a path |
 | Object search | Open-vocabulary detection with Grounding DINO and stereo depth on all three cameras; a vision-language model reviews the candidate boxes. Reports where the object is, or drives up to it |
 | Object memory | Objects found during patrols are stored with map coordinates. The robot can return to a known object once the operator confirms, and marks it missing if it is gone |
-| Person following | On-robot YOLOv8 with BoT-SORT tracking; follows the chosen person and stops when the person is lost |
+| Person following | On-robot YOLO26s with BoT-SORT tracking; follows the chosen person and stops when the person is lost |
 | Patrol and memory | Drives a fixed route, photographs each stop and describes each photo with a VLM, compared with the previous visit. Questions can be asked by time, place or patrol run |
 | Scheduling | Cron schedules created in conversation, e.g. "patrol every 3 hours". Runs that cannot start (busy, E-STOP, offline) are skipped and logged |
 | Localization recovery | Relocalizes with cuVGL and applies the pose only if four consistency checks pass; otherwise stops and hands over to a person. A read-only check compares the pose with the map walls |
+
+## Quick start
+
+1. Set the address of your robot (`rosbridge_url`) in `robot/perceptor.yaml`, and the model server (`api_base`, `model_name`) in `.nooa/llm_config.yaml`.
+2. If the model server needs an API key, export it as `DEEPSEEK_KEY`. Do not write the key into a tracked file.
+3. Install and start:
+
+```bash
+uv sync
+
+# Web console at http://127.0.0.1:8765; --dry-run plans and checks without moving the robot
+uv run python -m frontend.server --dry-run
+
+# Command line
+uv run python -m robot.agent                                   # interactive mode
+uv run python -m robot.agent "go to the cardboard box and come back home"   # single request
+uv run python -m robot.agent --dry-run "go to the rear aisle"  # plan only, no motion
+uv run python -m robot.agent --voice                           # voice input
+```
+
+The robot must be running rosbridge. Person following also needs yolo_ros and person_follower on the robot (see [`car/nooa_follow/README.md`](car/nooa_follow/README.md)). Places, map bounds, ROS topics and thresholds are configured in `robot/perceptor.yaml`.
+
+> ⚠️ The web console has no authentication. With `--host 0.0.0.0`, anyone who can reach it on the network can drive the robot.
 
 ## Architecture
 
@@ -67,7 +100,7 @@ A map click in the web console skips step 2: the console builds the `go_to_pose`
 - Every request can be stopped at any moment from the console or the command line.
 - The web console's E-STOP is a software stop sent over the network. It does not replace the robot's hardware emergency stop.
 
-### Skills
+## Skills
 
 Tools marked ✓ under **Moves** drive the robot and are always blocked when the operator says not to move. Tools marked ✓ under **Offline** also work when the robot is not connected.
 
@@ -107,28 +140,9 @@ Besides these tools, the planner can ask the operator a question (`ask_operator`
 | Cameras | 3 × Stereolabs ZED X, front and two sides (1920×1200, NEURAL_LIGHT depth) |
 | Planning model | Any OpenAI-compatible API with image input, configured in `.nooa/llm_config.yaml` |
 | Object detection | Grounding DINO tiny (`detector/`, runs in a container on the robot) |
-| Person detection | yolo_ros + YOLOv8n TensorRT (`car/nooa_follow/`) |
+| Person detection | yolo_ros + YOLO26s TensorRT (`car/nooa_follow/`) |
 | Connectivity | The control host connects to the robot through rosbridge (WebSocket) |
 | Control host | Python 3.12, [uv](https://docs.astral.sh/uv/) |
-
-## Quick start
-
-```bash
-uv sync
-
-# Web console at http://127.0.0.1:8765; --dry-run plans and checks without moving the robot
-uv run python -m frontend.server --dry-run
-
-# Command line
-uv run python -m robot.agent                                   # interactive mode
-uv run python -m robot.agent "go to the cardboard box and come back home"   # single request
-uv run python -m robot.agent --dry-run "go to the rear aisle"  # plan only, no motion
-uv run python -m robot.agent --voice                           # voice input
-```
-
-The robot must be running rosbridge. Person following also needs yolo_ros and person_follower on the robot (see [`car/nooa_follow/README.md`](car/nooa_follow/README.md)). Places, map bounds, ROS topics and thresholds are configured in `robot/perceptor.yaml`.
-
-> ⚠️ The web console has no authentication. With `--host 0.0.0.0`, anyone who can reach it on the network can drive the robot.
 
 ## Tests
 
@@ -156,7 +170,7 @@ frontend/         web console (aiohttp + WebSocket, no build step)
 car/nooa_follow/  on-robot person-follow node, Nav2 behavior tree, deploy scripts
 detector/         Grounding DINO detection service
 maps/             maps and place reference images
-docs/             architecture diagram, demo GIF, mapping notes
+docs/             architecture diagram, demo media, mapping notes
 ```
 
 ## Further reading (in Chinese)

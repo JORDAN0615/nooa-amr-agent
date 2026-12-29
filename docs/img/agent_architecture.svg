@@ -154,7 +154,7 @@
   <text x="310" y="898">MPPI controller</text><text x="310" y="913">Behavior trees</text>
   <text x="496" y="898">Front and two side</text><text x="496" y="913">stereo cameras</text>
   <text x="682" y="898">Grounding DINO</text><text x="682" y="913">Offline, port 8095</text>
-  <text x="868" y="898">YOLOv8 + BoT-SORT</text><text x="868" y="913">TensorRT</text>
+  <text x="868" y="898">YOLO26s + BoT-SORT</text><text x="868" y="913">TensorRT</text>
   <text x="1054" y="898">MJPEG video, port 8096</text><text x="1054" y="913">rosbridge, port 9090</text>
 </g>
 

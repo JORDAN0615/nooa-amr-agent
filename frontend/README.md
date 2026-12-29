@@ -18,7 +18,7 @@ uv run python -m frontend.server               # 會動車
 | 區塊 | 內容 |
 |---|---|
 | 左上：大畫面 | 前方 ZED X 即時影像（約 6 fps、縮到 960 寬）。下 `look_for`／`go_to_object` 時切成 **DINO 分析的那一張**：橘框是候選、綠框是選中的（附深度）；工具結束 3 秒後回到即時畫面。`go_to_object` 開車超過 5 秒時，主畫面回到即時，DINO 那張縮到右下角。下 `list_people`／`follow_person` 時，即時畫面上畫 **YOLO 框**（人有編號和距離）；勾「一直顯示 YOLO 框」就一直畫 |
-| 左下：兩格 | 兩顆側邊 ZED X，預設不啟用（`frontend/config.yaml` 改 `enabled: true`；會多吃車上 CPU 和 WiFi） |
+| 左下：兩格 | 左右兩顆 ZED X，預設啟用（要關掉就在 `frontend/config.yaml` 改 `enabled: false`） |
 | 右上：對話 | 輸入指令、看 agent 的回答（✅ 完成、❓ 問你、⛔ 停止），下面有常用指令。「停」＝終端機說「停」 |
 | 右下：執行過程 | 每一步：模型思考中 → 選了哪個 tool（橘色＝會動車）、參數、理由、花多久、結果；`look` 的照片和 DINO 的框（點了放大）；被程式擋下的步驟（虛線）。勾「顯示原始 log」看完整 log |
 | 上方 | 連線、DRY-RUN、定位狀態、車子位置 |
